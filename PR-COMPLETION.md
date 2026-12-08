@@ -4,7 +4,7 @@
 
 Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md), [Lead](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md). Max 16 KiB per active register. Sole PR publication owner; PR #2 stays stopped. Dev and Dev #2 each own 6 historical unmerged PRs at a time; they qualify separately against live new main using NEW synthetic benchmarks and hand off only qualified candidates. Do not duplicate their tests or start old work independently. Verify exact base/head, source scope, new synthetic benchmark evidence, correctness, activation, fallback and no known regressions; refresh base if needed and requalify material changes. Publish one new upstream PR at a time, never reopen old PRs. Verify actual mergeability. Use upstream conventional-commit title and four required headings. No game benchmarks, force pushes or upstream merges.
 
-Active publication queue: empty — #806 published; #805 pending remaining qualification gates.
+Active publication queue: #779 READY — #806 published; #805 pending remaining qualification gates.
 
 **DR handoff #805 — PENDING gates, do not publish yet:** [race fix `7eb467ba`](https://github.com/tommiehansen/VIctory-xmem/commit/7eb467ba73ef607180ff1dfa4186818ff993cca6), base `f31bd1a5`, branch `dr/805-console-patch-race-20261208`. [Full evidence and remaining gates](https://github.com/tommiehansen/linux-ci/blob/main/DR-805-EXPERIMENTS-20261208.md), [Windows CI](https://github.com/tommiehansen/linux-ci/actions/runs/47977128105). User explicitly authorizes this fresh stability fix. Initial Windows CI completed success (baseline 5/5, candidate 6/6, diagnostics). Concurrent delayed faults, CLWB boundary/fallback and ordinary exception timing gates still unverified in DR evidence; do not publish until passed. No GPU applicability.
 
@@ -72,3 +72,19 @@ Tested current base `56f83d7a82ec77c785d439f53d381813538ea9ae`; [source 09b8244]
 
 ## Issue #806 — compatibility fix, published (user-authorized)
 [Issue #806](https://github.com/lobomfz/VIctory-xmem/issues/806): explicit built-in render scale crashes Series S at frame 0; unset boots per reporter. README and resolution.rs document this override for Series X, but run.rs lacked a profile guard. Source [780bad4a](https://github.com/tommiehansen/VIctory-xmem/commit/780bad4a0f101eb394fb8b50d91b72b2c10ff31c), fresh base f31bd1a5dbca386a3a3bb755f040b56abc4d49ac, one commit/two files. Before resolution patching and host initialization, ignore nonempty VICTORY_RENDER_SCALE on Series S for current process, use existing menu attention warning, retain saved config, leave Series X and other resolution/FSR switches unchanged. Tests cover unset/empty/whitespace, valid and invalid explicit values on both profiles. run.conf.default clarifies restriction. Test-only head 66cac6877f765046ff36ec58d53f37454355c09b; [Windows CI 47977271918](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47977271918) completed success; 4/4 Series S and 6/6 resolution-loader tests, normal/diagnostics checks passed. Exact live base and workflow-only CI delta verified. Published [#808](https://github.com/lobomfz/VIctory-xmem/pull/808), open, non-draft, mergeable confirmed, 1 commit / 2 files. No GPU timing required for this startup configuration guard; no gameplay or assets. Reporter confirmation needed to establish crash resolution; don't claim reproduced or fixed in title. This is a conservative compatibility fallback, not support for custom Series S scale. Do not close issue prematurely. No old PR reopening, no upstream writes from general chat.
+
+## Dev Batch 5 — #779 qualified, READY FOR PR
+Base f31bd1a5dbca386a3a3bb755f040b56abc4d49ac, source c7950fcb31dc7046d0c92ae5dd58d6afc67f0a12, qualification head 07a266e115fa9b45cc0fcb55b7feb2f34f3db89e, branch dev/batch5-779-query-20261208. [CI 47978453834](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47978453834) success, exact actual thin guest ABI, mixed overlap/bounds/sentinel/submission visibility, native occlusion interleaved with fallback exact. Adjacent batching restricted to null heap to preserve current native query implementation; direct per-range batching only after native resolve handling. 256 paired blocks x8 actual submissions, all eight record and total gates pass, A/A total medians -4.51..+3.03%. Prior singleton +0.57% total not reproduced with higher precision. CPU recording / WARP elapsed, no hardware or FPS claim. Per submission pooled record/total medians (µs), paired record/total reduction (%):
+
+| Kind/count | Record before→after | Total before→after | Paired reduction record/total |
+|---|---:|---:|---:|
+| Occlusion/1 | 51.61→48.31 | 191.43→186.06 | 4.14/3.35 |
+| Occlusion/8 | 57.58→49.20 | 198.71→190.04 | 14.33/4.95 |
+| Occlusion/64 | 128.84→63.03 | 276.50→213.08 | 50.49/24.56 |
+| Occlusion/256 | 392.33→120.66 | 572.82→299.62 | 69.67/47.89 |
+| Binary/1 | 49.42→47.34 | 185.16→182.71 | 3.80/3.08 |
+| Binary/8 | 57.46→49.37 | 193.61→185.84 | 12.34/3.04 |
+| Binary/64 | 129.98→63.56 | 279.06→209.44 | 51.68/23.76 |
+| Binary/256 | 389.68→121.55 | 567.93→299.34 | 68.92/46.88 |
+
+Extract scoped host.rs/list.rs/list/thin.rs source; retain relevant tests as appropriate, exclude workflow. Query.rs qualification delta test-only. Verify live base, normal/diagnostics and delivery source equivalence before publication. PR sole publisher.
