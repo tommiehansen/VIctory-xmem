@@ -468,13 +468,13 @@ impl<P, R> TableCache<P, R> {
                 retire_refs(old_refs);
             }
             if let Some(old_snap) = self.snapshot.take() {
-                retire_snapshot(old_snap);
+                Self::release_cache_snapshot(old_snap, &mut retire_snapshot);
             }
         }
         if !self.complete
             && let Some(old_snap) = self.snapshot.take()
         {
-            retire_snapshot(old_snap);
+            Self::release_cache_snapshot(old_snap, &mut retire_snapshot);
         }
 
         let cap = self.cap;
@@ -499,15 +499,15 @@ impl<P, R> TableCache<P, R> {
             // returned for the current remap without pinning in `TableCache`.
             if self.complete && bucket <= REMAP_SNAPSHOT_MAX_BYTES {
                 if let Some(old_snap) = self.snapshot.replace(Arc::clone(&snap)) {
-                    retire_snapshot(old_snap);
+                    Self::release_cache_snapshot(old_snap, &mut retire_snapshot);
                 }
             } else if let Some(old_snap) = self.snapshot.take() {
-                retire_snapshot(old_snap);
+                Self::release_cache_snapshot(old_snap, &mut retire_snapshot);
             }
             Some(RemapUse::Shared(snap))
         } else {
             if let Some(old_snap) = self.snapshot.take() {
-                retire_snapshot(old_snap);
+                Self::release_cache_snapshot(old_snap, &mut retire_snapshot);
             }
             Some(RemapUse::Owned {
                 piece,
@@ -515,6 +515,19 @@ impl<P, R> TableCache<P, R> {
                 cap,
                 refs,
             })
+        }
+    }
+
+    // The cache reference never names GPU work directly. Every submitted
+    // use has a separate run or retirement owner. Avoid adding another
+    // retirement record while such an owner already exists; if the cache
+    // is the last owner, retain the original deferred destruction path.
+    fn release_cache_snapshot(
+        snapshot: Arc<Snapshot<P, R>>,
+        retire_snapshot: &mut impl FnMut(Arc<Snapshot<P, R>>),
+    ) {
+        if let Some(last) = Arc::into_inner(snapshot) {
+            retire_snapshot(Arc::new(last));
         }
     }
 
@@ -1149,6 +1162,33 @@ mod tests {
         assert_eq!(cache.stats.upload_allocs, 1);
         assert_eq!(cache.stats.copied_bytes, u64::from(MIN_CAP) * 16);
         assert!(runs[0].has_snapshot() && runs[1].has_snapshot());
+    }
+
+    #[test]
+    fn cache_eviction_keeps_existing_run_owner_and_defers_last_owner() {
+        let pool = MockPool::new();
+        let (piece,gpu_va,bucket)=pool.alloc_and_write(&[[0x1000,0xA000]]);
+        let snap=Arc::new(Snapshot {
+            version:1,cap:1,gpu_va,bucket,piece,
+            refs:Arc::new(MockRefs { held_blases:vec![0xA000] }),
+        });
+        let mut run=RemapRun::default();
+        run.snapshot=Some(snap.clone());
+        let mut retired=0;
+        TableCache::release_cache_snapshot(snap, &mut |_| retired+=1);
+        assert_eq!(retired,0);
+        let snap=run.snapshot.take().unwrap();
+        assert_eq!(snap.gpu_va,gpu_va);
+        assert_eq!(snap.refs.held_blases,[0xA000]);
+        TableCache::release_cache_snapshot(snap,&mut |s| {
+            retired+=1;
+            pool.retire_snap(10,s);
+        });
+        assert_eq!(retired,1);
+        pool.bury(10_000);
+        let inner=pool.inner.lock().unwrap();
+        assert!(inner.retired.is_empty());
+        assert_eq!(inner.spare.len(),inner.live_buffers);
     }
 
     #[test]
