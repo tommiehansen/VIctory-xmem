@@ -4,7 +4,7 @@ payload=pathlib.Path(os.environ['CI_ARTIFACT_DIR'])
 job=pathlib.Path(__file__).parent
 root.mkdir()
 env=dict(os.environ,VICTORY_WARP='1',VICTORY_D3D12_WARP='1',CARGO_INCREMENTAL='0',CARGO_TARGET_DIR=str(root/'target'))
-pins={'base':('12b7860fdc93180db8d6e084815f3744bb2b7e57','80cbd5cb13f5786491cf3d6dd893901a33eda72e'),'candidate':('ae93a31428c6aacb70779faf721eee24aa31a742','5c56704efc7386572d292e3ae8e279daedc2d57d')}
+pins={'base':('12b7860fdc93180db8d6e084815f3744bb2b7e57','80cbd5cb13f5786491cf3d6dd893901a33eda72e'),'candidate':('d897b40ce362091d6d3d4fa85c32dad606a689af','49227aef4a0f080fced939acd54a6c61335d783f')}
 tests=[
 'emit::batch13_warp_device_proof',
 'emit::valu_tests::a_branch_to_fallthrough_keeps_both_values_at_a_join',

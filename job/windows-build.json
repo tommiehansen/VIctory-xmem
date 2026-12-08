@@ -1,11 +1,11 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "12b7860fdc93180db8d6e084815f3744bb2b7e57",
-  "candidate": "ae93a31428c6aacb70779faf721eee24aa31a742",
+  "candidate": "d897b40ce362091d6d3d4fa85c32dad606a689af",
   "inputs": {
-    "job/export.py": "24f73a635a039a48e2c75fbb85951be6163a4069",
+    "job/export.py": "41053024d6f232e3e1c0490db23ce808ff2144f8",
     "job/probe.rs": "3b13517a16f6ece1c8e4e8416a246d5d80fa8a15",
     "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
   },
-  "test_family": "main12b-856-warp-paired-baseline-failure-census"
+  "test_family": "main12b-856-specialized-facts-warp-paired"
 }
