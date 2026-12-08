@@ -1,0 +1,67 @@
+name: Descriptor native Windows semantic regression
+on:
+  push:
+    branches: ['ci/357-semantic-descriptor-20261208']
+permissions:
+  contents: read
+jobs:
+  baseline:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f31bd1a5dbca386a3a3bb755f040b56abc4d49ac
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Reproduce independent baseline descriptor failure
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | grep -Fx f31bd1a5dbca386a3a3bb755f040b56abc4d49ac
+          set +e
+          cargo test --locked --release -p victory-gpu --lib descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in -- --exact --nocapture > evidence/baseline.log 2>&1
+          rc=$?
+          set -e
+          cat evidence/baseline.log
+          if [ "$rc" = 0 ]; then
+            grep -F '1 passed' evidence/baseline.log
+            echo BASELINE_NONREPRODUCED
+          else
+            test "$rc" = 101
+            grep -F 'copied as it was made' evidence/baseline.log
+            grep -F '1 failed' evidence/baseline.log
+            echo BASELINE_OPAQUE_DESCRIPTOR_FAILURE_REPRODUCED
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: baseline
+          path: evidence/
+  candidate:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6ceaeb894475f95ef50aad38dde420da6d18aff7
+          fetch-depth: 3
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Execute semantic regression on native D3D12 WARP
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD | grep -Fx 6ceaeb894475f95ef50aad38dde420da6d18aff7
+          git rev-parse HEAD^^ | grep -Fx f31bd1a5dbca386a3a3bb755f040b56abc4d49ac
+          cargo test --locked --release -p victory-gpu --lib --features diagnostics descriptor:: -- --test-threads=1 --nocapture 2>&1 | tee evidence/descriptor.log
+          grep -F 'DESCRIPTOR_SEMANTIC_PASS: four real dispatches' evidence/descriptor.log
+          grep -E 'views_die_with_their_resource .*ok' evidence/descriptor.log
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics 2>&1 | tee evidence/check.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: candidate
+          path: evidence/
