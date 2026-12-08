@@ -1,0 +1,30 @@
+name: DirectStorage corrupt source diagnostic regression
+on:
+  push:
+    branches: ['ci/470-dstorage-diagnostics-20261208']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Validate exact source and DirectStorage regression suite
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD^ | grep -Fx 0965316f1690b22b23eff8b9f272ee635a7fb5fd
+          git cat-file -p 0965316f1690b22b23eff8b9f272ee635a7fb5fd | grep -Fx 'parent f31bd1a5dbca386a3a3bb755f040b56abc4d49ac'
+          cargo test --locked --release -p victory-hle --lib dstorage:: -- --test-threads=1 2>&1 | tee evidence/dstorage.log
+          grep -E 'corrupt_file_request_identifies_the_source .*ok' evidence/dstorage.log
+          cargo check --locked -p victory-hle --all-targets 2>&1 | tee evidence/check.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dstorage-diagnostics-evidence
+          path: evidence/
