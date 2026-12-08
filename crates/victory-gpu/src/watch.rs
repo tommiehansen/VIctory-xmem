@@ -1904,7 +1904,15 @@ fn placeholder(block: usize) -> bool {
 /// Return the placeholder classification and the exclusive block bound for
 /// reusing it. The caller also bounds it to a VirtualQuery uncommitted run.
 /// Failed or inconsistent region queries only classify the current block.
+#[cfg(test)]
+thread_local! {
+    static BATCH2_PLACEHOLDER_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BATCH2_PLACEHOLDER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn placeholder_region(block: usize, limit: usize) -> (bool, usize) {
+    #[cfg(test)]
+    BATCH2_PLACEHOLDER_CALLS.set(BATCH2_PLACEHOLDER_CALLS.get()+1);
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -1947,6 +1955,10 @@ fn placeholder_region(block: usize, limit: usize) -> (bool, usize) {
         return (false, block.saturating_add(1));
     }
     let is_placeholder = region.region_type & PLACEHOLDER_RESERVATION != 0;
+    #[cfg(test)]
+    if BATCH2_PLACEHOLDER_BASELINE.get() {
+        return (is_placeholder, block.saturating_add(1));
+    }
     let address = block * BLOCK;
     let end = region.allocation_base.checked_add(region.region_size);
     let next = end
@@ -4094,6 +4106,79 @@ mod tests {
         // SAFETY: our unsplit reservation.
         assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
         eprintln!("PLACEHOLDER_REGION_BENCH queries={} -> {} base_ns={:?} candidate_ns={:?}", old.1, new.1, samples[0], samples[1]);
+    }
+
+    #[test]
+    fn batch2_placeholder_failed_query_stays_single_block() {
+        let block = usize::MAX / BLOCK;
+        assert_eq!(super::placeholder_region(block, block+2), (false, block+1));
+    }
+
+    #[test]
+    #[ignore = "native paired protect_mapped benchmark"]
+    fn batch2_placeholder_production_paired() {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE_PLACEHOLDER, MEM_PRESERVE_PLACEHOLDER, PAGE_NOACCESS, VirtualAlloc2};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        for (name, sizes, is_placeholder) in [
+            ("ordered", vec![512usize], true),
+            ("fragmented", (0..48).map(|i| [1usize,2,4,8][i%4]).collect(), true),
+            ("singleton", vec![1], true),
+            ("ordinary", vec![64], false),
+            ("mixed", vec![8,1,16], true),
+        ] {
+            let blocks = sizes.iter().sum::<usize>();
+            let bytes = blocks*BLOCK;
+            let at = unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), bytes,
+                MEM_RESERVE | if is_placeholder { MEM_RESERVE_PLACEHOLDER } else {0},
+                PAGE_NOACCESS, std::ptr::null_mut(), 0) } as usize;
+            assert_ne!(at,0);
+            let mut offsets = vec![0usize];
+            for &size in &sizes[..sizes.len()-1] {
+                let offset = *offsets.last().unwrap();
+                assert_ne!(unsafe { VirtualFree((at+offset*BLOCK) as *mut _,size*BLOCK,MEM_RELEASE|MEM_PRESERVE_PLACEHOLDER) },0);
+                offsets.push(offset+size);
+            }
+            if name=="mixed" { private_at(at+8*BLOCK,PAGE_READWRITE); }
+            let first=at/BLOCK;
+            let last=first+blocks;
+            let g=super::guards(super::Site::Look);
+            let expected_absent=(first..last).filter(|&b|name!="mixed" || b!=first+8).collect::<Vec<_>>();
+            let expected_held=if is_placeholder {expected_absent.clone()} else {Vec::new()};
+            let expected_protected=if name=="mixed" {vec![first+8]} else {Vec::new()};
+            let run=|baseline:bool| {
+                for b in first..last {
+                    g.absent.remove(b);g.held.remove(b);g.protected.remove(b);g.clean.remove(b);
+                    super::PROTECTED.clear(b);
+                }
+                BATCH2_PLACEHOLDER_BASELINE.set(baseline);
+                BATCH2_PLACEHOLDER_CALLS.set(0);
+                let start=std::time::Instant::now();
+                super::protect_mapped(&g,first,last);
+                let ns=start.elapsed().as_nanos();
+                let calls=BATCH2_PLACEHOLDER_CALLS.get();
+                assert_eq!(g.absent.range(first..last).collect::<Vec<_>>(),expected_absent);
+                assert_eq!(g.held.range(first..last).collect::<Vec<_>>(),expected_held);
+                assert_eq!(g.protected.range(first..last).collect::<Vec<_>>(),expected_protected);
+                assert_eq!(g.clean.range(first..last).collect::<Vec<_>>(),expected_protected);
+                (ns,calls)
+            };
+            let (old,new)=(run(true),run(false));
+            assert_eq!(old.1,expected_absent.len());
+            assert!(new.1<=old.1);
+            if name=="ordered" {assert_eq!(new.1,1);}
+            if name=="fragmented" {assert_eq!(new.1,sizes.len());}
+            if name=="mixed" {assert_eq!(new.1,2);}
+            for pair in 0..16 {
+                let (a,b)=if pair%2==0 {(run(true),run(false))} else {let b=run(false);(run(true),b)};
+                let (aa1,aa2)=(run(true),run(true));
+                assert_eq!((a.1,b.1),(old.1,new.1));
+                println!("BATCH2_PLACEHOLDER name={name} blocks={blocks} pair={pair} baseline_ns={} candidate_ns={} aa1_ns={} aa2_ns={} queries={}/{} oracle=exact",a.0,b.0,aa1.0,aa2.0,a.1,b.1);
+            }
+            for b in first..last {g.absent.remove(b);g.held.remove(b);g.protected.remove(b);g.clean.remove(b);super::PROTECTED.clear(b);}
+            drop(g);
+            BATCH2_PLACEHOLDER_BASELINE.set(false);
+            for offset in offsets {assert_ne!(unsafe { VirtualFree((at+offset*BLOCK) as *mut _,0,MEM_RELEASE) },0);}
+        }
     }
 
     /// A placeholder of `blocks` blocks, each its own.
