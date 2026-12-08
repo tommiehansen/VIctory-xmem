@@ -7248,6 +7248,103 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
     }
 
+
+    // exercise the real guest copy entry point with ordinary nonplaced buffers.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "native guest copy fallback qualification"]
+    fn b10_guest_copy_fallback() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().expect("native host");
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        #[repr(C)]
+        struct Location {
+            resource: This,
+            kind: u32,
+            footprint: PlacedFootprint,
+        }
+        type Copy = extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
+        let queue_iid = guid(0x0ec870a6,0x5d7e,0x4c22,[0x8c,0xfc,0x5b,0xaa,0xe0,0x76,0x16,0xed]);
+        let allocator_iid = guid(0x6102dee4,0xaf59,0x4b09,[0xb9,0x99,0xb4,0x4d,0x73,0xf0,0x9b,0x24]);
+        let list_iid = guid(0x5b160d0f,0xac1b,0x4185,[0x8b,0xa8,0xb3,0xae,0x42,0xa5,0xa4,0x55]);
+        let mut queue = null;
+        let queue_desc = [0u32;4];
+        assert_eq!(crate::queue::create(null,queue_desc.as_ptr().cast(),&queue_iid,&mut queue),S_OK);
+        for seed in [0u32,1] {
+            for format in [28u32,71,98] {
+                for size in [256u32,2048] {
+                    let mut target = null;
+                    assert_eq!(create_committed(null,&PROPERTIES,0,&texture(size as u64,size,format,1),0x400,null.cast(),iid,&mut target),S_OK);
+                    let native = host_resource(target).expect("host texture");
+                    let desc = unsafe { native.GetDesc() };
+                    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                    let(mut rows,mut row,mut len)=(0u32,0u64,0u64);
+                    unsafe { host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut footprint),Some(&mut rows),Some(&mut row),Some(&mut len)); }
+                    assert!(rows>0 && row>0 && len>0 && row<=u64::from(footprint.Footprint.RowPitch));
+                    let fp=footprint.Footprint;
+                    let mut source=null;
+                    assert_eq!(create_committed(null,&PROPERTIES,0,&buffer(len+512),0,null.cast(),iid,&mut source),S_OK);
+                    let(data,capacity)=buffer_bytes(source).unwrap();
+                    assert!(capacity>=len+512);
+                    let at=unsafe {data.add(512)};
+                    assert!(!crate::um::placeable(at as u64,len),"ordinary source must refuse direct placement");
+                    let pattern:Vec<u8>=(0..len as usize).map(|i|(i.wrapping_mul(if seed==0 {37}else{113})^(i>>6)^(i>>16)^(seed as usize*157)) as u8).collect();
+                    unsafe {std::ptr::copy_nonoverlapping(pattern.as_ptr(),at,pattern.len());}
+                    let guest=PlacedFootprint{offset:512,format,width:fp.Width,height:fp.Height,depth:fp.Depth,row_pitch:fp.RowPitch};
+                    assert_eq!(guest.bytes(),Some(len));
+                    let from=Location{resource:source,kind:1,footprint:guest};
+                    let to=Location{resource:target,kind:0,footprint:PlacedFootprint{offset:0,..guest}};
+                    let rb=host.read_back_buffer(len).unwrap();
+                    for sample in 0..4 {
+                        let(mut allocator,mut list)=(null,null);
+                        assert_eq!(crate::list::create_allocator(null,0,&allocator_iid,&mut allocator),S_OK);
+                        assert_eq!(crate::list::create_list(null,0,0,allocator,null,&list_iid,&mut list),S_OK);
+                        let start=std::time::Instant::now();
+                        slot::<Copy>(list,0x80)(list,&to,0,0,0,&from,null.cast());
+                        let record=start.elapsed().as_nanos();
+                        assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
+                        slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
+                        crate::queue::before_sync();
+                        crate::host::settle_for_fence();
+                        let total=start.elapsed().as_nanos();
+                        let back=host.new_list().unwrap();
+                        crate::list::ensure_state(&back,target,0x800);
+                        let native=host_resource(target).unwrap();
+                        let into=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:unsafe{std::mem::transmute_copy(&rb)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:footprint}
+                        };
+                        let out=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:unsafe{std::mem::transmute_copy(native)},Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                        };
+                        unsafe{back.list.CopyTextureRegion(&into,0,0,0,&out,None);}
+                        back.close();
+                        host.execute(&[&back]);
+                        let mut mapped=std::ptr::null_mut();
+                        unsafe {
+                            host.device.GetDeviceRemovedReason().unwrap();
+                            rb.Map(0,None,Some(&mut mapped)).unwrap();
+                            let got=std::slice::from_raw_parts(mapped.cast::<u8>(),len as usize);
+                            for y in 0..rows as usize {
+                                let i=y*fp.RowPitch as usize;
+                                assert_eq!(&got[i..i+row as usize],&pattern[i..i+row as usize]);
+                            }
+                            rb.Unmap(0,None);
+                        }
+                        slot::<Release>(list,0x10)(list);
+                        slot::<Release>(allocator,0x10)(allocator);
+                        println!("B10_GUEST_FALLBACK_EXACT seed={seed} format={format} size={size} sample={sample} record_ns={record} total_ns={total}");
+                    }
+                    slot::<Release>(source,0x10)(source);
+                    slot::<Release>(target,0x10)(target);
+                }
+            }
+        }
+        slot::<Release>(queue,0x10)(queue);
+    }
+
     #[test]
     fn texture_floor_scales_with_vram_budget() {
         const GIB: u64 = 1 << 30;
