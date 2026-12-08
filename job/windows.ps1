@@ -1,0 +1,31 @@
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$env:CARGO_INCREMENTAL = '0'
+$root = Join-Path $env:RUNNER_TEMP 'hwrt-cache-source'
+$payload = $env:CI_ARTIFACT_DIR
+New-Item -ItemType Directory -Force $root,$payload | Out-Null
+git init -q $root
+git -C $root config core.autocrlf false
+git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git 05db5ead5e46be772f5bfce9464ffc79eed34c90
+git -C $root checkout --detach FETCH_HEAD
+if ((git -C $root rev-parse HEAD).Trim() -ne '05db5ead5e46be772f5bfce9464ffc79eed34c90') { throw 'source mismatch' }
+if ((git -C $root hash-object crates/victory-gpu/src/hwrt.rs).Trim() -ne 'a47d91692fa7acfd8af8eab7c929dc371b90ce8b') { throw 'source blob mismatch' }
+if ((git -C $root hash-object crates/victory-gpu/src/hwrt/decoded_cache.rs).Trim() -ne '73b7f7d1e90b84c9fd0b6438cb86fa62ddc89bb2') { throw 'cache blob mismatch' }
+if ((git -C $root hash-object crates/victory-gpu/src/hwrt/decoded_cache_bench.rs).Trim() -ne '3578de38b81488fff0de07b44c0a0e4d8404365f') { throw 'fixture mismatch' }
+rustup toolchain install stable --profile minimal
+Push-Location $root
+try {
+    $rows = @(cargo +stable test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json)
+    $targets = @($rows | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
+    if ($targets.Count -ne 1) { throw "expected exactly one test binary: $($targets.Count)" }
+    $exe = Join-Path $payload 'gpu-tests.exe'
+    Copy-Item $targets[0] $exe
+    $list = @(& $exe --list)
+    if (-not ($list -contains 'hwrt::decoded_cache_bench::evicted_uploads_remain_gpu_readable: test')) { throw 'fixture missing' }
+    $list | Set-Content -Encoding utf8 (Join-Path $payload 'tests.txt')
+    & $exe hwrt::decoded_cache::tests:: --test-threads=1
+    $env:VICTORY_D3D12_WARP = '1'
+    & $exe hwrt::decoded_cache_bench::evicted_uploads_remain_gpu_readable --ignored --nocapture --test-threads=1
+    $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    @("source=05db5ead5e46be772f5bfce9464ffc79eed34c90","production=fde29e47f2fafc4df259609386eb4c94d55a3fb2","fixture=3578de38b81488fff0de07b44c0a0e4d8404365f","sha256=$hash") | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
+} finally { Pop-Location }
