@@ -27,3 +27,5 @@ print('B9_WHOLE_RESULT '+json.dumps(result),flush=True)
 (root/'result.json').write_text(json.dumps(result,indent=2))
 # No noise subtraction: report raw signed results and A/A; positive timing requires investigation.
 print('B9_WHOLE_STRICT_PASS',all(x['delta_percent']<=0 for x in result.values()),flush=True)
+
+assert all(x['wins']==8 and x['delta_percent']<=0 for x in result.values()), 'not all paired blocks improved'
