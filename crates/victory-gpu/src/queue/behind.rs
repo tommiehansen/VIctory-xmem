@@ -604,10 +604,10 @@ enum Job {
     Value(crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
     /// they run in.
-    Run(usize, Vec<crate::list::Detached>, Vec<usize>),
+    Run(usize, Vec<crate::list::Detached>, Vec<usize>, crate::semantic_title::Boundary),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
     /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    Lists(usize, Recordings, crate::semantic_title::Boundary),
     /// Parts taken along with a submission ([`crate::host::JOINS`]): the queue
     /// of the latest merged run, the lists and order, `parts` where a GPU
     /// `joint()` barrier is needed (after a folded Wait/Value or queue switch),
@@ -621,6 +621,7 @@ enum Job {
         Vec<(usize, u64)>,
         bool,
         usize,
+        crate::semantic_title::Boundary,
     ),
     /// A signal of the queue's.
     Signal(usize, u64),
@@ -651,7 +652,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -661,11 +662,11 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings, boundary) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
-        let jobs = jobs_of(queue as This, &lists);
+        let jobs = jobs_of(queue as This, &lists, boundary);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -710,7 +711,7 @@ impl Work for Job {
 
     fn units(&self) -> usize {
         match self {
-            Job::Run(_, _, order) | Job::Joined(_, _, order, ..) => order.len(),
+            Job::Run(_, _, order, _) | Job::Joined(_, _, order, ..) => order.len(),
             _ => 0,
         }
     }
@@ -747,10 +748,10 @@ impl Work for Job {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
-        let (count, lists, signals) = match self {
-            Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
-            Job::Joined(_, lists, order, _, signals, _, merged) => {
-                (1 + *merged, (&*lists, &*order), &signals[..])
+        let (count, lists, signals, boundary) = match self {
+            Job::Run(_, lists, order, boundary) => (1, (&*lists, &*order), &[][..], *boundary),
+            Job::Joined(_, lists, order, _, signals, _, merged, boundary) => {
+                (1 + *merged, (&*lists, &*order), &signals[..], *boundary)
             }
             _ => return Err(next),
         };
@@ -772,7 +773,8 @@ impl Work for Job {
                 }
             }
             Job::Signal(..) => {}
-            Job::Run(_, more, order) => {
+            Job::Run(_, more, order, next_boundary) => {
+                if !crate::semantic_title::joinable(boundary, *next_boundary) { return Err(next); }
                 let runs: Vec<&crate::host::HostList> =
                     order.iter().map(|&i| more[i].host()).collect();
                 if count >= most
@@ -794,10 +796,10 @@ impl Work for Job {
             mut sync_pending,
             mut merged_runs,
         ) = match taken {
-            Job::Run(queue, lists, order) => {
+            Job::Run(queue, lists, order, _) => {
                 (queue, lists, order, Vec::new(), Vec::new(), false, 0usize)
             }
-            Job::Joined(queue, lists, order, parts, signals, sync_pending, merged_runs) => {
+            Job::Joined(queue, lists, order, parts, signals, sync_pending, merged_runs, _) => {
                 (queue, lists, order, parts, signals, sync_pending, merged_runs)
             }
             other => {
@@ -807,7 +809,7 @@ impl Work for Job {
         };
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(next_queue, more, then) => {
+            Job::Run(next_queue, more, then, _) => {
                 // Consecutive `ExecuteCommandLists` on the same title queue
                 // with no folded Wait/Value in between have no implicit GPU
                 // barrier in D3D12 (and each `HostList` resets `ran`/`dirty`
@@ -838,6 +840,7 @@ impl Work for Job {
             signals,
             sync_pending,
             merged_runs,
+            boundary,
         );
         Ok(run)
     }
@@ -864,7 +867,7 @@ impl Work for Job {
         match self {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
-            Job::Run(queue, lists, order) => {
+            Job::Run(queue, lists, order, boundary) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
@@ -873,12 +876,12 @@ impl Work for Job {
                 #[cfg(feature = "diagnostics")]
                 crate::host::rtstamps::queued(queue, 1, lists.iter().map(|l| l.host().list.key()));
                 match crate::host::host() {
-                    Some(host) => host.execute_late(lists, order),
+                    Some(host) => crate::semantic_title::with_boundary(boundary, || host.execute_late(lists, order)),
                     None => drop(lists),
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
-            Job::Joined(queue, lists, order, parts, signals, _, merged_runs) => {
+            Job::Joined(queue, lists, order, parts, signals, _, merged_runs, boundary) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
@@ -896,7 +899,7 @@ impl Work for Job {
                     lists.iter().map(|l| l.host().list.key()),
                 );
                 match crate::host::host() {
-                    Some(host) => host.execute_parts(lists, order, &parts),
+                    Some(host) => crate::semantic_title::with_boundary(boundary, || host.execute_parts(lists, order, &parts)),
                     None => drop(lists),
                 }
                 // (A part that had no list is one all the same.)
@@ -1105,6 +1108,7 @@ pub(super) fn drain() {
 /// ([`crate::list::thin`]: with a host every list of the title's is one): its
 /// parts are known when they are translated ([`Job::Lists`]).
 pub(super) fn submit(this: This, lists: &[This]) {
+    let boundary = crate::semantic_title::submission_boundary();
     let queue = this as usize;
     #[cfg(feature = "diagnostics")]
     crate::host::rtstamps::submitted(queue, super::queue(this).kind);
@@ -1115,7 +1119,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
     let before = QUEUED.fetch_add(1, Relaxed);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-    lane().push(queue, [Job::Lists(queue, recordings)]);
+    lane().push(queue, [Job::Lists(queue, recordings, boundary)]);
     room(before + 1);
 }
 
@@ -1130,7 +1134,7 @@ fn room(queued: u64) {
 }
 
 /// What a submission of `lists` is in the line.
-fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
+fn jobs_of(this: This, lists: &[This], boundary: crate::semantic_title::Boundary) -> Vec<Job> {
     let queue = this as usize;
     // In one piece up to the first list that waits for a memory value; the
     // rest part by part, each behind its waits.
@@ -1155,12 +1159,12 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     if first > 0 {
         let (taken, order) = crate::list::detach(&lists[..first]);
-        jobs.push(Job::Run(queue, taken, order));
+        jobs.push(Job::Run(queue, taken, order, boundary));
     }
     if first < lists.len() {
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
             jobs.extend(waits.into_iter().map(Job::Value));
-            jobs.push(Job::Run(queue, taken, order));
+            jobs.push(Job::Run(queue, taken, order, boundary));
         }
     }
     jobs
