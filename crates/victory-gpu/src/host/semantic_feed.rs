@@ -859,6 +859,118 @@ fn dr15_heap_dedup_warp_exact(){
     }
 }
 
+// Conservative dirty-page capture versus ordinary immutable upload.
+// This is a separate candidate, not a replacement for forced exact-dedup
+// assertions. All bytes are checked at every actual GPU consumer.
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="explicit isolated journal mode, native D3D12 consumer"]
+fn dr15_heap_journal_warp_exact(){
+    use super::*;
+    use crate::semantic_observer as events;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE};
+    const CHUNK:usize=4<<20;
+    const N:usize=3*CHUNK;
+    let enabled=std::env::var("VICTORY_HEAP_JOURNAL").as_deref()==Ok("1");
+    let watched=std::env::var("DR15_WATCHED_HEAP").as_deref()==Ok("1");
+    assert_ne!(std::env::var("VICTORY_HEAP_DEDUP").as_deref(),Ok("1"));
+    let host=super::host().expect("native D3D12 device");
+    let flags=MEM_COMMIT|MEM_RESERVE|if watched{0x20_0000}else{0};
+    let base=unsafe{VirtualAlloc(std::ptr::null(),N,flags,PAGE_READWRITE)} as usize;
+    assert_ne!(base,0);
+    let mut expected=vec![0x31u8;N];
+    unsafe{std::ptr::copy_nonoverlapping(expected.as_ptr(),base as *mut u8,N);}
+    events::hooked();events::graphics_hooked();
+    events::reserved(base,N,0,0x27,0);events::graphics_cards_own(&[]);
+    let replica=unsafe{admit(Span::new(base,N).unwrap(),host.uav_buffer(N as u64).unwrap(),false,false)}.unwrap();
+    let back=host.read_back_buffer(N as u64).unwrap();
+    let list=host.new_list().unwrap();
+    let consume=|expected:&[u8]|{
+        list.mark_semantic_use();
+        list.keep(&replica.shadow.buffer);list.keep(&back);
+        unsafe{list.list.CopyBufferRegion(&back,0,&replica.shadow.buffer,0,N as u64);}
+        list.close();host.execute(&[&list]);
+        let upload=crate::shadow::card_stats()[0];
+        unsafe{
+            let mut data=std::ptr::null_mut();
+            back.Map(0,None,Some(&mut data)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected);
+            back.Unmap(0,None);
+        }
+        list.reset();upload
+    };
+    assert_eq!(consume(&expected),N as u64);
+    for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
+    assert_eq!(consume(&expected),N as u64);
+    let sparse_before=crate::semantic_heap::JOURNAL_CAPTURED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
+    for frame in 0..16usize{
+        let start=std::time::Instant::now();
+        for chunk in 0..3{
+            let at=chunk*CHUNK+frame*4096+128;
+            if frame%4!=0{
+                // Include same-value dirty stores; a journal is not a
+                // byte-difference proof, so these still upload one page.
+                let value=if frame%4==1{expected[at]}else{frame as u8};
+                expected[at]=value;
+                unsafe{((base+at) as *mut u8).write_volatile(value);}
+            }
+            events::graphics_written(base+chunk*CHUNK,CHUNK,0);
+        }
+        announce+=start.elapsed().as_nanos();
+        let bytes=consume(&expected);wall+=start.elapsed().as_nanos();
+        assert_eq!(bytes,if enabled&&watched{if frame%4==0{0}else{3*4096}}else{N as u64});
+        uploaded+=bytes;
+    }
+    let sparse=crate::semantic_heap::JOURNAL_CAPTURED_BYTES.load(std::sync::atomic::Ordering::Relaxed)-sparse_before;
+    assert_eq!(sparse,if enabled&&watched{147456}else{0});
+    println!("DR15_JOURNAL_WORKLOAD_EXACT scenario=sparse enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
+        u8::from(enabled),16*N);
+    let asks_before=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
+    let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
+    for frame in 0..16usize{
+        let value=0x60+frame as u8;let len=if frame%2==0{CHUNK}else{CHUNK/2};
+        for chunk in 0..3{
+            let at=chunk*CHUNK;expected[at..at+len].fill(value);
+            unsafe{((base+at) as *mut u8).write_bytes(value,len);}
+        }
+        let start=std::time::Instant::now();
+        for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
+        announce+=start.elapsed().as_nanos();
+        let bytes=consume(&expected);wall+=start.elapsed().as_nanos();
+        assert_eq!(bytes,N as u64);uploaded+=bytes;
+    }
+    let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-asks_before;
+    if enabled&&watched{assert!(asks>0 && asks<48,"dense cooldown must skip actual kernel asks");}
+    else{assert_eq!(asks,0);}
+    println!("DR15_JOURNAL_WORKLOAD_EXACT scenario=dense enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
+        u8::from(enabled),16*N);
+    // Transition to sparse again; full fallback may persist during the
+    // finite cooldown, but at least one later cut must be sparse.
+    let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
+    let mut recovered=0usize;
+    for frame in 0..16usize{
+        for chunk in 0..3{
+            let at=chunk*CHUNK+frame*4096+128;
+            expected[at]=0xa0+frame as u8;
+            unsafe{((base+at) as *mut u8).write_volatile(expected[at]);}
+        }
+        let start=std::time::Instant::now();
+        for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
+        announce+=start.elapsed().as_nanos();
+        let bytes=consume(&expected);wall+=start.elapsed().as_nanos();
+        assert!((3*4096..=N as u64).contains(&bytes));
+        if bytes==3*4096{recovered+=1;}
+        if !enabled||!watched{assert_eq!(bytes,N as u64);}
+        uploaded+=bytes;
+    }
+    assert_eq!(recovered>0,enabled&&watched);
+    println!("DR15_JOURNAL_WORKLOAD_EXACT scenario=recovery enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
+        u8::from(enabled),16*N);
+    println!("DR15_JOURNAL_GPU_EXACT enabled={} watched={} dense_asks={asks} recovered={recovered} sparse_bytes={sparse}",
+        u8::from(enabled),u8::from(watched));
+}
+
 /// Paired native replay. Separate processes run the baseline and candidate
 /// because the title's semantic admission is deliberately process-lifetime.
 /// Both execute actual HostList::refresh/Host::execute/CardPlan and a GPU

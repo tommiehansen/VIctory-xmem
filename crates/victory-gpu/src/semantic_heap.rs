@@ -545,6 +545,94 @@ const DEDUP_MIN:usize=1<<20;
 const DEDUP_MAX:usize=8<<20;
 const DEDUP_ENTRIES:usize=8;
 
+#[cfg(windows)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct JournalEntry {
+    span:Span,
+    revision:u64,
+    cut:u64,
+    cooldown:u8,
+}
+
+#[cfg(windows)]
+pub(crate) struct JournalTicket {
+    span:Span,
+    revision:u64,
+    epoch:u64,
+    previous:Option<JournalEntry>,
+}
+
+#[cfg(windows)]
+pub(crate) struct JournalCapture {
+    ticket:JournalTicket,
+    // None means full ordinary capture. An empty Vec is a clean cut.
+    runs:Option<Vec<(usize,usize)>>,
+    cut:u64,
+    cooldown:u8,
+    unavailable:bool,
+}
+
+#[cfg(windows)]
+impl JournalTicket {
+    pub(crate) fn capture(self)->JournalCapture{
+        let previous=self.previous;
+        if let Some(old)=previous.filter(|e|e.cooldown!=0){
+            return JournalCapture{ticket:self,runs:None,cut:0,cooldown:old.cooldown-1,unavailable:false};
+        }
+        let prior=previous.map_or(0,|e|e.cut);
+        let Some((cut,masks))=crate::watch::semantic_event_cut(self.span.start(),self.span.end(),prior)else{
+            return JournalCapture{ticket:self,runs:None,cut:0,cooldown:0,unavailable:true};
+        };
+        // A rearm is a full capture, not evidence of high density.
+        if prior==0{
+            return JournalCapture{ticket:self,runs:None,cut,cooldown:0,unavailable:false};
+        }
+        let selected=masks.iter().map(|m|m.count_ones() as usize).sum::<usize>();
+        // Copy dirty pages even when their bytes equal the prior version.
+        // Dense or fragmented spans use the original full copy; after
+        // eight such calls, rearm the journal from a fresh full capture.
+        let runs=journal_runs(&masks,self.span.len());
+        let dense=selected*2>=self.span.len()/4096 || runs.is_none();
+        JournalCapture{ticket:self,runs:if dense{None}else{runs},cut,
+            cooldown:if dense{8}else{0},unavailable:false}
+    }
+}
+
+#[cfg(windows)]
+impl JournalCapture {
+    pub(crate) fn full(&self)->bool{self.runs.is_none()}
+}
+
+// Never bridge a clean gap with newly read live bytes. A later write
+// to that gap belongs to a later cut. Bound fragmentation before capture.
+#[cfg(any(windows,test))]
+fn journal_runs(masks:&[u16],len:usize)->Option<Vec<(usize,usize)>>{
+    if len==0 || len%(64<<10)!=0 || masks.len()!=len/(64<<10){return None;}
+    let mut runs:Vec<(usize,usize)>=Vec::new();
+    for (block,&mask) in masks.iter().enumerate(){
+        let mut bits=mask;
+        while bits!=0{
+            let first=bits.trailing_zeros() as usize;
+            let count=(bits>>first).trailing_ones() as usize;
+            bits&=!((((1u32<<count)-1)<<first) as u16);
+            let at=(block*16+first)*4096;
+            let end=at+count*4096;
+            if let Some(last)=runs.last_mut().filter(|r|r.1==at){last.1=end;}
+            else{
+                if runs.len()>=64{return None;}
+                runs.push((at,end));
+            }
+        }
+    }
+    Some(runs)
+}
+
+#[cfg(all(windows,test))]
+pub(crate) static JOURNAL_CAPTURED_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(windows,test))]
+pub(crate) static JOURNAL_FULL_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+
 struct LastSent {
     span:Span,
     bytes:Arc<SnapshotBytes>,
@@ -908,6 +996,8 @@ pub(crate) struct Graphics {
     proof: Option<HeapProof>,
     pending: VecDeque<Capture>,
     last_sent:VecDeque<LastSent>,
+    #[cfg(windows)] journal_cuts:VecDeque<JournalEntry>,
+    #[cfg(windows)] journal_unavailable:VecDeque<Span>,
     // Up to two reusable allocations within the original aggregate
     // 8 MiB spare limit. Disjoint producer tickets can take separate
     // scratch without allocating/zeroing a multi-megabyte Vec each time.
@@ -1196,6 +1286,66 @@ impl Graphics {
 
     fn forget_sent(&mut self,span:Span){
         self.last_sent.retain(|entry|!entry.span.overlaps(span));
+        #[cfg(windows)]
+        self.journal_cuts.retain(|entry|!entry.span.overlaps(span));
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn journal_ticket(&mut self,span:Span)->Option<JournalTicket>{
+        let proof=self.proof.as_ref()?;
+        if self.poisoned || self.model.is_some() || !proof.span.contains(span) ||
+            !(DEDUP_MIN..=DEDUP_MAX).contains(&span.len()) ||
+            span.start()%(64<<10)!=0 || span.end()%(64<<10)!=0{return None;}
+        let offset=span.start()-proof.span.start();
+        if intersection(&proof.excluded,offset,offset+span.len()).is_some() ||
+            self.journal_unavailable.iter().any(|s|*s==span){return None;}
+        // A pending overlapping producer would make its historical cut
+        // ambiguous. Ordinary capture preserves the original wait path.
+        if !self.unlocked.is_empty(){return None;}
+        let previous=self.journal_cuts.iter().find(|e|e.span==span).copied();
+        Some(JournalTicket{span,revision:self.revision,epoch:proof.epoch,previous})
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn publish_journal(&mut self,capture:JournalCapture,
+        arena:Option<crate::host::send::EventStaging>,mut read:impl FnMut(usize,&mut[u8])->bool)
+        ->Option<Option<crate::host::send::DeferredEventCopy>>{
+        let JournalCapture{ticket,runs,cut,cooldown,unavailable}=capture;
+        let span=ticket.span;
+        if self.poisoned || !self.proof.as_ref().is_some_and(|p|p.epoch==ticket.epoch){return None;}
+        if let Some(previous)=ticket.previous{
+            if !self.journal_cuts.iter().any(|e|*e==previous){return None;}
+        }else if self.revision!=ticket.revision{return None;}
+        let owed=if let Some(runs)=runs{
+            self.forget_sent(span);
+            self.changed();
+            self.statements=self.statements.saturating_add(1);
+            self.announced_bytes=self.announced_bytes.saturating_add(span.len() as u64);
+            for (from,to) in runs{
+                let piece=Span::new(span.start().checked_add(from)?,to-from)?;
+                if !self.capture(piece,&mut read){return Some(None);}
+                #[cfg(test)]
+                JOURNAL_CAPTURED_BYTES.fetch_add((to-from) as u64,std::sync::atomic::Ordering::Relaxed);
+            }
+            None
+        }else{
+            // The same ordinary unlocked copy and fallback, not a second
+            // write-back snapshot. Its readiness still protects the cut.
+            let owed=self.announced_staged(span,arena,&mut read);
+            #[cfg(test)]
+            JOURNAL_FULL_BYTES.fetch_add(span.len() as u64,std::sync::atomic::Ordering::Relaxed);
+            owed
+        };
+        if !self.poisoned{
+            if unavailable{
+                if self.journal_unavailable.len()>=DEDUP_ENTRIES{self.journal_unavailable.pop_front();}
+                self.journal_unavailable.push_back(span);
+            }else{
+                if self.journal_cuts.len()>=DEDUP_ENTRIES{self.journal_cuts.pop_front();}
+                self.journal_cuts.push_back(JournalEntry{span,revision:self.revision,cut,cooldown});
+            }
+        }
+        Some(owed)
     }
 
     fn take_dedup_scratch(&mut self,len:usize)->SnapshotBytes{
@@ -1731,6 +1881,86 @@ mod tests {
         g.reserve(s(100,50));g.reserve(s(150,50));
         g.cards_own(&[(130,140)]);
         g
+    }
+
+    #[test]
+    fn journal_runs_do_not_copy_clean_gaps(){
+        assert_eq!(journal_runs(&[0x8001,0x0001],128<<10),Some(vec![(0,4096),(15*4096,17*4096)]));
+        assert_eq!(journal_runs(&[0,0],128<<10),Some(vec![]));
+        assert_eq!(journal_runs(&[0xffff,0xffff],128<<10),Some(vec![(0,128<<10)]));
+        assert!(journal_runs(&[0x5555;16],1<<20).is_none());
+        assert!(journal_runs(&[1],1<<20).is_none());
+        println!("DR15_JOURNAL_RUNS_EXACT gaps=1 contiguous=1 bounded=1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore="requires isolated Windows write-watch journal"]
+    fn dr15_journal_only_history_exact(){
+        use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,MEM_RESERVE,MEM_COMMIT,MEM_RELEASE,PAGE_READWRITE};
+        let n=1<<20;
+        let base=unsafe{VirtualAlloc(std::ptr::null(),n,MEM_RESERVE|MEM_COMMIT|0x20_0000,PAGE_READWRITE)} as usize;
+        assert_ne!(base,0);
+        let live=unsafe{std::slice::from_raw_parts_mut(base as *mut u8,n)};
+        live.fill(0x31);
+        let span=s(base,n);
+        let mut g=Graphics::default();g.reserve(span);g.cards_own(&[]);
+        let proof=g.begin(span,false,false,|_,b|{b.copy_from_slice(live);true}).unwrap();
+        g.take(&proof).unwrap();
+        let initial=g.journal_ticket(span).unwrap().capture();
+        assert!(initial.full());
+        assert!(g.publish_journal(initial,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+        assert_eq!(g.take(&proof).unwrap().writes.iter().map(Capture::len).sum::<usize>(),n);
+        // Same-value stores remain dirty and are safe conservative writes.
+        unsafe{live.as_mut_ptr().add(17).write_volatile(0x31);}
+        let cut=g.journal_ticket(span).unwrap().capture();
+        assert_eq!(cut.runs.as_deref(),Some(&[(0,4096)][..]));
+        // A later dirty clean-gap page must not be copied by this cut.
+        live[2*4096+17]=0x92;
+        assert!(g.publish_journal(cut,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+        let first=g.take(&proof).unwrap();
+        assert_eq!(first.writes.len(),1);
+        assert_eq!(first.writes[0].offset,0);
+        assert_eq!(first.writes[0].len(),4096);
+        let next=g.journal_ticket(span).unwrap().capture();
+        assert_eq!(next.runs.as_deref(),Some(&[(2*4096,3*4096)][..]));
+        assert!(g.publish_journal(next,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+        let second=g.take(&proof).unwrap();
+        assert_eq!(second.writes[0].offset,2*4096);
+        assert_eq!(second.writes[0].cpu_bytes().unwrap()[17],0x92);
+        // Overlap invalidates the historical proof; stale tickets cannot
+        // publish even if the kernel had returned a successful cut.
+        let stale=g.journal_ticket(span).unwrap().capture();
+        assert!(g.announced(s(base+64,1),|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}));
+        assert!(g.publish_journal(stale,None,|_,_|panic!("stale read")).is_none());
+        g.take(&proof).unwrap();
+        live.fill(0x77);
+        let cold=g.journal_ticket(span).unwrap().capture();
+        assert!(cold.full());
+        assert!(g.publish_journal(cold,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+        g.take(&proof).unwrap();
+        live.fill(0x66);
+        let dense=g.journal_ticket(span).unwrap().capture();
+        assert!(dense.full());assert_eq!(dense.cooldown,8);
+        assert!(g.publish_journal(dense,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+        g.take(&proof).unwrap();
+        for i in 0..8{
+            live[17]=i;
+            let fallback=g.journal_ticket(span).unwrap().capture();
+            assert!(fallback.full());assert_eq!(fallback.cooldown,7-i);
+            assert!(g.publish_journal(fallback,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+            g.take(&proof).unwrap();
+        }
+        let rearm=g.journal_ticket(span).unwrap().capture();
+        assert!(rearm.full());assert_eq!(rearm.cooldown,0);
+        assert!(g.publish_journal(rearm,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+        g.take(&proof).unwrap();
+        live[4096+19]=0x91;
+        let sparse=g.journal_ticket(span).unwrap().capture();
+        assert_eq!(sparse.runs.as_deref(),Some(&[(4096,8192)][..]));
+        drop(g);
+        assert_ne!(unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)},0);
+        println!("DR15_JOURNAL_HISTORY_EXACT same_value=1 late=1 stale=1 cooldown=8 rearmed=1");
     }
 
     #[test]

@@ -1559,6 +1559,28 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
             // Opt-in larp-amd #248 candidate. Small events retain the
             // original path without consulting the snapshot registry.
             static DEDUP:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+            if len>=1<<20 && !*DEDUP.get_or_init(||std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1")){
+                // A separate default-off conservative journal candidate.
+                // Forced byte dedup retains its original path and gates.
+                static JOURNAL:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
+                if *JOURNAL.get_or_init(||std::env::var("VICTORY_HEAP_JOURNAL").as_deref()==Ok("1")){
+                    let ticket=REGISTRY.get().and_then(|registry|
+                        registry.lock().unwrap_or_else(|e|e.into_inner()).graphics.journal_ticket(span));
+                    if let Some(capture)=ticket.map(|ticket|ticket.capture()){
+                        let arena=if capture.full() && len>4<<20{
+                            crate::host::host().and_then(|host|crate::host::send::EventStaging::reserve_dedicated(host,len))
+                        }else{None};
+                        let mut result=None;
+                        with_registry(|r|result=r.graphics.publish_journal(capture,arena,read_exact));
+                        if let Some(owed)=result{
+                            if let Some(copy)=owed{
+                                if !copy.finish(){with_registry(|r|r.graphics.invalidate(span));}
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
             if len>=1<<20 && *DEDUP.get_or_init(||std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1")){
                 // Taking cache scratch changes no published ownership,
                 // epoch or revision. Preserve a valid clean consumer cut
