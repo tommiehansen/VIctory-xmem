@@ -348,7 +348,8 @@ impl LeanReal {
                 if width <= (before as u64 / 4).max(16) {
                     for key in lo..hi { set.remove(&key); }
                 } else {
-                    set.retain(|v| v.wrapping_sub(lo) >= width);
+                    // The original range predicate avoids the wrapping subtraction in the hot retain loop.
+                    set.retain(|v| *v < lo || *v >= hi);
                 }
                 before - set.len()
             }
