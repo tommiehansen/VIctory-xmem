@@ -1,10 +1,10 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "f0e71590bf19688f0a4ffbd6355eaf9187b0d843",
-  "candidate": "b0a6c74a428e5607bb8526d0b07a56f50f21782c",
+  "baseline": "b551ea87abd3896294b92b7282bb931e4adfd49c",
+  "candidate": "0980717abb81544c284c95c96858f9067c6049d5",
   "inputs": {
-    "job/export.py": "3f21189f10b6d127cdb8a248d259fcc415ea5457",
+    "job/export.py": "c3a56d9d509bccddee3c739edf1a9881b1f2f71a",
     "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
   },
-  "test_family": "batch16-fixed-small-arena-paired-and-texture-exact"
+  "test_family": "batch16-fixed-small-main12b-paired-mixed-exact"
 }
