@@ -1,0 +1,151 @@
+name: SGM - fresh native CardPlan qualification
+on:
+  push:
+    branches:
+      - 'dev/dr15-bounded-native-production-12b7860-20261208'
+concurrency:
+  group: sgm-native-cardplan-replay-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: '1'
+      DR15_REPLAY_FRAMES: '1024'
+      VICTORY_HEAP_DEDUP: '0'
+      VICTORY_HEAP_JOURNAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify source and fetch independent baseline
+        shell: pwsh
+        run: |
+          git merge-base --is-ancestor 99b6d0b83fbf9be5a29b0f8a893633fbeed133a9 HEAD
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ((git rev-parse '99b6d0b83fbf9be5a29b0f8a893633fbeed133a9^').Trim() -ne '12b7860fdc93180db8d6e084815f3744bb2b7e57') { exit 1 }
+          $candidatePaths = @(git diff --name-only 99b6d0b83fbf9be5a29b0f8a893633fbeed133a9 HEAD)
+          if (($candidatePaths -join ',') -ne '.github/workflows/dr15-bounded-native.yml,.github/workflows/dr15-native-cardplan.yml,crates/victory-gpu/src/host.rs,crates/victory-gpu/src/host/send.rs,crates/victory-gpu/src/host/send/native_event.rs,validation/dr15-replay-assess.py,validation/sgm-windows-compiler-cache.py') { exit 1 }
+          $paths = @(git diff --name-only '99b6d0b83fbf9be5a29b0f8a893633fbeed133a9^' '99b6d0b83fbf9be5a29b0f8a893633fbeed133a9')
+          if (($paths -join ',') -ne 'crates/victory-gpu/src/host.rs,crates/victory-gpu/src/shadow.rs') { exit 1 }
+          git worktree add --detach "$env:RUNNER_TEMP/dr15-baseline" 99b6d0b83fbf9be5a29b0f8a893633fbeed133a9
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - run: rustup show
+      - name: Check shared Windows dependency cache
+        id: compiler_cache
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python validation/sgm-windows-compiler-cache.py plan
+      - name: Restore compiled dependencies
+        if: steps.compiler_cache.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.restore_path }}
+          run-id: ${{ steps.compiler_cache.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Start verified compiler object cache
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python validation/sgm-windows-compiler-cache.py start
+      - name: Build both exact source trees before timing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $out = Join-Path $env:RUNNER_TEMP 'dr15-binaries'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $dirs = @("$env:RUNNER_TEMP/dr15-baseline", "$env:GITHUB_WORKSPACE")
+          foreach ($i in 0..1) {
+            Push-Location $dirs[$i]
+            try {
+              $rows = @(cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib --no-run --message-format=json)
+              $code = $LASTEXITCODE
+              foreach ($line in $rows) {
+                try { $row = $line | ConvertFrom-Json } catch { Write-Host $line; continue }
+                if ($row.reason -eq 'compiler-message') { Write-Host $row.message.rendered }
+              }
+              if ($code -ne 0) { exit $code }
+              $exe = @($rows | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
+              if ($exe.Count -ne 1) { throw 'expected one executable' }
+              Copy-Item $exe[0] "$out/$i.exe"
+              Get-FileHash "$out/$i.exe" -Algorithm SHA256 | Format-List
+            } finally { Pop-Location }
+          }
+      - name: Record compiler cache hits
+        id: compiler_snapshot
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python validation/sgm-windows-compiler-cache.py finish
+      - name: Disable compiler wrapper before timing
+        shell: pwsh
+        run: |
+          "RUSTC_WRAPPER=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Publish compiled dependency snapshot
+        if: steps.compiler_snapshot.outputs.publish == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.snapshot_path }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          include-hidden-files: true
+      - name: Exact production CardPlan ownership and historical cut controls
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'dr15-binaries'
+          & "$out/1.exe" host::send::native_event::dr15_native_cardplan_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-cardplan-exact.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-cardplan-exact.log -Pattern 'DR15_NATIVE_CARDPLAN_EXACT historical=1 overlap=1 foreign_cut=1 future_cut=1 stale_cut=1 poison=1 clean=1' -Quiet)) { exit 1 }
+      - name: True upstream versus semantic replay and matched upstream A/A
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $out = Join-Path $env:RUNNER_TEMP 'dr15-binaries'
+          $blocks = @('baseline','semantic','semantic','baseline','semantic','baseline','baseline','semantic')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = $blocks[$i]
+            $log = "dr15-replay-$i.log"
+            if ($blocks[$i] -eq 'baseline') {
+              & "$out/0.exe" host::dr15_independent_upstream_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            } else {
+              & "$out/1.exe" host::send::native_event::dr15_native_cardplan_replay_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
+            if ($blocks[$i] -eq 'semantic' -and -not (Select-String -Path $log -Pattern 'DR15_NATIVE_CARDPLAN_REPLAY_EXACT scope=exclusive_read_only_synchronous' -Quiet)) { exit 1 }
+            $env:DR15_REPLAY_MODE = 'baseline'
+            & "$out/0.exe" host::dr15_independent_upstream_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath "dr15-control-$i.log"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path "dr15-control-$i.log" -Pattern 'DR15_REPLAY_EXACT mode=baseline frames=1024 warmup=16 bytes=1048576' -Quiet)) { exit 1 }
+          }
+      - name: Strict original timing decisions (separate source evidence)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python validation/dr15-replay-assess.py --aa-control --output dr15-aa-control.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python validation/dr15-replay-assess.py --require-no-regression
+          $status = $LASTEXITCODE
+          if (Test-Path dr15-replay-assessment.md) { Get-Content dr15-replay-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sgm-source-independent-replay
+          path: |
+            dr15-replay-*.log
+            dr15-control-*.log
+            dr15-replay-assessment.md
+            dr15-aa-control.md
+            dr15-cardplan-exact.log
+            windows-output/compiler-cache-report.json
