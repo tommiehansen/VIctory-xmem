@@ -6,11 +6,11 @@ $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
 git -C $root config core.autocrlf false
-git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git a780658b4a042c07bb85a69579a02cd1a2a4d0d5
+git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git d924064a7fc4ffe0d8dd22b91b499f2e48722075
 git -C $root checkout --detach FETCH_HEAD
-if ((git -C $root rev-parse HEAD).Trim() -ne 'a780658b4a042c07bb85a69579a02cd1a2a4d0d5') { throw 'source mismatch' }
+if ((git -C $root rev-parse HEAD).Trim() -ne 'd924064a7fc4ffe0d8dd22b91b499f2e48722075') { throw 'source mismatch' }
 $path = 'crates/victory-gpu/src/host/semantic_feed.rs'
-if ((git -C $root hash-object $path).Trim() -ne '6830005dbdfabd42e0247abaf37ddc57925d1bb3') { throw 'fixture mismatch' }
+if ((git -C $root hash-object $path).Trim() -ne '6ee9c5fd62ff5598f98326ff026d0bcdf12d58f6') { throw 'fixture mismatch' }
 $full = Join-Path $root $path
 $src = [IO.File]::ReadAllText($full)
 $functions = @('dr15_submission_replay_exact','dr15_async_replay_exact','dr15_graphics_replica_warp_exact','dr15_same_resource_concurrent_remap_warp_exact')
@@ -68,5 +68,5 @@ try {
     if ($licenses.Count -eq 0) { throw 'public DXC license missing' }
     for ($i=0; $i -lt $licenses.Count; $i++) { Copy-Item $licenses[$i].FullName (Join-Path $payload "dxc-license-$i.txt") }
     $hash = (Get-FileHash (Join-Path $payload 'gpu-tests.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
-    @("source=a780658b4a042c07bb85a69579a02cd1a2a4d0d5","fixture=6830005dbdfabd42e0247abaf37ddc57925d1bb3","adapter_fixture=$adapted","sha256=$hash","dxc=v1.10.2611") | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
+    @("source=d924064a7fc4ffe0d8dd22b91b499f2e48722075","fixture=6ee9c5fd62ff5598f98326ff026d0bcdf12d58f6","adapter_fixture=$adapted","sha256=$hash","dxc=v1.10.2611") | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
 } finally { Pop-Location }

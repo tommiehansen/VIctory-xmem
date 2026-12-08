@@ -1,15 +1,16 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "a780658b4a042c07bb85a69579a02cd1a2a4d0d5",
+  "candidate": "d924064a7fc4ffe0d8dd22b91b499f2e48722075",
   "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
-  "test_family": "SGM exact production conservative journal alternating full-half and sustained fallback",
+  "test_family": "SGM isolated causal journal phase profiling and full producer write cost (diagnostic, not release)",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host/semantic_feed.rs": "6830005dbdfabd42e0247abaf37ddc57925d1bb3",
+    "crates/victory-gpu/src/host/semantic_feed.rs": "6ee9c5fd62ff5598f98326ff026d0bcdf12d58f6",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
     "validation/dr15-journal-assess.py": "e51670d213ea43bc743c8ef1fb3adcbaab020cb6",
-    "crates/victory-gpu/src/semantic_heap.rs": "e0631f39c9b8a6acc1eee78fe1a3cde843bda84f"
+    "crates/victory-gpu/src/semantic_heap.rs": "e0631f39c9b8a6acc1eee78fe1a3cde843bda84f",
+    "crates/victory-gpu/src/watch.rs": "2a71d8b682842b2576810280ea916933df416069"
   },
   "inputs": {
-    "job/windows.ps1": "225f1f8d93aa4c34e56bbe673cb982a930befd66"
+    "job/windows.ps1": "831f19d7c01a8ee9f2c1f218f2d66e2d8ba2bc2e"
   }
 }
