@@ -6,6 +6,17 @@ Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10
 
 | Old PR | Scope | Historical head | Required new tests | Status |
 |---|---|---|---|---|
-| [#795](https://github.com/lobomfz/VIctory-xmem/pull/795) | Certified depth draw elimination | `a6bba2af604f3a1bc2529982e2c669d923fc9024` | Exact guest activation, pixels/query/statistics/fallback, paired physical GPU timing on supported depth workloads. | assigned |
-| [#703](https://github.com/lobomfz/VIctory-xmem/pull/703) | Direct placed scratch uploads | `60def30d248898f3c98131cbf3533eaa5612836a` | Paired CPU preparation timing, exact sparse bytes/placement, lifetime/fallback. | assigned |
-| [#715](https://github.com/lobomfz/VIctory-xmem/pull/715) | Direct first shadow fills | `f73e2606eea8558c5e7f66bd2b9c5a434454e7a4` | Paired actual Shadow::take timing, sparse/known-write/dirty-range exactness and unchanged-path gates. | assigned |
+| [#795](https://github.com/lobomfz/VIctory-xmem/pull/795) | Certified depth draw elimination | `a6bba2af604f3a1bc2529982e2c669d923fc9024` | Exact guest activation, pixels/query/statistics/fallback, paired physical GPU timing on supported depth workloads. | REJECT: physical timing 59/96, exact 1728/1728; Windows CI pending |
+| [#703](https://github.com/lobomfz/VIctory-xmem/pull/703) | Direct placed scratch uploads | `60def30d248898f3c98131cbf3533eaa5612836a` | Paired CPU preparation timing, exact sparse bytes/placement, lifetime/fallback. | extracted; Windows CI pending |
+| [#715](https://github.com/lobomfz/VIctory-xmem/pull/715) | Direct first shadow fills | `f73e2606eea8558c5e7f66bd2b9c5a434454e7a4` | Paired actual Shadow::take timing, sparse/known-write/dirty-range exactness and unchanged-path gates. | extracted with current word_runs retained; Windows CI pending |
+
+## Batch 1 fresh-base progress
+Base `b2c61bcc49fdd8c687300132c1274f8cd0d06b9e` verified before independent branch creation. Each source commit is exactly one commit ahead, zero behind, no historical ancestry. Qualification-only workflow commits are separate.
+
+| PR | Branch | Source | Windows CI | Disposition |
+|---|---|---|---|---|
+| #795 | `dev/batch1-795-20261208` | `f52afc1bfa0f67223a143266462e1899c25e9d5e` | [47955133750](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47955133750) | Physical performance REJECT; no handoff |
+| #703 | `dev/batch1-703-20261208` | `3e136910baca942dc5d444141442abe96664bf04` | [47955053757](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47955053757) | Pending |
+| #715 | `dev/batch1-715-20261208` | `bd3e6b4479a16e7ee0c01b664f70790e1aea2b2f` | [47955060077](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47955060077) | Pending |
+
+#795: fresh independent Vulkan depth-only producer, actual candidate scanner/planner, unmerged synthetic baseline, identical first draw, cached state and unaffected consumer, no query/predicate or transfer-elimination confounds. RX 9060 XT 16 GB/RADV: 32 cases, 64 validation pairs, 1728 exact benchmark pairs, 1536 timed pairs; 59/96 strict gates. GPU paired medians -43.01% to -13.33%, recording -21.18% to +15.13%, total -19.54% to +4.98%. Technical execution/correctness passed; performance rejected. 16 tiles all-visible block 2: CPU recording 13.660 → 15.575 us (+15.13% paired); total 122.989 → 130.684 us (+4.98%); GPU 8.260 → 6.380 us (-22.87%). 256 tiles all-visible block 0: recording 26.815 → 21.910 us (-18.00%), total 199.179 → 164.814 us (-17.70%), GPU 74.480 → 45.300 us (-39.16%). Not guest D3D12 timing or FPS. Historical combined benchmark results invalid for isolated qualification. Pending Windows result still to be processed. No upstream writes.
