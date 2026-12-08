@@ -60,7 +60,15 @@ fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
 
 #[cfg(windows)]
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-struct MapRange{start:usize,end:usize,stamp:u64}
+struct MapRange{start:usize,end:usize,stamp:u64,gpu_stamp:u64}
+
+#[cfg(windows)]
+struct MappedRange{range:MapRange,baseline:Vec<u8>}
+#[cfg(windows)]
+impl std::ops::Deref for MappedRange{
+    type Target=MapRange;
+    fn deref(&self)->&MapRange{&self.range}
+}
 
 pub(crate) struct Piece {
     pub(crate) version:Version,
@@ -71,8 +79,11 @@ pub(crate) struct Piece {
     last_fence:AtomicU64,
     write_stamp:AtomicU64,
     pending_writers:AtomicU64,
+    // Recording a writer is not the same as submitting it. An already
+    // exposed CPU scope may still publish writes before that submission.
+    submitted_writers:AtomicU64,
     #[cfg(windows)]
-    mapped:std::sync::Mutex<Vec<MapRange>>,
+    mapped:std::sync::Mutex<Vec<MappedRange>>,
 }
 
 pub(crate) struct PieceWriter{
@@ -83,6 +94,7 @@ pub(crate) struct PieceWriter{
 impl PieceWriter{
     pub(crate) fn identity(&self)->usize{Arc::as_ptr(&self.piece) as usize}
     pub(crate) fn submitted(&self){
+        self.piece.submitted_writers.fetch_add(1,Ordering::AcqRel);
         self.piece.write_stamp.fetch_add(1,Ordering::AcqRel);
         if self.pending.swap(false,Ordering::AcqRel){
             self.piece.pending_writers.fetch_sub(1,Ordering::AcqRel);
@@ -203,7 +215,7 @@ impl Book {
             Some((slot,take_units(free,units)?))
         })?;
         let address=self.base+u64::from(slot)*LARGE+u64::from(first)*UNIT+PAD;
-        let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0),write_stamp:AtomicU64::new(0),pending_writers:AtomicU64::new(0),#[cfg(windows)] mapped:std::sync::Mutex::new(Vec::new())});
+        let piece=Arc::new(Piece{version,address,slot,first,units,last_fence:AtomicU64::new(0),write_stamp:AtomicU64::new(0),pending_writers:AtomicU64::new(0),submitted_writers:AtomicU64::new(0),#[cfg(windows)] mapped:std::sync::Mutex::new(Vec::new())});
         // Track the exact reservation before publication so a foreign,
         // retired or already released lease can never alter this book.
         let prior=self.live.insert(address,Placement{piece:piece.clone(),version,published:false,padding_initialized:false});
@@ -331,12 +343,16 @@ pub(crate) mod native {
 
     // One scoped CPU pointer lease per resource (nested Map shares it).
     // Store coverage on the retained placement, never a second registry.
+    static ACTIVE_MAPS:std::sync::atomic::AtomicUsize=std::sync::atomic::AtomicUsize::new(0);
+    pub(crate) fn maps_active()->bool{ACTIVE_MAPS.load(Ordering::Acquire)!=0}
+
     pub(crate) struct MapLease{piece:Arc<Piece>,range:MapRange}
     impl Drop for MapLease{
         fn drop(&mut self){
             let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
-            let i=mapped.iter().position(|r|*r==self.range).expect("live native Map scope");
+            let i=mapped.iter().position(|r|r.range==self.range).expect("live native Map scope");
             mapped.remove(i);
+            ACTIVE_MAPS.fetch_sub(1,Ordering::Release);
         }
     }
 
@@ -397,10 +413,7 @@ pub(crate) mod native {
             }
             if at<end{return None;}
             mapped.try_reserve(1).ok()?;
-            let range=MapRange{start,end,stamp};
-            let index=mapped.partition_point(|r|r.start<=start);
-            mapped.insert(index,range);
-            Some(MapLease{piece:self.piece.clone(),range})
+            self.install_map(&mut mapped,start,end,stamp)
         }
 
         // Called only after validating the live Registry and writer stamp.
@@ -417,7 +430,6 @@ pub(crate) mod native {
         pub(crate) unsafe fn map_scope_captured(&self,start:usize,len:usize,stamp:u64,
             src:Option<*const u8>,captured:(usize,usize))->Option<MapLease>{
             let end=start.checked_add(len)?;
-            let range=MapRange{start,end,stamp};
             let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
             if self.read_stamp()!=Some(stamp) || mapped.iter().any(|r|r.start<end && start<r.end && r.stamp!=stamp){return None;}
             mapped.try_reserve(1).ok()?;
@@ -454,9 +466,86 @@ pub(crate) mod native {
                 }
                 if !copy(at,end){return None;}
             }
+            self.install_map(&mut mapped,start,end,stamp)
+        }
+
+        // Keep the last published CPU contents for every open scope.
+        // Overlapping scopes inherit the existing baseline, not the live
+        // bytes: a new alias must never hide an earlier unannounced store.
+        fn install_map(&self,mapped:&mut Vec<MappedRange>,start:usize,end:usize,stamp:u64)->Option<MapLease>{
+            let gpu_stamp=self.piece.submitted_writers.load(Ordering::Acquire);
+            let range=MapRange{start,end,stamp,gpu_stamp};
+            let mut baseline=Vec::new();
+            baseline.try_reserve_exact(end-start).ok()?;
+            baseline.resize(end-start,0);
+            if !unsafe{crate::safecopy::copy_event(baseline.as_mut_ptr(),start as *const u8,baseline.len())}{return None;}
+            for old in mapped.iter(){
+                let from=start.max(old.start);
+                let to=end.min(old.end);
+                if from<to{
+                    if old.gpu_stamp!=gpu_stamp{return None;}
+                    baseline[from-start..to-start].copy_from_slice(&old.baseline[from-old.start..to-old.start]);
+                }
+            }
+            if self.read_stamp()!=Some(stamp) || self.piece.submitted_writers.load(Ordering::Acquire)!=gpu_stamp{return None;}
             let at=mapped.partition_point(|r|r.start<=start);
-            mapped.insert(at,range);
+            mapped.insert(at,MappedRange{range,baseline});
+            ACTIVE_MAPS.fetch_add(1,Ordering::Release);
             Some(MapLease{piece:self.piece.clone(),range})
+        }
+
+        // Capture live CPU writes once, before the next GPU consumer.
+        // Every selected byte comes from this immutable local capture.
+        // Unchanged CPU bytes from a stale GPU generation are not sent.
+        // A dirty stale scope has no exact ownership proof and is refused.
+        pub(crate) fn mapped_changes(&self)->Option<(u64,Vec<(crate::semantic_memory::Span,Vec<u8>)>)>{
+            let gpu_stamp=self.piece.submitted_writers.load(Ordering::Acquire);
+            let mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
+            let mut changes=Vec::new();
+            for r in mapped.iter(){
+                let mut bytes=Vec::new();
+                bytes.try_reserve_exact(r.end-r.start).ok()?;
+                bytes.resize(r.end-r.start,0);
+                if !unsafe{crate::safecopy::copy_event(bytes.as_mut_ptr(),r.start as *const u8,bytes.len())}{return None;}
+                if bytes==r.baseline{continue;}
+                if r.gpu_stamp!=gpu_stamp{return None;}
+                let mut at=0;
+                while at<bytes.len(){
+                    let end=(at+4096).min(bytes.len());
+                    if bytes[at..end]==r.baseline[at..end]{at=end;continue;}
+                    let first=at;
+                    at=end;
+                    while at<bytes.len(){
+                        let end=(at+4096).min(bytes.len());
+                        if bytes[at..end]==r.baseline[at..end]{break;}
+                        at=end;
+                    }
+                    // Coalesce only contiguous dirty chunks within this
+                    // exact GPU-current scope. Never fill an unmapped gap.
+                    let span=crate::semantic_memory::Span::new(r.start+first,at-first)?;
+                    changes.push((span,bytes[first..at].to_vec()));
+                }
+            }
+            (self.piece.submitted_writers.load(Ordering::Acquire)==gpu_stamp).then_some((gpu_stamp,changes))
+        }
+
+        pub(crate) fn mapped_stamp_current(&self,stamp:u64)->bool{
+            self.piece.submitted_writers.load(Ordering::Acquire)==stamp
+        }
+
+        // Advance the baseline using exactly the captured bytes that were
+        // queued, including every overlapping alias. No second live read.
+        pub(crate) fn mapped_published(&self,span:crate::semantic_memory::Span,bytes:&[u8]){
+            let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
+            let stamp=self.piece.submitted_writers.load(Ordering::Acquire);
+            for r in mapped.iter_mut().filter(|r|r.gpu_stamp==stamp){
+                let from=span.start().max(r.start);
+                let to=span.end().min(r.end);
+                if from<to{
+                    let start=r.start;
+                    r.baseline[from-start..to-start].copy_from_slice(&bytes[from-span.start()..to-span.start()]);
+                }
+            }
         }
 
         pub(crate) fn read_stamp(&self)->Option<u64>{
@@ -839,6 +928,15 @@ pub(crate) mod native {
             let relative=usize::try_from(address.checked_sub(piece.address)?).ok()?;
             self.view(registry,address,piece.version.span.len().checked_sub(relative)?)
         }
+        pub(crate) fn mapped_views(&self,registry:&Registry,wanted:Option<&std::collections::BTreeSet<usize>>)->Vec<View>{
+            self.book.live.iter().filter_map(|(&address,p)|{
+                if !p.published || self.slots[&p.piece.slot].mapped.is_some() ||
+                    wanted.is_some_and(|ids|!ids.contains(&(Arc::as_ptr(&p.piece) as usize))) ||
+                    p.piece.mapped.lock().unwrap_or_else(|e|e.into_inner()).is_empty(){return None;}
+                self.view(registry,address,p.version.span.len())
+            }).collect()
+        }
+
         pub(crate) fn view(&self,registry:&Registry,address:u64,len:usize)->Option<View> {
             let piece=self.book.lookup_ref(registry,address,len)?;
             let offset=piece.offset(address,len)?;
