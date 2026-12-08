@@ -22,6 +22,7 @@ jobs:
           cargo check --locked -p victory-gpu --all-targets --features diagnostics
           cargo test --locked --release -p victory-gpu --lib failed_event_registration_must_not_reach_retirement -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib completion_interval_excludes_removed_sentinel -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib direct_blocking_wait_completes_pending_submission -- --nocapture --test-threads=1
           python tools/batch11-fence/compare.py 2>&1 | tee timing.log
       - uses: actions/upload-artifact@v4
         if: always()

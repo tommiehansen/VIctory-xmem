@@ -5124,27 +5124,25 @@ impl Host {
             let injected = batch11_fence_oracle::inject();
             #[cfg(not(test))]
             let injected = false;
-            let waited = if injected {
-                Err(windows::core::Error::empty())
-            } else {
-                self.fence.SetEventOnCompletion(*submitted, self.event)
-            };
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
-            match waited {
-                Ok(()) => {
-                    working(false);
-                    #[cfg(feature = "diagnostics")]
-                    let _card = crate::timeline::card_wait(Some(*submitted));
-                    let result = WaitForSingleObject(self.event, INFINITE);
-                    if result.0 != 0 {
-                        tracing::warn!(status = result.0, "host submission event wait failed; verifying fence");
-                    }
-                    stood(sent_at);
-                    working(true);
+            working(false);
+            {
+                #[cfg(feature = "diagnostics")]
+                let _card = crate::timeline::card_wait(Some(*submitted));
+                // D3D12 specifies a blocking wait when the event handle is null.
+                // Keep the actual completed-value proof below, including on failure.
+                let waited = if injected {
+                    Err(windows::core::Error::empty())
+                } else {
+                    self.fence.SetEventOnCompletion(*submitted, HANDLE::default())
+                };
+                match waited {
+                    Ok(()) => stood(sent_at),
+                    Err(e) => tracing::warn!(error = %e, "host blocking fence wait failed; verifying fence"),
                 }
-                Err(e) => tracing::warn!(error = %e, "host submission event registration failed; verifying fence"),
             }
+            working(true);
         }
         let completed = unsafe { self.fence.GetCompletedValue() };
         #[cfg(test)]
@@ -11169,6 +11167,28 @@ mod batch11_fence_oracle {
         host.execute(&[&normal]);
         assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
         println!("BATCH11_FENCE_NORMAL exact");
+    }
+
+    #[test]
+    fn direct_blocking_wait_completes_pending_submission() {
+        let host=host().expect("D3D12 host");
+        let list=host.new_list().expect("actual host list");
+        list.close();
+        let gate:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
+        unsafe{host.queue.Wait(&gate,1).unwrap();}
+        let target=*host.submitted.lock().unwrap_or_else(|e|e.into_inner())+1;
+        let release=gate.clone();
+        let opener=std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            unsafe{release.Signal(1).unwrap();}
+        });
+        host.execute(&[&list]);
+        let completed=unsafe{host.fence.GetCompletedValue()};
+        assert!(valid_sync_completion(completed,target));
+        assert_eq!(unsafe{gate.GetCompletedValue()},1);
+        opener.join().unwrap();
+        assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+        println!("BATCH11_BLOCKING_WAIT exact completed={completed} target={target}");
     }
 
     #[test]
