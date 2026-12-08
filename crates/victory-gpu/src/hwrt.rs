@@ -533,9 +533,22 @@ fn decode_title_meshlet_ib_impl<const FAST: bool,const SKIP_ZERO:bool>(
     if u64::from(packed_off) + u64::from(tris) * 4 > 1 << 32 {
         return Err("meshlet indices: more triangles than 32-bit offsets reach");
     }
-    let packed = read_title(ib + u64::from(packed_off), u64::from(tris) * 4)
-        .ok_or("meshlet indices: packed triangles unreadable")?;
-    let packed_at = |t: usize| word_at(&packed, t * 4);
+    // bounded medium inputs need no heap allocation for packed indices.
+    let mut packed_stack = [0u8; 1024];
+    let packed_heap;
+    let packed: &[u8] = if FAST && SKIP_ZERO && tris <= 256 {
+        let bytes = &mut packed_stack[..tris as usize * 4];
+        let addr = ib + u64::from(packed_off);
+        if addr == 0 || !crate::host::read_into(addr as *const u8, bytes) {
+            return Err("meshlet indices: packed triangles unreadable");
+        }
+        bytes
+    } else {
+        packed_heap = read_title(ib + u64::from(packed_off), u64::from(tris) * 4)
+            .ok_or("meshlet indices: packed triangles unreadable")?;
+        &packed_heap
+    };
+    let packed_at = |t: usize| word_at(packed, t * 4);
     let id_of = |packed: u32| (packed >> 21) & 0x7FF;
 
     // The meshlet headers the triangles name: in one read up to the last
@@ -559,9 +572,17 @@ fn decode_title_meshlet_ib_impl<const FAST: bool,const SKIP_ZERO:bool>(
         Some(((m0 << 2) & 0x1_0000) | (m1 & 0xFFFF))
     };
     // The three vertex-index offsets of each triangle.
-    let mut offs: Vec<[u32; 3]> = Vec::with_capacity(tris as usize);
+    // each offset is initialized once; medium inputs use bounded stack storage.
+    let mut offsets_stack = [std::mem::MaybeUninit::<[u32; 3]>::uninit(); 256];
+    let mut offsets_heap = Vec::<[u32; 3]>::new();
+    let offsets = if FAST && SKIP_ZERO && tris <= 256 {
+        &mut offsets_stack[..tris as usize]
+    } else {
+        offsets_heap.reserve_exact(tris as usize);
+        &mut offsets_heap.spare_capacity_mut()[..tris as usize]
+    };
     let (mut lo, mut hi) = (u32::MAX, 0u32);
-    for t in 0..tris as usize {
+    for (t, slot) in offsets.iter_mut().enumerate() {
         let p = packed_at(t);
         let base = base_vi_of(id_of(p)).ok_or("meshlet indices: a meshlet header unreadable")?;
         let at = |loc: u32| vi_off.wrapping_add(base << 1).wrapping_add(loc << 1);
@@ -570,8 +591,11 @@ fn decode_title_meshlet_ib_impl<const FAST: bool,const SKIP_ZERO:bool>(
             lo = lo.min(o & 0x7FFF_FFFC);
             hi = hi.max(o & 0x7FFF_FFFC);
         }
-        offs.push(tri);
+        slot.write(tri);
     }
+    // SAFETY: every slot was written above; early read failures returned.
+    // The backing storage remains live, and [u32; 3] has no destructor.
+    let offs = unsafe { std::slice::from_raw_parts(offsets.as_ptr().cast::<[u32; 3]>(), offsets.len()) };
     // The words they lie in: in one read while they are close (a buffer as
     // the title makes it), else each on its own.
     const ONE_READ: u32 = 1 << 20;
@@ -600,7 +624,8 @@ fn decode_title_meshlet_ib_impl<const FAST: bool,const SKIP_ZERO:bool>(
         if let Some(ws) = &words {
             let base = ws.as_ptr();
             let read = |off: u32| {
-                let rel = ((off & 0x7FFF_FFFC) - lo + (off & 2)) as usize;
+                let rel = if SKIP_ZERO { ((off & 0x7FFF_FFFE) - lo) as usize }
+                    else { ((off & 0x7FFF_FFFC) - lo + (off & 2)) as usize };
                 // SAFETY: lo/hi cover every masked word in offs, and ws has
                 // exactly hi-lo+4 bytes. rel+2 is within that same word.
                 u16::from_le(unsafe { base.add(rel).cast::<u16>().read_unaligned() })
@@ -11346,7 +11371,7 @@ mod tests {
 
     #[test]
     fn meshlet_dense_decode_differential() {
-        for tris in [1,2,7,15,16,17,18,31,32,63,64,65,256,4096] {
+        for tris in [1,2,7,15,16,17,18,31,32,63,64,65,255,256,257,4096] {
             for distributed in [false,true] {
                 let ib=meshlet_dense_fixture(tris,distributed);
                 for flip in [false,true] {
