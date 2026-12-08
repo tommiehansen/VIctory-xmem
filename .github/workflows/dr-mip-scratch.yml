@@ -1,0 +1,21 @@
+name: DR mip scratch regression
+on:
+  push:
+    branches: ['dr/streaming-mip-scratch-20261208']
+jobs:
+  exact:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Normal build
+        run: cargo check --locked --release -p victory-gpu
+      - name: Diagnostics and scratch independence
+        run: cargo test --locked --release -p victory-gpu --features diagnostics --lib coarse_probe_ -- --nocapture
+      - name: Existing sharp mip clamp
+        run: cargo test --locked --release -p victory-gpu --features diagnostics --lib first_nonzero_mip_clamps_zero_sharper_mips_until_filled
+      - name: Existing detile exactness
+        run: cargo test --locked --release -p victory-gpu --features diagnostics --lib the_small_texture_of_runs_72_and_73_detiles_the_same_both_ways
+      - name: Existing digest exactness
+        run: cargo test --locked --release -p victory-gpu --features diagnostics --lib digest_and_zero_across_tiers
