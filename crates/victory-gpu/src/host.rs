@@ -2850,6 +2850,8 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Exact host texture owners named by non-transition resource barriers.
+    barrier_owners: ByCopy<std::sync::Arc<crate::resource::HostTexture>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6944,6 +6946,15 @@ impl HostList {
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
+        }
+    }
+
+    /// Retain the exact resolved resources, not just their raw interface pointers.
+    pub(crate) fn keep_barrier_owners(&self, owners: impl Iterator<Item = std::sync::Arc<crate::resource::HostTexture>>) {
+        let mut deferred = self.deferred();
+        for owner in owners {
+            let key = std::sync::Arc::as_ptr(&owner) as usize;
+            deferred.barrier_owners.entry(key).or_insert(owner);
         }
     }
 

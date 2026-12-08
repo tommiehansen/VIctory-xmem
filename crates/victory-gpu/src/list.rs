@@ -841,7 +841,6 @@ pub(crate) struct Barrier {
 #[cfg(windows)]
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
-    let host = |r: This| crate::resource::host_resource(r).map(|h| h.as_raw().cast_const().cast());
     match b.kind {
         0 => {
             // A split barrier's first half: its second half transitions.
@@ -861,33 +860,20 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 last: u64::from(crate::host::legal_state(texture, wanted)),
             })
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
+        1 | 2 => {
+            let first = if b.first.is_null() { None } else {
+                Some(crate::resource::barrier_copy(b.first, b.kind == 2)?)
+            };
+            let second = if b.kind == 1 && b.second != 0 {
+                Some(crate::resource::barrier_copy(b.second as This, false)?)
+            } else { None };
+            let first_raw = first.as_ref().map_or(b.first, |copy| copy.texture.as_raw().cast_const().cast());
+            let second_raw = second.as_ref().map_or(b.second, |copy| copy.texture.as_raw() as u64);
+            if first.is_some() || second.is_some() {
+                list.keep_barrier_owners(first.into_iter().chain(second));
+            }
+            Some(Barrier { first: first_raw, second: second_raw, ..*b })
+        }
         _ => None,
     }
 }
@@ -3134,12 +3120,14 @@ mod batch11_barrier_lifetime {
         for _ in 0..132 {host.execute(&[&unrelated]);}
         let alive=weak.each_ref().map(|w|w.upgrade().is_some());
         println!("BATCH11_BARRIER_OWNER_AFTER_LAG uav={} alias_before={} alias_after={}",alive[0],alive[1],alive[2]);
-        // Never submit a recording containing a potentially dangling pointer.
+        assert_eq!(alive,[true;3],"barrier recording must retain exact owners");
         if alive.iter().all(|&x|x) {
             host.execute(&[host_list(this).unwrap()]);
             assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
         }
+        // Reset releases ownership only after the actual synchronous fence completes.
+        host_list(this).unwrap().reset();
+        assert!(weak.iter().all(|w|w.upgrade().is_none()),"reset must release barrier owners");
         drop(recorded);
-        assert!(weak.iter().all(|w|w.upgrade().is_none()),"no permanent owner");
     }
 }

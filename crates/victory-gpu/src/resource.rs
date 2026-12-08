@@ -4402,6 +4402,17 @@ pub(crate) fn is_resource(this: This) -> bool {
         && usize::from_ne_bytes(table) == RESOURCE_FUNCTIONS.0.as_ptr() as usize
 }
 
+/// Resolve the exact owner of an ordinary alias or UAV barrier in one lookup.
+#[cfg(windows)]
+pub(crate) fn barrier_copy(this: This, uav: bool) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() { return None; }
+    let (copy, twin) = hosted(this, true)?;
+    if uav && let Some(twin) = twin {
+        return Some(twin.colour.clone());
+    }
+    Some(copy)
+}
+
 /// A title texture's host copy, shared, for a list to hold.
 #[cfg(windows)]
 pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
