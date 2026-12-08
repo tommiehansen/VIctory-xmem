@@ -554,6 +554,58 @@ const INPLACE_PARALLEL_MIN:usize=4<<20;
 #[cfg(test)]
 static INPLACE_PARALLEL_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
+// A capture already using the shared workers must not make another
+// producer wait behind its jobs. Concurrent producers keep making progress
+// on their own thread, with exactly the same fault-safe leaf.
+static INPLACE_WORKERS:std::sync::Mutex<()>=std::sync::Mutex::new(());
+
+/// Compare a single group, skipping unselected pages entirely.
+/// Caller owns the selected destination pages and the source extent.
+unsafe fn inplace_group(dst:*mut u8,src:usize,mut dirty:u16)->Option<u16>{
+    let mut changed=0u16;
+    while dirty!=0{
+        let page=dirty.trailing_zeros() as usize;
+        let pages=(dirty>>page).trailing_ones() as usize;
+        let at=page*4096;
+        let mask=unsafe{victory_event_inplace(dst.add(at),(src+at) as *const u8,pages)};
+        if mask>>63!=0{return None;}
+        changed|=(mask as u16)<<page;
+        dirty&=!((((1u32<<pages)-1)<<page) as u16);
+    }
+    Some(changed)
+}
+
+/// Run disjoint groups on the existing pool, joining before return.
+/// The optional journal is immutable for the entire synchronous call.
+fn inplace_parallel(bytes:&mut[u8],src:usize,dirty:Option<&[u16]>,masks:&mut[u16])->bool{
+    let len=bytes.len();
+    let dst=bytes.as_mut_ptr() as usize;
+    let output=masks.as_mut_ptr() as usize;
+    let dirty=dirty.map(|bits|bits.as_ptr() as usize);
+    let failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failure=failed.clone();
+    crate::shadow::wide_each(len.div_ceil(INPLACE_JOB),move |job|{
+        let first=job*INPLACE_JOB;
+        let end=(first+INPLACE_JOB).min(len);
+        for at in (first..end).step_by(64<<10){
+            let pages=(end-at).min(64<<10)/4096;
+            // Each worker owns disjoint source/destination pages and one
+            // mask slot per group. wide_each joins before the borrowed
+            // journal, snapshot or result mask can be observed or freed.
+            let index=at/(64<<10);
+            let selected=dirty.map_or(((1u32<<pages)-1) as u16,
+                |p|unsafe{(p as *const u16).add(index).read()});
+            let mask=unsafe{inplace_group((dst+at) as *mut u8,src+at,selected)};
+            let Some(mask)=mask else{
+                failure.store(true,Ordering::Relaxed);
+                break;
+            };
+            unsafe{(output as *mut u16).add(index).write(mask);}
+        }
+    });
+    !failed.load(Ordering::Relaxed)
+}
+
 /// Update only a detached exclusive snapshot; any failure discards it.
 pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
     if !sparse_event_supported(src,bytes.len()){return None;}
@@ -561,32 +613,12 @@ pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
     let groups=len.div_ceil(64<<10);
     let mut masks=Vec::new();
     masks.try_reserve_exact(groups).ok()?;
-    if len>=INPLACE_PARALLEL_MIN && src%4096==0{
-        // Page-aligned source partitions cannot share a faulting page.
-        // Each job owns a disjoint destination and result-mask interval.
+    let parallel=if len>=INPLACE_PARALLEL_MIN && src%4096==0{
+        INPLACE_WORKERS.try_lock().ok()
+    }else{None};
+    if parallel.is_some(){
         masks.resize(groups,0u16);
-        let dst=bytes.as_mut_ptr() as usize;
-        let output=masks.as_mut_ptr() as usize;
-        let failed=std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let failure=failed.clone();
-        crate::shadow::wide_each(len.div_ceil(INPLACE_JOB),move |job|{
-            let first=job*INPLACE_JOB;
-            let end=(first+INPLACE_JOB).min(len);
-            for at in (first..end).step_by(64<<10){
-                let pages=(end-at).min(64<<10)/4096;
-                // SAFETY: all jobs access disjoint valid snapshot bytes
-                // and mask slots. wide_each joins before either allocation
-                // can be observed or freed. The handler is already installed
-                // and the leaf returns a failure sentinel on any source fault.
-                let mask=unsafe{victory_event_inplace((dst+at) as *mut u8,(src+at) as *const u8,pages)};
-                if mask>>63!=0{
-                    failure.store(true,Ordering::Relaxed);
-                    break;
-                }
-                unsafe{(output as *mut u16).add(at/(64<<10)).write(mask as u16);}
-            }
-        });
-        if failed.load(Ordering::Relaxed){return None;}
+        if !inplace_parallel(bytes,src,None,&mut masks){return None;}
         #[cfg(test)]
         INPLACE_PARALLEL_BYTES.fetch_add(len as u64,Ordering::Relaxed);
     }else{
@@ -611,27 +643,25 @@ pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
 pub(crate) fn compare_event_inplace_watched(bytes:&mut[u8],src:usize,dirty:&[u16])->Option<Vec<u16>>{
     if !sparse_event_supported(src,bytes.len()) || bytes.len()%(64<<10)!=0 ||
         dirty.len()!=bytes.len()/(64<<10){return None;}
-    if dirty.iter().all(|&bits|bits==u16::MAX){return compare_event_inplace(bytes,src);}
+    let compared=dirty.iter().map(|bits|bits.count_ones() as usize).sum::<usize>()*4096;
+    if compared==bytes.len(){return compare_event_inplace(bytes,src);}
     let mut masks=Vec::new();
     masks.try_reserve_exact(dirty.len()).ok()?;
-    #[cfg(test)]
-    let mut compared=0usize;
-    for (group,&dirty) in dirty.iter().enumerate(){
-        let mut bits=dirty;
-        let mut changed=0u16;
-        while bits!=0{
-            let page=bits.trailing_zeros() as usize;
-            let pages=(bits>>page).trailing_ones() as usize;
-            let at=group*(64<<10)+page*4096;
-            // Each run is wholly inside the original detached snapshot.
-            let mask=unsafe{victory_event_inplace(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages)};
-            if mask>>63!=0{return None;}
-            changed|=(mask as u16)<<page;
-            bits&=!((((1u32<<pages)-1)<<page) as u16);
-            #[cfg(test)]
-            {compared+=pages*4096;}
+    // Use actual selected bytes, not allocation size, so sparse writes
+    // retain the low-overhead serial route.
+    let parallel=if compared>=INPLACE_PARALLEL_MIN && src%4096==0{
+        INPLACE_WORKERS.try_lock().ok()
+    }else{None};
+    if parallel.is_some(){
+        masks.resize(dirty.len(),0u16);
+        if !inplace_parallel(bytes,src,Some(dirty),&mut masks){return None;}
+        #[cfg(test)]
+        INPLACE_PARALLEL_BYTES.fetch_add(compared as u64,Ordering::Relaxed);
+    }else{
+        for (group,&selected) in dirty.iter().enumerate(){
+            let at=group*(64<<10);
+            masks.push(unsafe{inplace_group(bytes.as_mut_ptr().add(at),src+at,selected)}?);
         }
-        masks.push(changed);
     }
     #[cfg(test)]
     {
@@ -1078,7 +1108,44 @@ mod tests {
         let mut retry=prior.clone();
         assert_eq!(compare_event_inplace(&mut retry,src.0 as usize).unwrap(),oracle);
         assert_eq!(retry,expected);
-        println!("DR15_INPLACE_PARALLEL_EXACT bytes={n} partitions=5 interior_fault=1");
+        // A busy worker lane must not prevent a concurrent capture.
+        let busy=INPLACE_WORKERS.lock().unwrap();
+        let count=INPLACE_PARALLEL_BYTES.load(Ordering::Relaxed);
+        let mut serial=prior.clone();
+        assert_eq!(compare_event_inplace(&mut serial,src.0 as usize).unwrap(),oracle);
+        assert_eq!(serial,expected);
+        assert_eq!(INPLACE_PARALLEL_BYTES.load(Ordering::Relaxed),count);
+        drop(busy);
+        // A dense but incomplete journal must retain clean pages,
+        // including inaccessible ones, while reporting exact dirty masks.
+        let n=8*INPLACE_JOB;
+        let src=Pages::new(n);
+        unsafe{src.0.write_bytes(9,n);}
+        let dirty=vec![0x0fffu16;n/(64<<10)];
+        let prior=vec![7u8;n];
+        let count=INPLACE_PARALLEL_BYTES.load(Ordering::Relaxed);
+        unsafe{
+            assert_ne!(VirtualProtect(src.0.add(12*4096).cast(),4096,PAGE_NOACCESS,&mut protection),0);
+        }
+        let mut actual=prior.clone();
+        assert_eq!(compare_event_inplace_watched(&mut actual,src.0 as usize,&dirty).unwrap(),dirty);
+        for (i,page) in actual.chunks_exact(4096).enumerate(){
+            assert!(page.iter().all(|&b|b==if i%16<12{9}else{7}));
+        }
+        assert!(INPLACE_PARALLEL_BYTES.load(Ordering::Relaxed)-count>=6*INPLACE_JOB as u64);
+        unsafe{
+            assert_ne!(VirtualProtect(src.0.add(12*4096).cast(),4096,PAGE_READWRITE,&mut protection),0);
+            assert_ne!(VirtualProtect(src.0.add(2*INPLACE_JOB).cast(),4096,PAGE_NOACCESS,&mut protection),0);
+        }
+        let mut failed=prior.clone();
+        assert!(compare_event_inplace_watched(&mut failed,src.0 as usize,&dirty).is_none());
+        unsafe{
+            assert_ne!(VirtualProtect(src.0.add(2*INPLACE_JOB).cast(),4096,PAGE_READWRITE,&mut protection),0);
+        }
+        let mut retry=prior;
+        assert_eq!(compare_event_inplace_watched(&mut retry,src.0 as usize,&dirty).unwrap(),dirty);
+        assert_eq!(retry,actual);
+        println!("DR15_INPLACE_PARALLEL_EXACT bytes={n} partitions=8 interior_fault=1 journal=1 contention_fallback=1");
         println!("DR15_INPLACE_DENSE_EXACT cases=4096 fault_retry=1 tail_fault=1");
     }
 
