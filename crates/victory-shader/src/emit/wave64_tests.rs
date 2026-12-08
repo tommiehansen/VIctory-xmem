@@ -2168,7 +2168,8 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
 fn dev2_s4_closed_lds_xor_exact() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let host = Host::new(false).expect("a real D3D12 execution device is required");
-    assert!(host.runs_wave32(), "wave32 execution required");
+    let validate_only = !host.runs_wave32();
+    if validate_only { assert_eq!(std::env::var("VICTORY_WARP").as_deref(), Ok("1"), "wave32 execution required"); }
     let (max_wave, _) = host.translation_caps().expect("query wave capabilities");
     let mut cases = 0u32;
     for (shift, atomic, eligible) in [(7, false, true), (2, false, false), (7, true, false)] {
@@ -2195,12 +2196,17 @@ fn dev2_s4_closed_lds_xor_exact() {
         if let StageIo::Cs(cs) = &mut native.io { cs.rsrc2 |= 8 << 15; }
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("decode");
         lower::DEV2_LDS_XOR_BASELINE.set(true);
-        let baseline = lowered_sized(&native,&p,&HashSet::new(),max_wave,false).expect("baseline lower").1;
+        let baseline = lowered_sized(&native,&p,&HashSet::new(),if validate_only { 32 } else { max_wave },false).expect("baseline lower").1;
         lower::DEV2_LDS_XOR_BASELINE.set(false);
         lower::DEV2_LDS_XOR_HITS.set(0);
-        let candidate = lowered_sized(&native,&p,&HashSet::new(),max_wave,false).expect("candidate lower").1;
+        let candidate = lowered_sized(&native,&p,&HashSet::new(),if validate_only { 32 } else { max_wave },false).expect("candidate lower").1;
         assert_eq!(lower::DEV2_LDS_XOR_HITS.get() > 0, eligible);
         assert_eq!(baseline.dxil == candidate.dxil, !eligible);
+        if validate_only {
+            let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator required");
+            for shader in [baseline,candidate] { let mut dxil = shader.dxil; validator.validate(&mut dxil).expect("validate translated DXIL"); }
+            continue;
+        }
         for shader in [baseline,candidate] {
             let (root,pso) = host.compute_pipeline(&shader).expect("create translated DXIL pipeline");
             for seed in [17u32, u32::MAX - 15] {
@@ -2219,6 +2225,7 @@ fn dev2_s4_closed_lds_xor_exact() {
             }
         }
     }
+    if validate_only { println!("DEV2_S4_VALIDATION_ONLY variants=3 dispatches=0"); return; }
     assert_eq!(cases,12);
     println!("DEV2_S4_CLOSED_LDS_EXACT variants=3 admitted=1 dispatches=12 words=1536");
 }
