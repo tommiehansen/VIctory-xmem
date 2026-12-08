@@ -1,7 +1,7 @@
 //! Separate bounded diagnostic mesh timestamp storage. No host submission policy.
 //! This module does not own list scheduling or wait behavior.
 use super::{Host, HostList};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
@@ -103,10 +103,40 @@ pub(super) struct MeshTimestampPool {
 
 /// A recording-local lease. The submit owner must note every occurrence
 /// before execution; dropping it is not proof that the GPU has completed.
-pub(super) struct MeshTimestamp {
+pub(crate) struct MeshTimestamp {
     pool: Arc<MeshTimestampPool>,
     ticket: Ticket,
     ended: bool,
+}
+
+static ACTIVE: OnceLock<Option<Arc<MeshTimestampPool>>> = OnceLock::new();
+
+pub(super) fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_MESH_TIMESTAMPS"))
+}
+
+pub(super) fn begin(list: &HostList, groups: Option<[u32;3]>, indirect_upper: u32) -> Option<MeshTimestamp> {
+    if !enabled() { return None; }
+    ACTIVE.get_or_init(|| super::host().and_then(|host| MeshTimestampPool::new(host).ok()))
+        .as_ref()?.begin(list, groups, indirect_upper)
+}
+
+pub(super) fn poison() {
+    if let Some(Some(pool))=ACTIVE.get() {
+        pool.state.lock().unwrap_or_else(|e|e.into_inner()).poisoned=true;
+    }
+}
+
+pub(super) fn collect_host(host: &Host) {
+    if !enabled() { return; }
+    let Some(Some(pool))=ACTIVE.get() else { return; };
+    let completed=unsafe {host.fence.GetCompletedValue()};
+    if completed==u64::MAX { poison(); return; }
+    let frequency=unsafe {host.queue.GetTimestampFrequency()}.unwrap_or(0);
+    if let Err(e)=pool.collect(completed,frequency) {
+        tracing::warn!(error=%e,"mesh timestamp readback unavailable");
+    }
 }
 
 impl MeshTimestampPool {
@@ -135,6 +165,8 @@ impl MeshTimestampPool {
             return Ok(());
         }
         if state.poisoned {return Ok(());}
+        if !state.slots.iter().flatten().any(|l|l.fence.is_some_and(|f| f<=completed) && (!l.resolved || l.released)) {return Ok(());}
+        let before=(state.counts.samples,state.counts.lost);
         let mut ptr=std::ptr::null_mut();
         unsafe {self.back.Map(0,None,Some(&mut ptr))?;}
         assert!(!ptr.is_null());
@@ -145,6 +177,13 @@ impl MeshTimestampPool {
             (std::ptr::read_volatile(at),std::ptr::read_volatile(at.add(1)))
         });
         unsafe {self.back.Unmap(0,None);}
+        if before!=(state.counts.samples,state.counts.lost) {
+            tracing::info!(frequency, completed, samples=state.counts.samples,
+                ticks=state.counts.ticks, direct_groups=state.counts.direct_groups,
+                indirect_upper=state.counts.indirect_upper, replayed=state.counts.replayed,
+                lost=state.counts.lost, saturated=state.counts.saturated,
+                abandoned=state.counts.abandoned, "mesh timestamp cumulative totals");
+        }
         Ok(())
     }
 }
@@ -163,13 +202,18 @@ impl MeshTimestamp {
     /// Must be called under the existing host submission lock BEFORE the
     /// queue executes the command-list occurrence, even for replay.
     pub(super) fn note_submit(&self,target:u64)->bool {
-        self.ended && self.pool.state.lock().unwrap_or_else(|e|e.into_inner()).submit(self.ticket,target)
+        let mut state=self.pool.state.lock().unwrap_or_else(|e|e.into_inner());
+        let ok=self.ended && state.submit(self.ticket,target);
+        if !ok {state.poisoned=true;}
+        ok
     }
 }
 
 impl Drop for MeshTimestamp {
     fn drop(&mut self) {
-        self.pool.state.lock().unwrap_or_else(|e|e.into_inner()).release(self.ticket);
+        let mut state=self.pool.state.lock().unwrap_or_else(|e|e.into_inner());
+        if !self.ended {state.poisoned=true;}
+        state.release(self.ticket);
     }
 }
 

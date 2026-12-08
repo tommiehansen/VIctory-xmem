@@ -5239,6 +5239,8 @@ impl State {
         let builder = crate::pipeline::is_builder(self.pipeline as This);
         self.flush_builder_barrier(list, builder);
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        list.mesh_end(mesh_stamp);
         if builder {
             self.record_builder_dispatch();
         }
@@ -5955,7 +5957,11 @@ impl State {
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         self.tiled(list, p, false, false, None);
                     }
+                    #[cfg(feature = "diagnostics")]
+                    let mesh_stamp=list.mesh_begin(Some([x.min(65_535),1,1]),0);
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    #[cfg(feature = "diagnostics")]
+                    list.mesh_end(mesh_stamp);
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
                     self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
@@ -6547,6 +6553,8 @@ impl State {
         if kind == DISPATCH {
             self.flush_builder_barrier(list, builder);
         }
+        #[cfg(feature = "diagnostics")]
+        let mesh_stamp=if kind==10 {list.mesh_begin(None,max)} else {None};
         unsafe {
             list.list.ExecuteIndirect(
                 signature,

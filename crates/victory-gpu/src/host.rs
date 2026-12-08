@@ -2841,6 +2841,8 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    #[cfg(feature = "diagnostics")]
+    mesh_timestamps: Vec<mesh_stamps::MeshTimestamp>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -4062,8 +4064,7 @@ pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
-#[allow(dead_code)]
-mod mesh_stamps;
+pub(crate) mod mesh_stamps;
 #[cfg(feature = "diagnostics")]
 mod traffic;
 mod write_pages;
@@ -4605,6 +4606,8 @@ impl Host {
             };
         }
         if last > 0 {
+            #[cfg(feature = "diagnostics")]
+            mesh_stamps::collect_host(self);
             FINISHED.store(last, Ordering::Release);
             if let Some(at) = landed_at {
                 crate::framegen::landed(last, at);
@@ -5014,6 +5017,10 @@ impl Host {
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
+            if mesh_stamps::enabled() {
+                for list in runs {list.mesh_note_submit(*submitted);}
+            }
+            #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists([feed_begin, feed_steps, feed_finish]) {
                 lists.insert(0, Some(front));
                 lists.push(Some(behind));
@@ -5068,6 +5075,8 @@ impl Host {
                 self.queue.Signal(&self.fence, *submitted)
             };
             #[cfg(feature = "diagnostics")]
+            if signalled.is_err() {mesh_stamps::poison();}
+            #[cfg(feature = "diagnostics")]
             spans::sent();
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
@@ -5112,6 +5121,10 @@ impl Host {
         }
         submitting(2, runs.len());
         *submitted += 1;
+        #[cfg(feature = "diagnostics")]
+        if mesh_stamps::enabled() {
+            for list in runs {list.mesh_note_submit(*submitted);}
+        }
         let sent_at = crate::clock::Instant::now();
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
@@ -5119,10 +5132,10 @@ impl Host {
             self.queue.ExecuteCommandLists(&lists);
             EXECUTES[0].fetch_add(1, Ordering::Relaxed);
             self.card_sent();
-            let waited = self
-                .queue
-                .Signal(&self.fence, *submitted)
-                .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+            let signal=self.queue.Signal(&self.fence,*submitted);
+            #[cfg(feature = "diagnostics")]
+            if signal.is_err() {mesh_stamps::poison();}
+            let waited=signal.and_then(|()|self.fence.SetEventOnCompletion(*submitted,self.event));
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             match waited {
@@ -5137,6 +5150,9 @@ impl Host {
                 Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
             }
         }
+        // Diagnostics observe only actual completion, never the existing wait's status.
+        #[cfg(feature = "diagnostics")]
+        mesh_stamps::collect_host(self);
         let _ = &firsts;
         preludes_sent(pooled, *submitted, unsafe {
             self.fence.GetCompletedValue()
@@ -5533,6 +5549,26 @@ impl HostList {
 
     /// Only after the list's last submission finished (every one is waited
     /// for).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn mesh_begin(&self, groups: Option<[u32;3]>, indirect_upper:u32) -> Option<mesh_stamps::MeshTimestamp> {
+        mesh_stamps::begin(self,groups,indirect_upper)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn mesh_end(&self, stamp:Option<mesh_stamps::MeshTimestamp>) {
+        if let Some(mut stamp)=stamp {
+            stamp.end(self);
+            self.deferred().mesh_timestamps.push(stamp);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn mesh_note_submit(&self,target:u64) {
+        for stamp in &self.deferred().mesh_timestamps {
+            if !stamp.note_submit(target) {mesh_stamps::poison();break;}
+        }
+    }
+
     pub(crate) fn reset(&self) {
         crate::query::reset(self);
         self.arena_uses.store(false, Ordering::Release);
