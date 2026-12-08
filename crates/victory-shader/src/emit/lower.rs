@@ -36,6 +36,12 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(test)]
+thread_local! {
+    static DEV2_S6_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DEV2_S6_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -8430,7 +8436,36 @@ impl<'a> Lower<'a> {
             } else {
                 super::bitcode::Rmw::Sub
             };
-            let old = self.s.m.atomic(c, rmw, ptr, add);
+            // Diagnostic only: a single host wave and no other memory observer.
+            // Retain the original path until real allocation/ordering proof exists.
+            #[cfg(test)]
+            let elected = DEV2_S6_TEST.get()
+                && self.x.native.stage == HwStage::Cs
+                && matches!(&self.x.native.io, StageIo::Cs(cs)
+                    if cs.threads.iter().product::<u32>() <= if self.x.native.wave64 { 64 } else { 32 })
+                && offset.is_multiple_of(4)
+                && offset / 4 < self.s.title_lds_dwords
+                && self.x.p.blocks.len() == 1
+                && self.x.p.blocks[0].insts.iter().filter(|i| matches!(&i.fields,
+                    Fields::Buffer { .. } | Fields::Image { .. } | Fields::Flat { .. } |
+                    Fields::Smem { .. } | Fields::Ds { .. } | Fields::Exp { .. })).count() == 1
+                && !self.x.p.blocks[0].insts.iter().any(|i| {
+                    let n = i.name();
+                    n.contains("barrier") || n.contains("waitcnt") || n.contains("sendmsg")
+                });
+            #[cfg(not(test))]
+            let elected = false;
+            let old = if elected {
+                #[cfg(test)]
+                DEV2_S6_HITS.set(DEV2_S6_HITS.get() + 1);
+                let leader = self.begin_guarded(Some(first));
+                let old = self.s.m.atomic(self.cur, rmw, ptr, count);
+                self.end_guarded(leader, &[(old, z)])[0]
+            } else {
+                self.s.m.atomic(c, rmw, ptr, add)
+            };
+            // Broadcast after the elected branch rejoins the original EXEC region.
+            let c = self.cur;
             let base = self.s.op(
                 c,
                 "waveReadLaneFirst.i32",
@@ -21858,6 +21893,43 @@ mod tests {
                 .contains("a descriptor built around a table in the code"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn dev2_s6_elected_lds_lowering_pilot() {
+        for op in [0x3D, 0x3E] {
+            for (wave64, threads, eligible) in [
+                (false, 32, true), (false, 17, true),
+                (true, 64, true), (true, 33, true),
+                (false, 128, false), (true, 128, false),
+            ] {
+                let words = [0xD800_0000 | op << 18, 1 << 24, S_ENDPGM];
+                super::set_thread_max_wave(Some(64));
+                super::DEV2_S6_TEST.set(false);
+                let baseline = lower_group(&words, vec![], vec![], wave64, [threads, 1, 1]).unwrap();
+                super::DEV2_S6_HITS.set(0);
+                super::DEV2_S6_TEST.set(true);
+                let candidate = lower_group(&words, vec![], vec![], wave64, [threads, 1, 1]);
+                super::DEV2_S6_TEST.set(false);
+                super::set_thread_max_wave(None);
+                let candidate = candidate.unwrap();
+                assert_eq!(super::DEV2_S6_HITS.get() > 0, eligible, "op={op:#x} threads={threads}");
+                assert_eq!(baseline.wave_size, candidate.wave_size);
+                assert_eq!(baseline.dxil == candidate.dxil, !eligible, "op={op:#x} threads={threads}");
+            }
+            // Another LDS access defeats this narrow ordering screen.
+            let words = [0xD800_0000 | op << 18, 1 << 24,
+                0xD800_0000 | op << 18, 2 << 24, S_ENDPGM];
+            super::set_thread_max_wave(Some(64));
+            super::DEV2_S6_HITS.set(0);
+            super::DEV2_S6_TEST.set(true);
+            let result = lower_group(&words, vec![], vec![], true, [64, 1, 1]);
+            super::DEV2_S6_TEST.set(false);
+            super::set_thread_max_wave(None);
+            result.unwrap();
+            assert_eq!(super::DEV2_S6_HITS.get(), 0);
+        }
+        println!("DEV2_S6_LOWERING_PILOT cases=14 eligible=8 shipping=0");
     }
 
     #[test]
