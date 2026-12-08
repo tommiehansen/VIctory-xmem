@@ -300,3 +300,38 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     }
     assert_eq!(invalid, 0, "every lifted program validates");
 }
+
+#[test]
+#[ignore = "actual physical DXR 1.1 adapter required"]
+fn a_ray_query_program_validates_and_makes_a_pipeline_on_amd() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_RAYTRACING_TIER_1_1,
+    };
+    let mut cs = ray_query_program();
+    match validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        Ok(mut v) => v.validate(&mut cs.dxil).expect("dxil.dll accepts the RayQuery program"),
+        Err(e) => eprintln!("no dxil.dll ({e}): not validated"),
+    }
+    let host = super::host::Host::new(false).expect("hardware adapter");
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4, IDXGIAdapter1};
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap() };
+    let adapter = unsafe { factory.EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()).unwrap() };
+    let desc = unsafe { adapter.GetDesc1().unwrap() };
+    assert_eq!(desc.VendorId, 0x1002);
+    assert!(String::from_utf16_lossy(&desc.Description).contains("RX 9060 XT"));
+    let mut o5 = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
+    // SAFETY: the query writes the structure of the given size.
+    let tier = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS5,
+            (&raw mut o5).cast(),
+            size_of_val(&o5) as u32,
+        )
+    }
+    .is_ok()
+        && o5.RaytracingTier.0 >= D3D12_RAYTRACING_TIER_1_1.0;
+    assert!(tier, "physical DXR 1.1 required");
+    host.compute_pipeline(&cs).expect("a compute pipeline with the structure as root SRV t230");
+    println!("FOUNDATION_EMITTED_RAYQUERY_PIPELINE_EXACT vendor={:#x}",desc.VendorId);
+}
+
