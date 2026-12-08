@@ -407,7 +407,7 @@ pub(crate) struct Twin {
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
     /// Immutable stencil views, created only for an eligible isolated prelude.
-    pub(crate) stencil_direct: std::sync::OnceLock<Option<crate::host::StencilDirect>>,
+    pub(crate) stencil_direct: Option<std::sync::OnceLock<Option<crate::host::StencilDirect>>>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -548,9 +548,23 @@ fn twin_texture(
     // The buffer a stencil plane and its twin are copied through: as big
     // as the plane's mips and slices laid out for a copy (they follow the
     // depth plane's in the texture's subresources).
+    // Reject unsupported shapes once, using the existing footprint query.
+    // The full live descriptor contract is still checked before first use.
+    let mut stencil_direct = None;
     let through = if stencil {
         // SAFETY: a live texture.
         let of = unsafe { depth.GetDesc() };
+        if of.Format.0 == 19
+            && of.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && of.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
+            && of.MipLevels == 1 && of.DepthOrArraySize == 1
+            && of.SampleDesc.Count == 1 && d.mip_levels == 1
+            && d.depth_or_array_size == 1 && d.sample_count == 1
+            && d.dimension == 3 && of.Width == d.width && of.Height == d.height
+            && of.Width > 0 && of.Height > 0 && of.Width <= 16384 && of.Height <= 16384
+        {
+            stencil_direct = Some(std::sync::OnceLock::new());
+        }
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
         let mut bytes = 0;
         // SAFETY: a plain query; the out pointer is ours.
@@ -613,7 +627,7 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
-        stencil_direct: std::sync::OnceLock::new(),
+        stencil_direct,
         plane,
     }))
 }

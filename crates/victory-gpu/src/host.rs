@@ -2362,6 +2362,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 pub(crate) struct StencilDirect {
     depth: std::sync::Weak<crate::resource::HostTexture>,
     heap: ID3D12DescriptorHeap,
+    pipeline: &'static StencilPipeline,
     width: u32,
     height: u32,
 }
@@ -2412,7 +2413,7 @@ impl StencilDirect {
         {
             return None;
         }
-        stencil_pipeline(host)?;
+        let pipeline = stencil_pipeline(host)?;
         unsafe {
             let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -2437,12 +2438,12 @@ impl StencilDirect {
                     Texture2D: D3D12_TEX2D_UAV::default(),
                 },
             }), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + step as usize });
-            Some(Self { depth: std::sync::Arc::downgrade(depth), heap, width: src.Width as u32, height: src.Height })
+            Some(Self { depth: std::sync::Arc::downgrade(depth), heap, pipeline, width: src.Width as u32, height: src.Height })
         }
     }
 
     fn record(&self, list: &ID3D12GraphicsCommandList, twin: &crate::resource::Twin, before_uav: bool, after_uav: bool) {
-        let (root, pipeline) = stencil_pipeline(host().expect("host for stencil pipeline")).expect("prepared stencil pipeline");
+        let (root, pipeline) = self.pipeline;
         let uav = || D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -6295,9 +6296,11 @@ impl HostList {
         let direct = if syncs.len() == 1 && uploads.is_empty() && joint_before.is_none()
             && !self.arena_uses.load(Ordering::Acquire) {
             let (depth, twin, colour) = &syncs[0];
-            if *colour && twin.through.is_some() {
-                twin.stencil_direct.get_or_init(|| StencilDirect::make(host, depth, twin))
-                    .as_ref().filter(|pass| pass.depth.as_ptr() == std::sync::Arc::as_ptr(depth))
+            if *colour {
+                twin.stencil_direct.as_ref().and_then(|slot| {
+                    slot.get_or_init(|| StencilDirect::make(host, depth, twin))
+                        .as_ref().filter(|pass| pass.depth.as_ptr() == std::sync::Arc::as_ptr(depth))
+                })
             } else { None }
         } else { None };
         let (before_uav, after_uav) = if direct.is_some() {
