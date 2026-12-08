@@ -5560,12 +5560,21 @@ impl Host {
         }else{
             placed_sent(this_submission, runs)
         };
-        let bvh_card_ranges = bvh_writes_of(runs);
-        // Before the lists go: pages they write on the card must have no
-        // copy there that the write would land in.
-        crate::um::residency::card_writes(&texture_back_ranges);
-        if !bvh_card_ranges.is_empty() {
-            crate::um::residency::card_writes(&bvh_card_ranges);
+        // The closed native idle proof already excludes BVH writes and
+        // placed publications. Do not reacquire each recording lock in
+        // the completion interval just to rediscover an empty set.
+        if reuse_idle_proof {
+            debug_assert!(texture_back_ranges.is_empty());
+            #[cfg(test)]
+            DR15_IDLE_BVH_SKIPPED.set(runs.len());
+        } else {
+            let bvh_card_ranges = bvh_writes_of(runs);
+            // Before the lists go: pages they write on the card must have no
+            // copy there that the write would land in.
+            crate::um::residency::card_writes(&texture_back_ranges);
+            if !bvh_card_ranges.is_empty() {
+                crate::um::residency::card_writes(&bvh_card_ranges);
+            }
         }
         if late {
             *submitted += 1;
@@ -8074,6 +8083,7 @@ fn dr15_small_event_queue_cutoff(){
 thread_local! {
     static DR15_REUSE_IDLE_PROOF:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
     static DR15_IDLE_EFFECTS_SKIPPED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+    static DR15_IDLE_BVH_SKIPPED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
 }
 #[cfg(test)]
 static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
