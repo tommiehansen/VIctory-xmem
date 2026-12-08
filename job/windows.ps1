@@ -5,9 +5,9 @@ out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 git init -q "$RUNNER_TEMP/current-sample-coverage"
 cd "$RUNNER_TEMP/current-sample-coverage"
-git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 11310751ba27c0625ac359efb09e78fc122370f2
+git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 5c7269a2f80b9bccdc9d33628019fd7a87b44196
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "11310751ba27c0625ac359efb09e78fc122370f2"
+test "$(git rev-parse HEAD)" = "5c7269a2f80b9bccdc9d33628019fd7a87b44196"
 git rev-parse HEAD > "$out/candidate.source.txt"
 sha256sum crates/victory-gpu/src/{draw.rs,pipeline.rs,pipeline/host.rs,pipeline/make.rs} crates/victory-shader/src/emit/{host.rs,lower.rs,mod.rs,shader.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
@@ -49,6 +49,12 @@ fi
 printf 'B9_SELECTOR_TEST=%s\n' "${selector_matches[0]}"
 "$out/victory-gpu.exe" --exact "${selector_matches[0]}" --nocapture --test-threads=1 2>&1 | tee "$out/selector.log"
 grep -F '1 passed; 0 failed' "$out/selector.log"
+for test_name in emit::rayquery_tests::sample_coverage_refuses_compute_rayquery_without_altering_plain_lowering emit::lower::tests::records_copy_fallback_and_twin_handles_stay_clamped; do
+  grep -Fx "$test_name: test" "$out/victory-shader.test-list.txt"
+  "$out/victory-shader.exe" --exact "$test_name" --nocapture --test-threads=1 2>&1 | tee "$out/${test_name##*::}.log"
+  grep -F '1 passed; 0 failed' "$out/${test_name##*::}.log"
+done
+test "$(grep -c 'PR898_RAYQUERY_STAGE_REFUSED wide=' "$out/sample_coverage_refuses_compute_rayquery_without_altering_plain_lowering.log")" -eq 2
 cargo check --locked -p victory-gpu --features diagnostics 2>&1 | tee "$out/diagnostics-check.log"
 echo DEV2_858_CURRENT_WARP_EXACT selector=844 translated=240 refused=3
 '@
