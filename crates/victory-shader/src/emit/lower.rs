@@ -19948,6 +19948,152 @@ mod tests {
     }
 
     #[test]
+    fn guest_load_clusters_accept_shifted_multiplied_and_reject_saddr_addresses() {
+        use crate::emit::TEST_CLUSTER_GUEST_LOADS;
+        use crate::resource::{Address, MEMORY, Resources};
+
+        let run_words = |words: Vec<u32>, expected_loads: usize| {
+            let code = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 16,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [1, 1, 1],
+                }),
+                code,
+            };
+            let p = ir::build(&native.code, false, 16).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let mut res = Resources::default();
+            for (b, block) in p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    if inst.name() == "global_load_dword" {
+                        res.scalar.push((
+                            (b, i),
+                            Address {
+                                param: MEMORY,
+                                offset: 0,
+                                dynamic: None,
+                                dynamic2: None,
+                            },
+                        ));
+                    }
+                }
+            }
+            assert_eq!(res.scalar.len(), expected_loads);
+            [false, true].map(|enabled| {
+                TEST_CLUSTER_GUEST_LOADS.set(Some(enabled));
+                let lowered = lower(&Parts {
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    res: &res,
+                    io: &io,
+                    inputs: vec![],
+                    outputs: vec![],
+                    prims: vec![],
+                    mesh_stride: 0,
+                });
+                TEST_CLUSTER_GUEST_LOADS.set(None);
+                let lowered = lowered.unwrap();
+                (lowered.nonuniform_handles, lowered.dxil)
+            })
+        };
+
+        // 1. Shifted index + aligned base (v_lshlrev_b32 + v_add_nc_u32)
+        let mut shifted_words = vec![
+            0x3404_0084u32, // v_lshlrev_b32 v2, 4, v0
+            0x7E08_02FF,
+            0x0000_1000,    // v_mov_b32 v4, 0x1000
+            0x7E06_0284,    // v_mov_b32 v3, 4
+            0x4A04_0504,    // v_add_nc_u32 v2, v4, v2
+        ];
+        for k in 0..4u32 {
+            shifted_words.extend([0xDC30_8000 | (4 * k), ((8 + k) << 24) | 0x007D_0002]);
+        }
+        shifted_words.push(S_ENDPGM);
+        let [old, grouped] = run_words(shifted_words, 4);
+        assert_eq!((old.0, grouped.0), (4, 1));
+        assert!(grouped.1.len() < old.1.len());
+
+        // 2. Strided multiply index (v_mul_lo_u32 v2, v0, 16)
+        let mut mul_words = vec![
+            0xD569_0002u32,
+            0x0001_2100,    // v_mul_lo_u32 v2, v0, 16
+            0x7E06_0284,    // v_mov_b32 v3, 4
+        ];
+        for k in 0..4u32 {
+            mul_words.extend([0xDC30_8000 | (4 * k), ((8 + k) << 24) | 0x007D_0002]);
+        }
+        mul_words.push(S_ENDPGM);
+        let [old, grouped] = run_words(mul_words, 4);
+        assert_eq!((old.0, grouped.0), (4, 1));
+        assert!(grouped.1.len() < old.1.len());
+
+        // 3. GFX10 saddr (aligned SGPR base s[4:5] + shifted VGPR offset v2)
+        let mut saddr_words = vec![
+            0xBE84_03FFu32,
+            0x0000_1000,    // s_mov_b32 s4, 0x1000
+            0xBE85_0384,    // s_mov_b32 s5, 4
+            0x3404_0084,    // v_lshlrev_b32 v2, 4, v0
+        ];
+        for k in 0..4u32 {
+            saddr_words.extend([0xDC30_8000 | (4 * k), ((8 + k) << 24) | (4 << 16) | 2]);
+        }
+        saddr_words.push(S_ENDPGM);
+        let [old, grouped] = run_words(saddr_words, 4);
+        assert_eq!(old.0, 4);
+        assert_eq!(old, grouped, "scalar-base clustering must remain disabled");
+
+        // 4. Rejections for saddr: stride-crossing base (60 with v0 << 4), page-crossing (65532),
+        //    mismatched saddr registers, overlapping dst, out-of-order offset
+        for bad in [
+            vec![
+                0xBE84_03FFu32, 60, 0xBE85_0384, 0x3404_0084,
+                0xDC30_8000, (8 << 24) | (4 << 16) | 2,
+                0xDC30_8004, (9 << 24) | (4 << 16) | 2,
+                S_ENDPGM,
+            ],
+            vec![
+                0xBE84_03FFu32, 65532, 0xBE85_0384, 0x3404_0084,
+                0xDC30_8000, (8 << 24) | (4 << 16) | 2,
+                0xDC30_8004, (9 << 24) | (4 << 16) | 2,
+                S_ENDPGM,
+            ],
+            vec![
+                0xBE84_03FFu32, 0x1000, 0xBE85_0384,
+                0xBE86_03FF, 0x1000, 0xBE87_0384,
+                0x3404_0084,
+                0xDC30_8000, (8 << 24) | (4 << 16) | 2,
+                0xDC30_8004, (9 << 24) | (6 << 16) | 2,
+                S_ENDPGM,
+            ],
+            vec![
+                0xBE84_03FFu32, 0x1000, 0xBE85_0384, 0x3404_0084,
+                0xDC30_8000, (8 << 24) | (4 << 16) | 2,
+                0xDC30_8004, (8 << 24) | (4 << 16) | 2,
+                S_ENDPGM,
+            ],
+            vec![
+                0xBE84_03FFu32, 0x1000, 0xBE85_0384, 0x3404_0084,
+                0xDC30_8004, (8 << 24) | (4 << 16) | 2,
+                0xDC30_8000, (9 << 24) | (4 << 16) | 2,
+                S_ENDPGM,
+            ],
+        ] {
+            let [old, grouped] = run_words(bad, 2);
+            assert_eq!(old.0, 2);
+            assert_eq!(old, grouped, "rejected saddr case must leave DXIL identical");
+        }
+    }
+
+
+    #[test]
     fn grouped_guest_ranges_never_cross_a_page_or_read_an_extra_word() {
         use super::one_guest_page;
         for bits in 2..=16 {
