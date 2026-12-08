@@ -1,0 +1,15 @@
+# P0 — restore the user-verified #658 memory safety fix in HWRT Memory
+
+User directive, 2026-12-08. **HWRT Stack owns implementation immediately. PR #1 owns sequential publication.** This is a correctness/stability blocker, not an optional performance optimization. Pause further HWRT tuning until the bounded cache is restored and qualified.
+
+Evidence: upstream #658 reporter khift363 confirmed three laps on RX 7900 XTX using 9463c94f6235cd6bb8f08e74b1eb3bc704b25a95 (GTT 11,011 -> 11,265 MiB, peak 12,520 MiB versus earlier 20 GiB limit), then two ~2-hour sessions on #713 revision 416bcf83122c0d892da8945aeede19fd3e0040c9 without meaningful growth. See https://github.com/lobomfz/VIctory-xmem/issues/658#issuecomment-7467400173 and https://github.com/lobomfz/VIctory-xmem/issues/658#issuecomment-7494131612.
+
+Current four-layer stack inspection: #825 305dfcb8, #833 e659cab6, #834 69375653, #842 b60efe70. All lack the 512 MiB decoded meshlet upload cache bound; #833 explicitly excludes #713. Final hwrt.rs cached_meshlet_ib directly inserts into decoded_ibs with no ownership cap. Do not equate rejecting packed allocation timing with rejecting the independently user-proven correctness fix.
+
+Required:
+1. Restore the smallest independently correct bounded ownership implementation from reporter-tested 9463c94, against the actual qualified #833 parent/head. Preserve 512 MiB hard committed allocation charge, title-free invalidation, list/retained-input leases, fence-delayed retirement, race-safe duplicate publication and telemetry. Dedicated uploads are acceptable; exclude optional packing and other rejected optimization paths. No quality reduction or default-off workaround.
+2. Prove baseline accumulation with repeated unique/revisit/free/pressure loops and candidate bounded ownership; exact charge including oversize/duplicate/race cases, correct GPU bytes/ray output after eviction, in-flight replay and actual retirement. Track cache-owned vs outstanding list/fence bytes and verify steady-state release. Native RX 9060 XT via latest Bazzite local-only policy for physical memory/GPU validation; WARP for exact Windows correctness. No private hosted compute, no game assets. Relevant performance controls and A/A; do not waive correctness to chase 10% performance (this is correctness).
+3. Integrate in **existing #833 HWRT Memory**, not an unrelated fifth PR. Keep #833 draft until Foundation merged AND P0 gate passes. Rebuild/requalify dependent #834 and #842 on revised Memory ancestry; don't leave an old unbounded head in any descendant. Preserve four-layer merge order and previously qualified commits. No upstream merges/force-push by unrelated agents. PR #1 coordinate updated heads and descriptions.
+4. Report exact production SHA, actual CI and peak/end memory counts to Lead/PR. Explicitly confirm cap in all three descendant source trees before promoting. Ask reporter for optional real-world retest only after actual qualified build exists; do not claim new stack user-verified yet.
+
+Status: **OPEN — release blocker.** Previous user evidence applies only to original bounded revision, not current stack.
