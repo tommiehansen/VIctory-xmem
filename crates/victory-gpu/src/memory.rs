@@ -229,6 +229,18 @@ pub(crate) enum Use {
     },
 }
 
+impl Use {
+    // A root UAV may be written through its bound descriptor while the
+    // shader only reads through the address directory. Only by-address
+    // writers need to publish directory write permissions.
+    fn directory_writes(self, written: &[u64]) -> &[u64] {
+        match self {
+            Self::Reads => &[],
+            Self::Builds { .. } => written,
+        }
+    }
+}
+
 /// A page of title memory in an arena.
 struct Held {
     card: Option<usize>,
@@ -1920,7 +1932,7 @@ pub(crate) fn ready(
         // Explicit GPU-only BVH destinations use the same writable native
         // slot as their readers. CPU-visible build results still require
         // the original readback handoff and are not admitted here.
-        for &at in written{
+        for &at in use_.directory_writes(written){
             if !crate::semantic_observer::piece_overlaps(at,1){continue;}
             if use_==(Use::Builds{back:true}){return None;}
             let view=crate::semantic_observer::piece_tail(at)?;
@@ -2657,7 +2669,16 @@ fn dr15_piece_directory_warp_exact(){
     let offset=(page*PAGE-start) as u32;
     let expected_words=[(index as u32+1)|MEMORY_READ_ONLY,offset];
     assert_eq!(m.copy_of(page),Some(index));
-    assert!(m.open_piece_pages(address,N));
+    // A shader with a direct UAV and by-address reads must not turn
+    // directory pages writable. GPU-only by-address builders still can.
+    for &at in Use::Reads.directory_writes(&[address]) {
+        assert!(m.open_piece_pages(at,N));
+    }
+    assert_eq!(unsafe{m.entry(page).read()},expected_words[0]);
+    assert_eq!(Use::Builds{back:true}.directory_writes(&[address]),&[address]);
+    for &at in (Use::Builds{back:false}).directory_writes(&[address]) {
+        assert!(m.open_piece_pages(at,N));
+    }
     assert_eq!(unsafe{m.entry(page).read()},index as u32+1);
     // Restore the read-only test arm before recording its consumer.
     close(m.entry(page),index,u64::from(offset));
