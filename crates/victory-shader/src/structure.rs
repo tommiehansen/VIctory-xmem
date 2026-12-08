@@ -973,15 +973,16 @@ pub(crate) fn structure_wide(
     program: &Program,
     wide: &HashSet<usize>,
 ) -> Result<Structured, ShaderError> {
-    let helped = if wide.is_empty() {
-        helped(program)?
-    } else {
-        HashSet::new()
-    };
+    if wide.is_empty() && kept_wqm(program) {
+        return structure_kept_wqm(program);
+    }
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
-    l.whole = !helped.is_empty();
-    l.helped = helped;
+    finish_lanes(l)
+}
+
+#[inline]
+fn finish_lanes(mut l: Lanes<'_>) -> Result<Structured, ShaderError> {
     loop {
         let mut execs = l.masks_in_order();
         let mut cond = l.paths(&mut execs)?;
@@ -1001,34 +1002,50 @@ pub(crate) fn structure_wide(
     }
 }
 
-fn helped(program: &Program) -> Result<HashSet<usize>, ShaderError> {
-    let kept = program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+fn kept_wqm(program: &Program) -> bool {
+    program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
         matches!(i.name(), "s_wqm_b32" | "s_wqm_b64")
             && matches!(&i.fields, Fields::Sop { src, .. }
                 if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
-    });
-    if !kept {
-        return Ok(HashSet::new());
-    }
+    })
+}
+
+// Reuse the converged ordinary analysis when discovery found no helper
+// branches. Discovery-only BDD nodes must not leak into emitted structure.
+fn structure_kept_wqm(program: &Program) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
     loop {
         let mut execs = l.masks_in_order();
-        let cond = l.paths(&mut execs)?;
+        let mut cond = l.paths(&mut execs)?;
         let (wrong, new_derived) = l.check_joins(&cond);
         if l.b.overflow {
             return Err(TOO_LARGE);
         }
-        let found = if wrong.is_empty() && new_derived.is_empty() {
-            l.helped_now()
-        } else {
-            Vec::new()
-        };
-        if wrong.is_empty() && new_derived.is_empty() && found.is_empty() {
-            return Ok(l.helped);
+        if wrong.is_empty() && new_derived.is_empty() {
+            let found = if l.helped.is_empty() {
+                l.probe_helped()
+            } else {
+                l.helped_now()
+            };
+            if found.is_empty() {
+                if l.helped.is_empty() {
+                    if l.b.should_gc() {
+                        l.gc(&mut execs, &mut cond);
+                    }
+                    return l.finish(&execs, &cond);
+                }
+                // A whole-wave pass still needs a fresh logical analysis.
+                // Keep only program-derived tables and reusable allocations.
+                l.unresolved.clear();
+                l.derived_phis.clear();
+                l.whole = true;
+                l.reset();
+                return finish_lanes(l);
+            }
+            l.helped.extend(found);
         }
         l.unresolved.extend(wrong);
         l.derived_phis.extend(new_derived);
-        l.helped.extend(found);
         l.reset();
     }
 }
@@ -1351,6 +1368,26 @@ impl<'a> Lanes<'a> {
             Some(w) => self.b.andn2(c, w),
             None => c,
         }
+    }
+
+    // The probe only constructs BDD nodes, not atoms. A private memo
+    // permits rollback without searching or invalidating the original memo.
+    fn probe_helped(&mut self) -> Vec<usize> {
+        let mark = self.b.nodes.len();
+        let atoms = self.b.atoms.len();
+        let overflow = self.b.overflow;
+        let memo = std::mem::take(&mut self.b.memo);
+        let found = self.helped_now();
+        debug_assert_eq!(self.b.atoms.len(), atoms);
+        if found.is_empty() {
+            for key in self.b.nodes.drain(mark..) {
+                self.b.unique.remove(&key);
+            }
+            self.b.memo = memo;
+            self.b.overflow = overflow;
+        }
+        // A nonempty result is followed by reset(), which drops the probe.
+        found
     }
 
     fn helped_now(&mut self) -> Vec<usize> {
@@ -4747,5 +4784,132 @@ mod tests {
         let cmp_lo = p.blocks[0].insts[0].write(Reg::S(2)).unwrap();
         let out_lo = p.blocks[0].insts[1].write(Reg::S(4)).unwrap();
         assert_ne!(s.masks.get(&out_lo), s.masks.get(&cmp_lo));
+    }
+}
+
+#[cfg(test)]
+mod batch13_wqm_reuse_tests {
+    use super::*;
+    fn legacy_wide(
+    program: &Program,
+    wide: &HashSet<usize>,
+) -> Result<Structured, ShaderError> {
+    let helped = if wide.is_empty() {
+        legacy_helped(program)?
+    } else {
+        HashSet::new()
+    };
+    let mut l = Lanes::new(program)?;
+    l.wide = wide.clone();
+    l.whole = !helped.is_empty();
+    l.helped = helped;
+    loop {
+        let mut execs = l.masks_in_order();
+        let mut cond = l.paths(&mut execs)?;
+        let (wrong, new_derived) = l.check_joins(&cond);
+        if l.b.overflow {
+            return Err(TOO_LARGE);
+        }
+        if wrong.is_empty() && new_derived.is_empty() {
+            if l.b.should_gc() {
+                l.gc(&mut execs, &mut cond);
+            }
+            return l.finish(&execs, &cond);
+        }
+        l.unresolved.extend(wrong);
+        l.derived_phis.extend(new_derived);
+        l.reset();
+    }
+}
+
+fn legacy_helped(program: &Program) -> Result<HashSet<usize>, ShaderError> {
+    let kept = program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
+        matches!(i.name(), "s_wqm_b32" | "s_wqm_b64")
+            && matches!(&i.fields, Fields::Sop { src, .. }
+                if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
+    });
+    if !kept {
+        return Ok(HashSet::new());
+    }
+    let mut l = Lanes::new(program)?;
+    loop {
+        let mut execs = l.masks_in_order();
+        let cond = l.paths(&mut execs)?;
+        let (wrong, new_derived) = l.check_joins(&cond);
+        if l.b.overflow {
+            return Err(TOO_LARGE);
+        }
+        let found = if wrong.is_empty() && new_derived.is_empty() {
+            l.helped_now()
+        } else {
+            Vec::new()
+        };
+        if wrong.is_empty() && new_derived.is_empty() && found.is_empty() {
+            return Ok(l.helped);
+        }
+        l.unresolved.extend(wrong);
+        l.derived_phis.extend(new_derived);
+        l.helped.extend(found);
+        l.reset();
+    }
+}
+
+
+    fn exact(a: &Structured, b: &Structured) {
+        assert_eq!(a.bools.nodes, b.bools.nodes);
+        assert_eq!(a.bools.atoms, b.bools.atoms);
+        assert_eq!(a.bools.born, b.bools.born);
+        assert_eq!(a.exits, b.exits);
+        assert_eq!(a.guards, b.guards);
+        assert_eq!(a.reach, b.reach);
+        assert_eq!(a.masks, b.masks);
+        assert_eq!(a.paired_masks, b.paired_masks);
+        assert_eq!(a.highs, b.highs);
+        assert_eq!(a.active, b.active);
+        assert_eq!(a.phi_masks, b.phi_masks);
+        assert_eq!(a.wide, b.wide);
+        assert_eq!(a.helped, b.helped);
+        assert_eq!(a.wave_any, b.wave_any);
+        assert_eq!(a.scc_some, b.scc_some);
+        assert_eq!(a.div_loops, b.div_loops);
+    }
+    #[test]
+    fn wqm_discovery_reuse_keeps_exact_fresh_structure() {
+        let empty = [0xBE92_037Eu32,0x7C28_04F2,0x8A12_7E12,0xBF84_0004,0xBE94_0912,0x7E0E_0280,0xBF81_0000,0xBEFE_0312,0xBF81_0000];
+        let nonempty = [0xBE92_037Eu32,0xBEFE_097E,0xBE96_037E,0x7C28_04F2,0x8A12_7E12,0xBF84_0003,0xBE94_0912,0x877E_1416,0x060E_0502,0xBF81_0000,0x877E_127E,0xBEFE_0312,0xBF81_0000];
+        for (words, expected_empty) in [(&empty[..],true),(&nonempty[..],false)] {
+            for prefix in [0,1,16,128,512] {
+                let mut code = vec![0x4A00_0081u32;prefix];
+                code.extend_from_slice(words);
+                let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
+                let p = crate::ir::build(&bytes,false,256).unwrap();
+                for wide in [HashSet::new(),HashSet::from([999])] {
+                    let before = legacy_wide(&p,&wide).unwrap();
+                    let after = structure_wide(&p,&wide).unwrap();
+                    if wide.is_empty() {
+                        assert_eq!(before.helped.is_empty(),expected_empty);
+                    }
+                    exact(&before,&after);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_probe_preserves_nodes_and_memo() {
+        let code:Vec<_> = [0xBE94_0912u32,0x7E0E_0280,0xBF81_0000].into_iter().flat_map(u32::to_le_bytes).collect();
+        let p=crate::ir::build(&code,false,32).unwrap();
+        let mut l=Lanes::new(&p).unwrap();
+        let mut execs=l.masks_in_order();
+        let cond=l.paths(&mut execs).unwrap();
+        let _=l.check_joins(&cond);
+        let before=l.b.clone();
+        assert!(l.probe_helped().is_empty());
+        assert_eq!(before.nodes,l.b.nodes);
+        assert_eq!(before.unique,l.b.unique);
+        assert_eq!(before.memo,l.b.memo);
+        assert_eq!(before.atoms,l.b.atoms);
+        assert_eq!(before.born,l.b.born);
+        assert_eq!(before.overflow,l.b.overflow);
     }
 }
