@@ -726,8 +726,8 @@ pub(crate) fn semantic_watch_available(start:usize,end:usize)->bool{
     let mut found=[0usize;PARTS];
     let mut count=found.len();
     let mut granularity=0u32;
-    unsafe{GetWriteWatch(0,start as *const _,PAGE,found.as_mut_ptr().cast(),&mut count,&mut granularity)==0}
-        && granularity as usize==KERNEL_PAGE
+    let status=unsafe{GetWriteWatch(0,start as *const _,PAGE,found.as_mut_ptr().cast(),&mut count,&mut granularity)};
+    status==0 && granularity as usize==KERNEL_PAGE
 }
 
 #[cfg(test)]
