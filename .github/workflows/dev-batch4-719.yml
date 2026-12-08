@@ -1,0 +1,41 @@
+name: Batch 4 placed snapshot qualification
+on:
+  push:
+    branches: ['dev/batch4-719-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib adjacent_placed_snapshot -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib pr_placed_snapshot_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee placed.log
+          test "$(grep -c 'DR14_PLACED_SNAPSHOT allow=' placed.log)" -eq 384
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PR_PLACED scenario=(\d+) pair=(\d+) recording_base_ns=(\d+) recording_candidate_ns=(\d+) fill_base_ns=(\d+) fill_candidate_ns=(\d+)',open('placed.log').read())
+          assert len(rows)==96
+          bad=[]
+          for case in ('0','1','2'):
+              p=[list(map(int,r[2:])) for r in rows if r[0]==case]
+              assert len(p)==32
+              for label,arms in [('record',[(r[0],r[1]) for r in p]),('fill',[(r[2],r[3]) for r in p]),('total',[(r[0]+r[2],r[1]+r[3]) for r in p])]:
+                  d=statistics.median(100*(c/b-1) for b,c in arms)
+                  print(f'BATCH4_PLACED_GATE case={case} {label} baseline_ns={statistics.median(b for b,c in arms)} candidate_ns={statistics.median(c for b,c in arms)} pct={d:.6f}',flush=True)
+                  if d>0: bad.append((case,label,d))
+          assert not bad,bad
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch4-719-evidence
+          path: placed.log
