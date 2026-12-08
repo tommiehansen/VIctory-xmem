@@ -23,3 +23,6 @@ Native helper CI48064531833 passed30/30,640 exact, GPU -53.93..-69.43%. Independ
 
 ## Immediate execution
 Check actual #604/#663 and #537 logs, repair only causal blockers. Queue one physical per owner plus one waiting; #663 pending, #537 after approved Windows artifact and queue availability. Keep ledger and Lead/Dev scope status current. Previous evidence immutable: checkpoint before compaction commit835e6e97c0ecc9b4a02a638a94edd83ff9c062e2 and latest Lead updates in Git history.
+
+## Profiler Batch9–11 follow-up — allocation
+Dev [Batch16](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH16-PROFILER.md): mesh multi-draw host admission/submission, feedback-constrained readback synchronization, descriptor host lock contention, bounded PSO/object retention. Dev2 [Batch12](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-BATCH12-PROFILER.md): selective divergent Wave64, compute pipeline switches, mesh shader support, existing transfer/record integration. Continue earlier assignments; no rejected-mechanism revival or gate relaxation. SGM exclusively owns bounded versioned immutable cache/residency; evidence routed separately. All eight Dev/Dev2 tracks plus SGM dependency accounted for, no new production qualification claimed.
