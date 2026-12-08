@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f5368637e5d21d4fd9b5934ddd1608a5a801147e
+          ref: 4ba9499fa956a65447bce2721c664439dc9d31a6
           fetch-depth: 0
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -22,9 +22,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "f5368637e5d21d4fd9b5934ddd1608a5a801147e"
-          test "$(git rev-parse HEAD^)" = b35855a434d5463f0cc194856e39b43f34f3f709
-          test "$(git hash-object crates/victory-gpu/src/hwrt.rs)" = 3c7ad1dd07d42f84d21bccc5cc3e7f8bce20d44d
+          test "$(git rev-parse HEAD)" = "4ba9499fa956a65447bce2721c664439dc9d31a6"
+          test "$(git rev-parse HEAD^)" = f5368637e5d21d4fd9b5934ddd1608a5a801147e
+          test "$(git rev-parse HEAD^^)" = b35855a434d5463f0cc194856e39b43f34f3f709
+          test "$(git hash-object crates/victory-gpu/src/hwrt.rs)" = aae9ca8902952820af4f433170f472418c16f254
           git merge-base --is-ancestor f31bd1a5dbca386a3a3bb755f040b56abc4d49ac HEAD
           git diff HEAD^ HEAD --check
       - name: Production compilation
