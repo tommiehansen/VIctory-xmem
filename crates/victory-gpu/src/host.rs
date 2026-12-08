@@ -3000,6 +3000,7 @@ fn relay_spent(which: usize, from: crate::clock::Instant) -> crate::clock::Insta
 /// `completed`: everything ahead of the first flight it has not run. A
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
+#[cfg(test)]
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter()
         .position(|f| f.is_some_and(|f| f > completed))
@@ -3857,6 +3858,108 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
 /// the card, or for a flight. It takes neither the submission lock nor
 /// anything a caller of [`Host::settle`] may hold: resetting the landed
 /// lists and looking at what queues stand at are left to [`late_helper`].
+#[cfg(test)]
+fn relay_take<const LEGACY:bool>(line:&mut Line, completed:u64)->Result<Vec<Late>,u64> {
+    #[cfg(test)]
+    if LEGACY {
+        let fences:Vec<Option<u64>>=line.line.iter().map(|l|match l {
+            Late::Run(flight)=>Some(flight.fence),
+            _=>None,
+        }).collect();
+        let n=landable(&fences,completed);
+        if n==0 {return Err(fences.first().copied().flatten().unwrap_or(0));}
+        line.settling=true;
+        let items:Vec<Late>=line.line.drain(..n).collect();
+        line.in_hand=items.iter().filter_map(|l|match l {
+            Late::Write(at,what,bytes)=>Some((*at,*what,*bytes)),
+            _=>None,
+        }).collect();
+        return Ok(items);
+    }
+    let mut items=Vec::new();
+    relay_take_into(line,completed,&mut items)?;
+    Ok(items)
+}
+
+fn relay_take_into(line:&mut Line,completed:u64,items:&mut Vec<Late>)->Result<usize,u64>{
+    debug_assert!(items.is_empty());
+    // A single flight has neither a following write nor a blocked suffix.
+    // Avoid a drain iterator and a second pass over its one element.
+    if line.line.len() == 1
+        && let Some(Late::Run(flight)) = line.line.first()
+    {
+        if flight.fence > completed {
+            return Err(flight.fence);
+        }
+        line.settling = true;
+        line.in_hand.clear();
+        items.reserve_exact(1);
+        items.push(line.line.pop().expect("single flight"));
+        return Ok(1);
+    }
+    // Scan the actual queue once, stopping at the first incomplete flight.
+    // No intermediate fence vector or full traversal of blocked work.
+    let blocked=line.line.iter().enumerate().find_map(|(i,l)|match l {
+        Late::Run(flight) if flight.fence>completed=>Some((i,flight.fence)),
+        _=>None,
+    });
+    let n=match blocked {
+        Some((0,fence))=>return Err(fence),
+        Some((n,_))=>n,
+        None=>line.line.len(),
+    };
+    if n==0 {return Err(0);}
+    line.settling=true;
+    items.extend(line.line.drain(..n));
+    // Retain the allocation across settled batches, as relay_land clears
+    // this vector under the same lock before the next relay_take call.
+    line.in_hand.clear();
+    let mut count=0;
+    line.in_hand.extend(items.iter().filter_map(|l|match l {
+        Late::Run(_)=>{count+=1;None},
+        Late::Write(at,what,bytes)=>Some((*at,*what,*bytes)),
+        _=>None,
+    }));
+    Ok(count)
+}
+
+#[cfg(test)]
+fn relay_flight_count(items:&[Late])->usize{
+    items.iter().filter(|l|matches!(l,Late::Run(_))).count()
+}
+
+// Rebuild the remaining flights' write intervals directly in their retained
+// vector. No temporary range vector or second coalescing allocation.
+fn relay_pending_ranges<const LEGACY:bool>(items:&[Late],written:&mut Vec<(usize,usize)>)->usize {
+    written.clear();
+    let mut lists=0;
+    #[cfg(test)]
+    if LEGACY {
+        let mut ranges=Vec::new();
+        for item in items {
+            if let Late::Run(flight)=item {
+                lists+=flight.order.len().max(1);
+                ranges.extend(flight.texture_back_ranges.iter().copied());
+            }
+        }
+        join_ranges(written,ranges);
+        return lists;
+    }
+    for item in items {
+        if let Late::Run(flight)=item {
+            lists+=flight.order.len().max(1);
+            written.extend(flight.texture_back_ranges.iter().copied().filter(|r|r.0<r.1));
+        }
+    }
+    written.sort_unstable();
+    written.dedup_by(|next,last|{
+        if next.0>last.1 {return false;}
+        last.1=last.1.max(next.1);
+        true
+    });
+    lists
+}
+
 fn relay_worker() {
     crate::cores::keep_on_fast_cores("victory-relay");
     let Some(host) = host() else {
@@ -3868,6 +3971,11 @@ fn relay_worker() {
             "no event for the thread that lands submissions sent ahead"
         ));
     };
+    // Only the relay worker uses this allocation. It is empty after landing.
+    let mut items=Vec::new();
+    // Reuse retirement scratch too; even empty-list flights must retain
+    // their position in the existing BURY_LAG sequence.
+    let mut landed=Vec::new();
     loop {
         let next = {
             let mut line = line();
@@ -3876,35 +3984,13 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
-                        _ => None,
-                    })
-                    .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
-                }
-                line.settling = true;
-                let items: Vec<Late> = line.line.drain(..n).collect();
-                line.in_hand = items
-                    .iter()
-                    .filter_map(|l| match l {
-                        Late::Write(at, what, bytes) => Some((*at, *what, *bytes)),
-                        _ => None,
-                    })
-                    .collect();
-                break Ok(items);
+                break relay_take_into(&mut line,completed,&mut items);
             }
         };
         match next {
-            Ok(items) => host.relay_land(items),
+            Ok(count) => host.relay_land(&mut items,count,&mut landed),
             Err(target) => {
                 let waiting = crate::clock::Instant::now();
                 #[cfg(feature = "diagnostics")]
@@ -4538,43 +4624,38 @@ impl Host {
     /// things of the line, flights the card has run and what follows them.
     /// In the line's order: each flight's read-backs, its bottom-of-pipe
     /// writes and the fence signals behind it.
-    fn relay_land(&self, items: Vec<Late>) {
+    fn relay_land(&self, items: &mut Vec<Late>, count:usize,
+        landed:&mut Vec<(Vec<crate::list::Detached>,Vec<usize>)>) {
+        debug_assert!(landed.is_empty());
         let landing = crate::clock::Instant::now();
         let landed_at = crate::framegen::direct().then(std::time::Instant::now);
         let mut stage = crate::timeline::span("landing: the flights");
         {
-            let flights: Vec<&Flight> = items
-                .iter()
-                .filter_map(|l| match l {
-                    Late::Run(flight) => Some(flight),
-                    _ => None,
-                })
-                .collect();
-            if !flights.is_empty() {
+            if count!=0 {
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-                    let runs: Vec<&HostList> = flights
-                        .iter()
-                        .flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
+                    let runs: Vec<&HostList> = items.iter().filter_map(|l|match l{
+                        Late::Run(flight)=>Some(flight),
+                        _=>None,
+                    }).flat_map(|f| f.order.iter().map(|&i| f.lists[i].host()))
                         .collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
-                        flights.len(),
+                        count,
                         runs.len(),
                         self.removal_data(&runs),
                         last_notes(&runs)
                     ));
                 }
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
-                RELAY_STATS[1].fetch_add(flights.len() as u64, Ordering::Relaxed);
+                RELAY_STATS[1].fetch_add(count as u64, Ordering::Relaxed);
             }
         }
         // In the order given: what tells the title the card is done.
         stage.next("landing: read-backs, telling the title");
         let mut last = 0;
-        let mut landed = Vec::new();
         let mut telling = crate::clock::Instant::now();
-        for item in items {
+        for item in items.drain(..) {
             telling = match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
@@ -4625,19 +4706,10 @@ impl Host {
                 in_hand,
                 ..
             } = &mut *line;
-            kept.extend(landed);
+            kept.extend(landed.drain(..));
             in_hand.clear();
             // What is still in the air, from the flights that are.
-            written.clear();
-            *lists = 0;
-            let mut ranges = Vec::new();
-            for item in items.iter() {
-                if let Late::Run(flight) = item {
-                    *lists += flight.order.len().max(1);
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
-                }
-            }
-            join_ranges(written, ranges);
+            *lists=relay_pending_ranges::<false>(items,written);
             *settling = false;
             // The landed lists are reset, and what queues stand at looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -11053,5 +11125,212 @@ mod batch {
         assert!(!land_should_drain(BURY_LAG_MIN as usize + 1, 10, 10 + BURY_LAG_FRAMES - 1));
         assert!(land_should_drain(BURY_LAG_MIN as usize + 1, 10, 10 + BURY_LAG_FRAMES));
         assert!(land_should_drain(BURY_LAG as usize + 1, 10, 10));
+    }
+}
+
+
+#[cfg(test)]
+mod dr20_relay_direct_prefix {
+    use super::*;
+    use std::hint::black_box;
+
+    fn fixture(flights:usize,writes:usize)->Line {
+        let mut line=Line {
+            line:Vec::new(),written:Vec::new(),lists:flights,settling:false,
+            poke:false,landed:Vec::new(),in_hand:Vec::with_capacity(flights*writes),
+        };
+        for i in 0..flights {
+            let fence=i as u64+1;
+            line.line.push(Late::Run(Flight {
+                number:fence,fence,lists:Vec::new(),order:Vec::new(),card:None,texture_back_ranges:Vec::new(),
+            }));
+            for j in 0..writes {
+                line.line.push(Late::Write(i*4096+j*8,crate::queue::Written::Value(fence),8));
+            }
+            line.line.push(Late::Signal(i+1,fence));
+        }
+        line
+    }
+
+    fn signature(items:&[Late])->Vec<(u64,u64,u64)> {
+        items.iter().map(|item|match item {
+            Late::Run(f)=>(0,f.number,f.fence),
+            Late::Write(at,crate::queue::Written::Value(v),bytes)=>(1,*at as u64,*v^(*bytes as u64)),
+            Late::Write(..)=>panic!("unexpected fixture write"),
+            Late::Signal(f,v)=>(2,*f as u64,*v),
+        }).collect()
+    }
+    fn result_signature(result:Result<Vec<Late>,u64>)->Result<Vec<(u64,u64,u64)>,u64> {
+        result.map(|items|signature(&items))
+    }
+
+    #[test]
+    fn dr48_relay_pending_ranges_exact_and_elapsed(){
+        let make=|flights:usize,range_count:usize|{
+            let mut line=fixture(flights,1);
+            for item in &mut line.line {
+                if let Late::Run(flight)=item {
+                    for j in 0..range_count {
+                        let at=((flight.number as usize*17+j*31)%257)*32;
+                        let end=if j%7==0 {at} else {at+32+(j%4)*32};
+                        flight.texture_back_ranges.push((at,end));
+                    }
+                }
+            }
+            line
+        };
+        let mut a=Vec::new();
+        let mut b=Vec::new();
+        for flights in [0,1,4,32,256] {
+            for ranges in [0,1,4,16] {
+                let mut line=make(flights,ranges);
+                for completed in 0..=flights {
+                    let mut batch=Vec::new();
+                    if completed>0 {let _=relay_take_into(&mut line,completed as u64,&mut batch);}
+                    assert_eq!(relay_pending_ranges::<true>(&line.line,&mut a),
+                        relay_pending_ranges::<false>(&line.line,&mut b));
+                    assert_eq!(a,b);
+                }
+            }
+        }
+        let mut failures=Vec::new();
+        for (flights,ranges) in [(0,0),(1,0),(1,4),(4,4),(32,4),(256,16)] {
+            let line=make(flights,ranges);
+            let measure=|legacy:bool|{
+                let mut written=Vec::new();
+                relay_pending_ranges::<false>(&line.line,&mut written);
+                let start=std::time::Instant::now();
+                for _ in 0..128 {
+                    let n=if legacy {relay_pending_ranges::<true>(black_box(&line.line),&mut written)}
+                        else {relay_pending_ranges::<false>(black_box(&line.line),&mut written)};
+                    black_box((n,&written));
+                }
+                start.elapsed().as_nanos()
+            };
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                let (base,new)=if pair%2==0 {(measure(true),measure(false))}
+                    else {let n=measure(false);(measure(true),n)};
+                println!("DR48_RELAY_PENDING_PAIR flights={flights} ranges={ranges} pair={pair} baseline_ns={base} candidate_ns={new}");
+                deltas.push((new as f64/base as f64-1.0)*100.0);
+            }
+            deltas.sort_by(f64::total_cmp);
+            let pct=(deltas[7]+deltas[8])/2.0;
+            println!("DR48_RELAY_PENDING_GATE flights={flights} ranges={ranges} pct={pct:+.6}");
+            if pct>0.0 {failures.push((flights,ranges,pct));}
+        }
+        assert!(failures.is_empty(),"positive medians: {failures:?}");
+    }
+
+    #[test]
+    fn dr42_relay_reused_batch_exact_and_elapsed(){
+        let mut scratch=Vec::new();
+        for flights in [1,4,32,256] {
+            for writes in [0,1,4] {
+                for completed in 0..=flights as u64 {
+                    let mut a=fixture(flights,writes);
+                    let mut b=fixture(flights,writes);
+                    let legacy=relay_take::<false>(&mut a,completed);
+                    let candidate=relay_take_into(&mut b,completed,&mut scratch);
+                    match legacy {
+                        Ok(items)=>{
+                            assert_eq!(candidate,Ok(completed as usize));
+                            assert_eq!(signature(&items),signature(&scratch));
+                            assert_eq!(relay_flight_count(&scratch),completed as usize);
+                        }
+                        Err(target)=>{
+                            assert_eq!(candidate,Err(target));
+                            assert!(scratch.is_empty());
+                        }
+                    }
+                    assert_eq!(signature(&a.line),signature(&b.line));
+                    assert_eq!(a.settling,b.settling);
+                    assert_eq!(format!("{:?}",a.in_hand),format!("{:?}",b.in_hand));
+                    scratch.clear();
+                }
+            }
+        }
+        let mut failures=Vec::new();
+        for (flights,writes,completed) in [(1,0,0),(1,0,1),(4,1,2),(32,4,0),(32,4,16),(256,1,256)] {
+            let measure=|reuse:bool|{
+                let mut scratch=Vec::new();
+                // Model the relay's warmed batch, not a preallocated global.
+                let _=relay_take_into(&mut fixture(flights,writes),completed,&mut scratch);
+                scratch.clear();
+                let mut lines:Vec<_>=(0..128).map(|_|fixture(flights,writes)).collect();
+                let start=std::time::Instant::now();
+                for line in &mut lines {
+                    if reuse {
+                        if let Ok(count)=relay_take_into(line,black_box(completed),&mut scratch){
+                            black_box(count);
+                            scratch.clear();
+                        }
+                    }else if let Ok(items)=relay_take::<false>(line,black_box(completed)){
+                        let flights:Vec<_>=items.iter().filter_map(|l|match l{
+                            Late::Run(f)=>Some(f),
+                            _=>None,
+                        }).collect();
+                        black_box(&flights);
+                    }
+                }
+                start.elapsed().as_nanos()
+            };
+            measure(false);measure(true);
+            let mut deltas=Vec::new();
+            for pair in 0..16{
+                let (b,c)=if pair%2==0{(measure(false),measure(true))}
+                    else{let c=measure(true);(measure(false),c)};
+                deltas.push((c as f64/b as f64-1.0)*100.0);
+                println!("DR42_RELAY_PAIR flights={flights} writes={writes} completed={completed} pair={pair} baseline_ns={b} candidate_ns={c}");
+            }
+            deltas.sort_by(f64::total_cmp);
+            let median=(deltas[7]+deltas[8])/2.0;
+            println!("DR42_RELAY_GATE flights={flights} writes={writes} completed={completed} pct={median:+.6}");
+            if median>0.0{failures.push((flights,writes,completed,median));}
+        }
+        assert!(failures.is_empty(),"positive medians: {failures:?}");
+    }
+
+    #[test]
+    fn dr20_relay_exact_and_elapsed() {
+        for flights in [1,4,32,256] {
+            for writes in [0,1,4] {
+                for completed in 0..=flights as u64 {
+                    let mut a=fixture(flights,writes);
+                    let mut b=fixture(flights,writes);
+                    assert_eq!(result_signature(relay_take::<true>(&mut a,completed)),
+                        result_signature(relay_take::<false>(&mut b,completed)));
+                    assert_eq!(signature(&a.line),signature(&b.line));
+                    assert_eq!(a.settling,b.settling);
+                    assert_eq!(format!("{:?}",a.in_hand),format!("{:?}",b.in_hand));
+                }
+            }
+        }
+        let mut failures=Vec::new();
+        for (flights,writes,completed) in [(1,0,0),(1,0,1),(4,1,2),(32,4,0),(32,4,16),(256,1,256)] {
+            let measure=|legacy| {
+                let mut lines:Vec<_>=(0..128).map(|_|fixture(flights,writes)).collect();
+                let start=std::time::Instant::now();
+                for line in &mut lines {
+                    let result=if legacy {relay_take::<true>(line,black_box(completed))}
+                        else {relay_take::<false>(line,black_box(completed))};
+                    drop(black_box(result));
+                }
+                start.elapsed().as_nanos()
+            };
+            measure(true);measure(false);
+            let mut deltas=Vec::new();
+            for pair in 0..16 {
+                let (baseline,candidate)=if pair%2==0 {(measure(true),measure(false))}
+                    else {let c=measure(false);(measure(true),c)};
+                deltas.push((candidate as f64/baseline as f64-1.0)*100.0);
+                println!("DR20_RELAY_PAIR flights={flights} writes={writes} completed={completed} pair={pair} baseline_ns={baseline} candidate_ns={candidate}");
+            }
+            deltas.sort_by(f64::total_cmp);
+            let median=(deltas[7]+deltas[8])/2.0;
+            println!("DR20_RELAY_GATE flights={flights} writes={writes} completed={completed} paired_pct={median:+.6}");
+            if median>0.0 {failures.push((flights,writes,completed,median));}
+        }
+        assert!(failures.is_empty(),"positive medians: {failures:?}");
     }
 }
