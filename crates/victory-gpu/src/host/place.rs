@@ -755,9 +755,19 @@ impl HostList {
         &self, src: u64, len: u64, target: &ID3D12Resource, sub: u32,
         guest: &crate::resource::PlacedFootprint, target_span: (u64, u64),
     ) -> Option<(ID3D12Resource, u64)> {
-        self.direct_texture_source_resolved(src, len, target, sub, guest, target_span,
+        self.direct_texture_source_profiled_resolved(src, len, target, sub, guest, target_span,
             || crate::um::placeable(src, len),
             || crate::shadow::find(src, len).filter(|s| s.in_place()))
+    }
+
+    fn direct_texture_source_profiled_resolved(
+        &self, src: u64, len: u64, target: &ID3D12Resource, sub: u32,
+        guest: &crate::resource::PlacedFootprint, target_span: (u64, u64),
+        placeable: impl FnOnce() -> bool,
+        resolve: impl FnOnce() -> Option<std::sync::Arc<Shadow>>,
+    ) -> Option<(ID3D12Resource, u64)> {
+        if !guest.direct_source_profiled() { return None; }
+        self.direct_texture_source_resolved(src, len, target, sub, guest, target_span, placeable, resolve)
     }
 
     fn direct_texture_source_resolved(
@@ -1177,6 +1187,7 @@ fn b10_direct_source_physical_shapes() {
     },&mut stamps).unwrap();}
     let stamps=stamps.unwrap();
     let stamp_back=host.read_back_buffer(16).unwrap();
+    for data_seed in [0u32, 1] {
     for format in [28,71,98] {
       for size in [256u32,1024,2048] {
         let (width,height)=(size,size);
@@ -1193,7 +1204,7 @@ fn b10_direct_source_physical_shapes() {
         assert!(row<=u64::from(fp.RowPitch));
         let source=placed(SOURCE);
         let (upload,ptr)=host.upload_buffer(len).unwrap();
-        let pattern:Vec<u8>=(0..len as usize).map(|i|(i.wrapping_mul(37)^(i>>6)^(i>>16)) as u8).collect();
+        let pattern:Vec<u8>=(0..len as usize).map(|i|(i.wrapping_mul(if data_seed == 0 {37} else {113})^(i>>6)^(i>>16)^(data_seed as usize * 157)) as u8).collect();
         unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(),ptr,pattern.len()); }
         let seed=host.new_list().unwrap();
         unsafe { seed.list.CopyBufferRegion(&source.buffer,512,&upload,0,len); }
@@ -1215,13 +1226,15 @@ fn b10_direct_source_physical_shapes() {
             let list=host.new_list().unwrap();
             let start=Instant::now();
             unsafe {list.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0);}
-            let (buffer,offset)=if arm==1 {
-                list.direct_texture_source_resolved(SOURCE+512,len,&tex,0,&guest,(TEXTURE,SIZE),||true,||Some(source.clone())).unwrap()
-            } else {
-                (list.place_source_resolved((SOURCE+512) as usize,len as usize,source.clone()).unwrap(),0)
-            };
+            let selected = if arm == 1 {
+                list.direct_texture_source_profiled_resolved(SOURCE+512,len,&tex,0,&guest,(TEXTURE,SIZE),||true,||Some(source.clone()))
+            } else { None };
+            let activated = selected.is_some();
+            assert_eq!(activated, arm == 1 && guest.direct_source_profiled());
+            let (buffer,offset)=selected.unwrap_or_else(||
+                (list.place_source_resolved((SOURCE+512) as usize,len as usize,source.clone()).unwrap(),0));
             let prep=start.elapsed().as_nanos();
-            assert_eq!(offset,if arm==1{512}else{0});
+            assert_eq!(offset,if activated{512}else{0});
             let from=D3D12_TEXTURE_COPY_LOCATION{
                 pResource:unsafe{std::mem::transmute_copy(&buffer)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:offset,Footprint:fp}}
@@ -1232,7 +1245,7 @@ fn b10_direct_source_physical_shapes() {
             };
             unsafe {list.list.CopyTextureRegion(&to,0,0,0,&from,None);}
             list.ran(crate::waits::COPIES);
-            if arm==1 {list.finish_direct_texture_source();}
+            if activated {list.finish_direct_texture_source();}
             unsafe {
                 list.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
                 list.list.ResolveQueryData(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0,2,&stamp_back,0);
@@ -1272,26 +1285,27 @@ fn b10_direct_source_physical_shapes() {
                 }
                 rb.Unmap(0,None);
             }
-            (prep,record,total,gpu_ns)
+            (prep,record,total,gpu_ns,activated)
         };
         run(0);run(1);
         let blocks=if physical{8}else{2};
         for block in 0..blocks {
             let order=if block%2==0{[0,1,1,0]}else{[1,0,0,1]};
             for (position,arm) in order.into_iter().enumerate() {
-                let (prep,record,total,gpu)=run(arm);
-                println!("B10_DIRECT_SHAPE format={format} size={size} bytes={len} block={block} position={position} arm={arm} prep_ns={prep} record_ns={record} total_ns={total} gpu_ns={gpu} exact=1");
+                let (prep,record,total,gpu,activated)=run(arm);
+                println!("B10_PROFILED_SHAPE seed={data_seed} format={format} size={size} bytes={len} block={block} position={position} arm={arm} prep_ns={prep} record_ns={record} total_ns={total} gpu_ns={gpu} activated={activated} exact=1");
             }
         }
         if physical {
             for block in 0..8 {
                 for position in 0..4 {
-                    let (prep,record,total,gpu)=run(0);
-                    println!("B10_DIRECT_SHAPE_AA format={format} size={size} bytes={len} block={block} position={position} prep_ns={prep} record_ns={record} total_ns={total} gpu_ns={gpu} exact=1");
+                    let (prep,record,total,gpu,activated)=run(0);
+                    println!("B10_PROFILED_SHAPE_AA seed={data_seed} format={format} size={size} bytes={len} block={block} position={position} prep_ns={prep} record_ns={record} total_ns={total} gpu_ns={gpu} activated={activated} exact=1");
                 }
             }
         }
       }
+    }
     }
     unsafe {windows::Win32::Foundation::CloseHandle(event).unwrap();}
 }
