@@ -1,0 +1,39 @@
+name: HWRT dense ownership causal diagnostic
+on:
+  push:
+    branches:
+      - hwrt/reset-714-dense-causal-f31bd1a5
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Pinned source and exact comparison
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "88f905952eea0ecb0766003a84e2d086101c404e"
+          test -z "$(git diff HEAD^ HEAD -- crates/)"
+          git diff HEAD^ HEAD --check
+          python tools/hwrt-qualification/generate.py
+          for v in control extract outline retain_likely retain_inverted; do
+            rustc --edition=2024 --test -O "tools/hwrt-qualification/$v/lean_real.rs" -o "$v-test.exe"
+            "./$v-test.exe" --test-threads=1 | tee "$v-test.log"
+            grep -F 'test result: ok. 6 passed; 0 failed' "$v-test.log"
+            rustc --edition=2024 -O "tools/hwrt-qualification/$v/harness.rs" -o "$v.exe"
+          done
+          python tools/hwrt-qualification/collect.py | tee timing.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dense-causal-evidence
+          path: |
+            *.log
+            tools/hwrt-qualification/*/lean_real.rs
