@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "386b1e72543ff8cf9d65e374b533c399878c37cb",
+  "candidate": "e001b13fa8741c52cdb8d33f055b194244e196b9",
+  "inputs": {
+    "job/export.py": "3d4c916e8f2346689adfe4e155e0b71df66e5228",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch17-legacy-scatter-fusion-paired"
+}
