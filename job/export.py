@@ -4,7 +4,7 @@ payload=pathlib.Path(os.environ['CI_ARTIFACT_DIR'])
 job=pathlib.Path(__file__).parent
 root.mkdir()
 env=dict(os.environ,VICTORY_WARP='1',VICTORY_D3D12_WARP='1',CARGO_INCREMENTAL='0',CARGO_TARGET_DIR=str(root/'target'))
-pins={'base':('f31bd1a5dbca386a3a3bb755f040b56abc4d49ac','5b737e3e7c8aa5d2a10bcaa0b0811f371d5ebefd'),'candidate':('7157578d21b8f4425f626d0296fc14e1f43765d4','e056a03e8477bc229edb6c95e7f149770356dbb9')}
+pins={'base':('12b7860fdc93180db8d6e084815f3744bb2b7e57','80cbd5cb13f5786491cf3d6dd893901a33eda72e'),'candidate':('ae93a31428c6aacb70779faf721eee24aa31a742','5c56704efc7386572d292e3ae8e279daedc2d57d')}
 tests=[
 'emit::batch13_warp_device_proof',
 'emit::valu_tests::a_branch_to_fallthrough_keeps_both_values_at_a_join',
@@ -26,6 +26,7 @@ for arm,(pin,blob) in pins.items():
     path=tree/'crates/victory-shader/src/emit/mod.rs'
     save(path,path.read_text(encoding='utf-8')+(job/'probe.rs').read_text(encoding='utf-8'))
     save(payload/(arm+'.patch'),git(tree,'diff','--')+'\n')
+    subprocess.run(['cargo','test','--locked','-p','victory-shader','--lib'],cwd=tree,env=env,check=True)
     p=subprocess.run(['cargo','test','--locked','--release','-p','victory-shader','--lib','--no-run','--message-format=json'],cwd=tree,env=env,text=True,stdout=subprocess.PIPE)
     rows=[json.loads(l) for l in p.stdout.splitlines() if l.startswith('{')]
     for row in rows:
