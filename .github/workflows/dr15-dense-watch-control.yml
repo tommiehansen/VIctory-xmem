@@ -1,0 +1,44 @@
+name: DR XV warmed dense watch matched control
+on:
+  push:
+    branches:
+      - 'dev/dr15-dense-watch-aa-20261208'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  matched:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [0, 1]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Independent ABBA/BAAB and same-route A/A
+        shell: pwsh
+        run: |
+          $failed = $false
+          $runner = ${{ matrix.runner }}
+          for ($block = 0; $block -lt 2; $block++) {
+            $order = @('dr15_watched_dedup_timing', 'dr15_watched_dense_aa_diagnostic')
+            if (($runner + $block) % 2 -eq 1) { [array]::Reverse($order) }
+            foreach ($test in $order) {
+              $log = "dr15-watch-$runner-$block-$test.log"
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib $test -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { $failed = $true }
+              $routes = @(Select-String -Path $log -Pattern 'DR15_WATCH_TIMING_ROUTE.*scenario=dense.*measured_asks=0 measured_compared=67108864 exact=1')
+              if ($routes.Count -ne 8) { $failed = $true }
+              if ($test -eq 'dr15_watched_dedup_timing') {
+                if (@(Select-String -Path $log -Pattern 'DR15_WATCH_TIMING_DECISION.*qualified=1').Count -ne 4) { $failed = $true }
+              }
+            }
+          }
+          if ($failed) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr15-watch-route-${{ matrix.runner }}
+          path: dr15-watch-*.log
+          if-no-files-found: error
