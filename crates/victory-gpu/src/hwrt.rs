@@ -90,6 +90,8 @@ use crate::object::This;
 pub(crate) mod lean_real;
 #[cfg(test)]
 mod certified_build;
+#[cfg(test)]
+mod integrated_blas_bench;
 mod quant24_cpu;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
@@ -1431,12 +1433,31 @@ struct Work {
     /// The piece being filled: its buffer, GPU address and size.
     piece: Option<(ID3D12Resource, u64, u64)>,
     used: u64,
+    // Last shared vertex copy in this preparation segment, never across flushes.
+    last_vertex_copy: Option<(VertexCopyKey, u64)>,
     /// The pieces written since the last flush: made readable by the builds
     /// before them, unordered access again after.
     touched: Vec<ID3D12Resource>,
     /// The copies of one updatable build, kept apart for its [`Inputs`]:
     /// each in a piece of its own that no list holds.
     own: Option<Owned>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VertexCopyKey {
+    source_identity: u64,
+    src: u64,
+    count: u32,
+    stride: u32,
+    components: u32,
+}
+
+static VERTEX_COPY_SAVED: AtomicU64 = AtomicU64::new(0);
+static VERTEX_COPY_BYTES_SAVED: AtomicU64 = AtomicU64::new(0);
+
+fn reuse_vertex_copy_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REUSE_VERTEX_COPY").is_some_and(|v| v == "1"))
 }
 
 /// What an updatable build's copies lie in ([`Work::own`]).
@@ -6205,6 +6226,13 @@ pub(crate) fn report_line(frames: f64) {
         tracing::info!(saved = DUPLICATE_BLAS_SAVED.load(Ordering::Relaxed),
             "hardware RT identical pending BLAS builds eliminated");
     }
+    if reuse_vertex_copy_on() {
+        tracing::info!(
+            saved = VERTEX_COPY_SAVED.load(Ordering::Relaxed),
+            bytes_saved = VERTEX_COPY_BYTES_SAVED.load(Ordering::Relaxed),
+            "hardware RT identical vertex copies eliminated (sanitizer counters describe physical work)"
+        );
+    }
     let (blas, tlas) = {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
         map.values()
@@ -7402,6 +7430,31 @@ impl HwRtManager {
         work.used = bytes;
         work.touched.push(buffer);
         Some(va)
+    }
+
+    /// Reuse only a live, exactly identified guest source in a single
+    /// preparation segment. All writes here target manager-owned scratch.
+    /// No guest command or GPU mutation can intervene within that segment.
+    fn copy_vertices(
+        &self, list: &HostList, work: &mut Work, source_identity: Option<u64>,
+        src: u64, count: u32, stride: u32, components: u32,
+    ) -> Option<u64> {
+        let key = if reuse_vertex_copy_on() && work.own.is_none() {
+            source_identity.map(|source_identity| VertexCopyKey { source_identity, src, count, stride, components })
+        } else { None };
+        if let Some(key) = key
+            && let Some((previous, dst)) = work.last_vertex_copy
+            && key == previous
+        {
+            VERTEX_COPY_SAVED.fetch_add(1, Ordering::Relaxed);
+            VERTEX_COPY_BYTES_SAVED.fetch_add(u64::from(count) * 12, Ordering::Relaxed);
+            return Some(dst);
+        }
+        let dst = self.work(list, work, u64::from(count) * 12)?;
+        self.sanitize(list, &self.copy_vb_pso, src, dst, count, stride, components);
+        SANITY[1].fetch_add(1, Ordering::Relaxed);
+        work.last_vertex_copy = key.map(|key| (key, dst));
+        Some(dst)
     }
 
     /// One of `SANITIZE_HLSL`'s copies: `count` threads from `src` (any
@@ -9208,6 +9261,7 @@ impl HwRtManager {
         work: &mut Work,
         out: &mut BatchOut,
     ) {
+        work.last_vertex_copy = None;
         if prepared.is_empty() {
             stage.clear();
             return;
@@ -9772,6 +9826,12 @@ impl HwRtManager {
         // the card.
         let widen = need_vc > vertex_count;
         let meshlet = matches!(indices, Indices::Decoded(..));
+        let share_vertex_copy = matches!(&indices, Indices::Unindexed(..))
+            && !widen && !was_update_req && !b.is_rehydrate
+            && pc_build_flags(b.flags).0 & FLAG_ALLOW_UPDATE == 0
+            && transform3x4 == 0
+            && gflags as i32 == D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE.0;
+        let mut vertex_source = None;
         // A view that cannot be made that wide: a loss, said and counted.
         let not_widened = || {
             SANITY[9].fetch_add(1, Ordering::Relaxed);
@@ -9835,6 +9895,9 @@ impl HwRtManager {
             if host_vb == 0 || !host_vb.is_multiple_of(valign) || !vstride.is_multiple_of(valign) {
                 return Err("vertices: not aligned as DXR wants in their copy");
             }
+            if share_vertex_copy && vfmt == DXGI_FORMAT_R32G32B32_FLOAT {
+                vertex_source = Some(sh.id());
+            }
             // (A packed format is given the title's own bytes; floats are
             // copied below.)
             if !matches!(vfmt, DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32_FLOAT) {
@@ -9888,13 +9951,12 @@ impl HwRtManager {
         // `given_position`'s rule, each class counted there. Packed formats
         // cannot hold a NaN.
         if !vb_staged && matches!(vfmt, DXGI_FORMAT_R32G32B32_FLOAT | DXGI_FORMAT_R32G32_FLOAT) {
-            let dst = self.work(list, work, u64::from(vcount_eff) * 12).ok_or("vertices: no build memory")?;
             let components = if vfmt == DXGI_FORMAT_R32G32B32_FLOAT { 3 } else { 2 };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("hardware RT: vertex copy, {vcount_eff} vertices"));
-            self.sanitize(list, &self.copy_vb_pso, host_vb, dst, vcount_eff, vstride as u32, components);
+            let dst = self.copy_vertices(list, work, vertex_source, host_vb, vcount_eff, vstride as u32, components)
+                .ok_or("vertices: no build memory")?;
             *bound = true;
-            SANITY[1].fetch_add(1, Ordering::Relaxed);
             (vfmt, host_vb, vstride) = (DXGI_FORMAT_R32G32B32_FLOAT, dst, 12);
         }
 
