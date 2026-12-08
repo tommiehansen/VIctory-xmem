@@ -954,6 +954,72 @@ mod tests {
     }
 
     #[test]
+    fn batch3_digest_cold_and_quad() {
+        use std::{hint::black_box,time::Instant};
+        use victory_shader::{emit::HostShader,HwStage};
+        let tmp=tempfile::tempdir().unwrap();
+        let make=|dir:PathBuf|Mutex::new(Book {dir,keys:HashSet::new(),shaders:HashSet::new(),new:Default::default(),added:0});
+        for size in [64usize,4096,65536] {
+            for pair in 0..16 {
+                let run=|baseline:bool,dir:PathBuf| {
+                    let book=make(dir);
+                    let mut data=vec![0x34;size];
+                    let start=Instant::now();
+                    for i in 0..16u64 {
+                        data[..8].copy_from_slice(&((size as u64)<<32 | (pair as u64)<<16 | i).to_le_bytes());
+                        // Fresh distinct intern identities for the two arms, but
+                        // equal work/size; compare bytes against the exact oracle below.
+                        data[8]=u8::from(baseline);
+                        let shader=super::super::shader("vertex",black_box(&data));
+                        assert_eq!(shader.container,data);
+                        let key=format!("{i:032x}");
+                        if baseline {note_into::<true>(&book,&key,&[shader],None);}
+                        else {note_into::<false>(&book,&key,&[shader],None);}
+                    }
+                    let ns=start.elapsed().as_nanos();
+                    assert_eq!(book.lock().unwrap().added,16);
+                    ns
+                };
+                let (a,b)=if pair%2==0 {(run(true,tmp.path().join("a")),run(false,tmp.path().join("b")))}
+                else {let b=run(false,tmp.path().join("b"));(run(true,tmp.path().join("a")),b)};
+                println!("BATCH3_BOOK_COLD size={size} pair={pair} baseline_ns={a} candidate_ns={b}");
+            }
+        }
+        // Compile a real position-output vertex shader for the actual quad-mask constructor.
+        let dxc=std::env::var_os("VICTORY_PC_DXC").map(PathBuf::from).or_else(||
+            victory_shader::emit::validator::Validator::default_path().map(|p|p.with_file_name("dxc.exe"))).expect("dxc");
+        let src=tmp.path().join("quad.hlsl");let dst=tmp.path().join("quad.dxil");
+        std::fs::write(&src,"float4 main(uint i:SV_VertexID):SV_Position { return float4(i,0,0,1); }").unwrap();
+        assert!(std::process::Command::new(dxc).args(["-nologo","-T","vs_6_6","-E","main","-Fo"]).arg(&dst).arg(&src).status().unwrap().success());
+        let dxil=std::fs::read(dst).unwrap();
+        let original=super::super::shader("vertex",&dxil);
+        // Interned container is unique; set its already translated test shader.
+        let host=HostShader {
+            stage:HwStage::Vs,dxil,user_data:Vec::new(),samplers:Vec::new(),static_samplers:Vec::new(),
+            root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),root_indexed_views:Vec::new(),half_views:Vec::new(),
+        };
+        let _=original.translated.set(Some(super::super::Translated {
+            host,threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+            stores:false,writes_uav:false,stores_by_address:false,
+        }));
+        let quad=super::super::quad_mask_stage(&original).expect("actual empty-container quad mask");
+        assert!(quad.container.is_empty());
+        assert_eq!(quad.digest,*blake3::hash(&[]).as_bytes());
+        let a=make(tmp.path().join("qa"));let b=make(tmp.path().join("qb"));
+        for (book,baseline) in [(&a,true),(&b,false)] {
+            let dir=book.lock().unwrap().dir.clone();std::fs::create_dir_all(dir).unwrap();
+            let shaders=[original.clone(),quad.clone()];
+            if baseline {note_into::<true>(book,"00000000000000000000000000000001",&shaders,None);}
+            else {note_into::<false>(book,"00000000000000000000000000000001",&shaders,None);}
+            flush_book(book);
+        }
+        for file in [SHADERS,PIPELINES] {
+            assert_eq!(std::fs::read(tmp.path().join("qa").join(file)).unwrap(),std::fs::read(tmp.path().join("qb").join(file)).unwrap());
+        }
+        println!("BATCH3_BOOK_QUAD exact digest_bytes=32 shader_size={}",std::mem::size_of::<Shader>());
+    }
+
+    #[test]
     fn failed_open_retries_before_later_records() {
         for blocked in [SHADERS, PIPELINES] {
             let tmp = tempfile::tempdir().unwrap();

@@ -1,0 +1,26 @@
+name: Batch 3 shader digest qualification
+on:
+  push:
+    branches: ['dev/batch3-754-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib pipeline::known::tests -- --nocapture --test-threads=1 2>&1 | tee digest.log
+          test "$(grep -c 'DR20_BOOK_GATE size=' digest.log)" -eq 5
+          test "$(grep -c 'BATCH3_BOOK_COLD size=' digest.log)" -eq 48
+          grep -q 'BATCH3_BOOK_QUAD exact' digest.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch3-754-evidence
+          path: digest.log
