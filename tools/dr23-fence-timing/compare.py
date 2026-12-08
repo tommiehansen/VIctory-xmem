@@ -46,15 +46,20 @@ def measure(arm):
 measure("baseline")
 measure("candidate")
 deltas = {k: [] for k in ("immediate", "blocked", "relay", "signal_only", "met_wait_only")}
-for pair in range(16):
-    arms = ["baseline", "candidate"] if pair % 2 == 0 else ["candidate", "baseline"]
-    results = {arm: measure(arm) for arm in arms}
+aa = {k: [] for k in deltas}
+for pair in range(24):
+    arms = ["baseline", "candidate", "candidate", "baseline"] if pair % 2 == 0 else ["candidate", "baseline", "baseline", "candidate"]
+    results = {}
+    for arm in arms:
+        results.setdefault(arm, []).append(measure(arm))
     for kind in deltas:
-        b, c = results["baseline"][kind], results["candidate"][kind]
-        delta = (c / b - 1) * 100
+        b, d = [v[kind] for v in results["baseline"]]
+        c, e = [v[kind] for v in results["candidate"]]
+        delta = ((c+e)/(b+d)-1)*100
         deltas[kind].append(delta)
-        print(f"DR23_FENCE_PAIR {kind} {pair} baseline_ns={b} candidate_ns={c} delta_pct={delta:+.6f}", flush=True)
+        aa[kind].append(abs((d/b-1)*100))
+        print(f"DR23_FENCE_PAIR {kind} {pair} baseline_ns={(b+d)/2} candidate_ns={(c+e)/2} delta_pct={delta:+.6f}", flush=True)
 gates = {k: statistics.median(v) for k, v in deltas.items()}
 for kind, delta in gates.items():
-    print(f"DR23_FENCE_GATE {kind} {delta:+.6f}", flush=True)
+    print(f"DR23_FENCE_GATE {kind} {delta:+.6f} AA_ABS {statistics.median(aa[kind]):.6f}", flush=True)
 print('BATCH6_FENCE', 'PASS' if max(gates.values())<=0 and min(gates.values())<=-10 else 'REJECT')

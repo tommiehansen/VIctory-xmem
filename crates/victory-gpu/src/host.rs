@@ -3668,20 +3668,15 @@ pub(crate) fn will_meet(list: &HostList, wait: &crate::list::ValueWait) -> bool 
 /// A fence signal on a queue ([`Flight`]): goes behind the flights in the
 /// air, if there are any, and is set when they are settled. Returns `Ok(())`
 /// if queued, or `Err(fence)` if the caller should set the fence now.
-pub(crate) fn late_signal(fence:crate::fence::FenceRef,value:u64)->Result<(),crate::fence::FenceRef>{
-    late_signal_impl(fence,value,|f|f)
-}
-
-pub(crate) fn late_signal_borrowed(fence:crate::object::This,value:u64)->bool{
-    late_signal_impl(fence,value,crate::fence::FenceRef::new).is_ok()
-}
-
-fn late_signal_impl<F>(fence:F,value:u64,own:impl FnOnce(F)->crate::fence::FenceRef)->Result<(),F> {
+pub(crate) fn late_signal(
+    fence: crate::fence::FenceRef,
+    value: u64,
+) -> Result<(), crate::fence::FenceRef> {
     let mut line = line();
     if line.line.is_empty() && !line.settling {
         return Err(fence);
     }
-    line.line.push(Late::Signal(own(fence), value));
+    line.line.push(Late::Signal(fence, value));
     LATE_SENT[2].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -3689,6 +3684,19 @@ fn late_signal_impl<F>(fence:F,value:u64,own:impl FnOnce(F)->crate::fence::Fence
     LINE_MOVED.notify_one();
     RELAY_MOVED.notify_one();
     Ok(())
+}
+
+pub(crate) fn late_signal_borrowed(fence: crate::object::This, value: u64) -> bool {
+    let mut line = line();
+    if line.line.is_empty() && !line.settling {
+        return false;
+    }
+    line.line.push(Late::Signal(crate::fence::FenceRef::new(fence), value));
+    LATE_SENT[2].fetch_add(1, Ordering::Relaxed);
+    drop(line);
+    LINE_MOVED.notify_one();
+    RELAY_MOVED.notify_one();
+    true
 }
 
 /// A queue stands at `wait`, which memory does not meet now ([`Flight`]):
