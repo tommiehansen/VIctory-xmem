@@ -674,6 +674,19 @@ pub(crate) fn mapped_piece_current(address:u64,len:usize,
     }).unwrap_or(false)
 }
 
+// Only open CPU scopes actually read during persistent-map preparation.
+// Gather under the registry lock, then drop it before waiting for a flight.
+#[cfg(windows)]
+pub(crate) fn persistent_map_read_ranges(wanted:Option<&std::collections::BTreeSet<usize>>)->Option<Vec<(usize,usize)>>{
+    read_registry(|r|{
+        let mut ranges=Vec::new();
+        for view in r.mapped_piece_views(wanted){
+            view.binding.append_mapped_ranges(&mut ranges);
+        }
+        ranges
+    })
+}
+
 // An open D3D12 Map is a CPU write source even without Unmap. Capture
 // only live, consumed DEFAULT pieces, with the original submission lock
 // held and before recorded GPU writers advance their submission stamp.
