@@ -43,3 +43,5 @@ Complete previous checkpoint: [402e2851](https://github.com/tommiehansen/VIctory
 ## Release boundary
 
 Physical synchronous replay, prior native scope and new exact typed32 correctness closed for their respective tested paths. Windows replay/capture/confidence, general typed/dynamic/title ABI remain open. No arbitrary gameplay to prove title ABI. Stop expanding unsupported formats without concrete evidence; implement only bounded exact functionality or proven legacy fallback. A narrower opt-in release/split requires Lead review and all relevant existing gates; no Ready or upstream yet. Continue from live CI results, not old queue. Record updated evidence in this compact file and private ledger; maintain CI mandatory efficiency directive.
+
+Dev2/Dev ownership review: [DEV2-SCOPE-REVIEW.md](DEV2-SCOPE-REVIEW.md). SGM decision requested for #601 immutable descriptor contract, narrow common #719/#724 baseline barrier legality, nonspilled #467 loads and #693 prerequisite. No duplicate work or changes before explicit clearance.
