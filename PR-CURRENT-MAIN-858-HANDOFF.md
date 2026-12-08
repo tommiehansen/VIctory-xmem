@@ -1,0 +1,3 @@
+# PR #1 — Dev2 conflict remediation
+
+Current upstream main 12b7860fdc93180db8d6e084815f3744bb2b7e57; [PR audit](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/MAIN-ADVANCE-12B7860F-PR-AUDIT.md). #858 has a merge conflict. Reconcile only the qualified sample coverage correction against current main, preserve new direct V#/T# ABI, cache mode, lowering and fallback behavior; fresh exact correctness and relevant independent timing on the new runtime/compiler. No duplicate external scope, force push, upstream merge or unqualified publication. Hand off qualified exact source to PR #1. #663/#601 remain held per Lead. Existing DEV2-BATCH13-STATUS.md exceeds 16KiB; preserve historical evidence and compact before additional updates.
