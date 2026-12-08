@@ -1,0 +1,28 @@
+name: Dev batch8 716 isolated upload arena
+on:
+  push:
+    branches: ['dev/batch8-716-upload-arena-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p victory-gpu --all-targets
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+          cargo test --locked --release -p victory-gpu --lib texture_upload_arena_exact_offsets -- --ignored --nocapture --test-threads=1 2>&1 | tee benchmark.log
+          cargo test --locked --release -p victory-gpu --lib buffer_data_reaches_the_host_texture -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib what_the_host_copied_in_is_kept_from_an_upload_asked_for_earlier -- --nocapture --test-threads=1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch8-716-evidence
+          path: benchmark.log
