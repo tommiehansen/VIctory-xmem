@@ -406,6 +406,7 @@ fn sweep() {
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
+    crate::gpudetile::trim_idle(now);
     crate::resource::let_go_idle();
     static LAST_TRIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if now >= LAST_TRIM.load(Ordering::Relaxed) + 10_000 {

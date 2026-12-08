@@ -427,6 +427,7 @@ struct Allocation {
     source_bytes: u64,
     linear_bytes: u64,
     budget: BudgetLease<'static>,
+    idle_since: u64,
 }
 static IDLE: std::sync::Mutex<Vec<Allocation>> = std::sync::Mutex::new(Vec::new());
 static REUSED: AtomicU64 = AtomicU64::new(0);
@@ -455,9 +456,10 @@ fn take_allocation(source_bytes:u64, linear_bytes:u64) -> Option<Allocation> {
         BudgetLease::reserve(&STAGING_LIVE,charge,STAGING_BUDGET)
     })?;
     let host=crate::host::host()?;
-    let (source,ptr)=host.upload_buffer(source_bytes)?;
+    // The snapshot is written once by the CPU, then read by the GPU.
+    let (source,ptr)=host.texture_staging(source_bytes)?;
     let linear=host.uav_buffer(linear_bytes)?;
-    Some(Allocation{source,mapped:ptr as usize,linear,source_bytes,linear_bytes,budget})
+    Some(Allocation{source,mapped:ptr as usize,linear,source_bytes,linear_bytes,budget,idle_since:0})
 }
 
 pub(crate) struct Prepared {
@@ -466,16 +468,37 @@ pub(crate) struct Prepared {
     pipeline: &'static DetilerPipeline,
 }
 
-const IDLE_LIMIT: u64 = 32 << 20;
-const IDLE_PAIRS: usize = 2;
+// Retain a short mixed streaming burst inside the existing total budget.
+const IDLE_LIMIT: u64 = 128 << 20;
+const IDLE_PAIRS: usize = 4;
+const IDLE_MS: u64 = 2_000;
 
-fn return_allocation(a: Allocation) {
+fn return_allocation(mut a: Allocation) {
     if reuse_allocations() && let Ok(mut pool)=IDLE.try_lock() {
         let retained:u64=pool.iter().map(|a|a.budget.bytes).sum();
         if pool.len()<IDLE_PAIRS && retained.saturating_add(a.budget.bytes)<=IDLE_LIMIT {
+            a.idle_since=crate::host::now_ms();
             pool.push(a);
         }
     }
+}
+
+// The existing idle sweep owns cleanup; never destroy COM resources under IDLE.
+pub(crate) fn trim_idle(now: u64) {
+    if !reuse_allocations() { return; }
+    let retired = if let Ok(mut pool)=IDLE.try_lock() {
+        let mut retired=Vec::new();
+        let mut i=0;
+        while i<pool.len() {
+            if now.saturating_sub(pool[i].idle_since)>=IDLE_MS {
+                retired.push(pool.swap_remove(i));
+            } else {
+                i+=1;
+            }
+        }
+        retired
+    } else { return; };
+    drop(retired);
 }
 
 impl Drop for Prepared {
@@ -1636,12 +1659,28 @@ mod tests {
         let idle=std::mem::take(&mut *IDLE.lock().unwrap());drop(idle);
         assert_eq!(STAGING_LIVE.load(Ordering::Acquire),0);
         // Oversized idle pairs must be freed even though production budget admits them.
-        let large=take_allocation(20<<20,20<<20).expect("large allocation");
+        let large=take_allocation(65<<20,65<<20).expect("large allocation");
         assert!(large.budget.bytes>IDLE_LIMIT);
         return_allocation(large);
         assert!(IDLE.lock().unwrap().is_empty());
         assert_eq!(STAGING_LIVE.load(Ordering::Acquire),0);
+        // Four distinct burst shapes remain bounded and expire without touching live leases.
+        let mut live=Vec::new();
+        for n in [4u64,8,16,24] {
+            live.push(take_allocation(n<<20,n<<20).expect("mixed allocation"));
+        }
+        let charge=STAGING_LIVE.load(Ordering::Acquire);
+        assert!(charge<=IDLE_LIMIT);
+        for a in live { return_allocation(a); }
+        assert_eq!(IDLE.lock().unwrap().len(),4);
+        let held=take_allocation(4<<20,4<<20).unwrap();
+        trim_idle(crate::host::now_ms().saturating_add(IDLE_MS));
+        assert!(IDLE.lock().unwrap().is_empty());
+        assert_eq!(STAGING_LIVE.load(Ordering::Acquire),held.budget.bytes);
+        drop(held);
+        assert_eq!(STAGING_LIVE.load(Ordering::Acquire),0);
         println!("GPU_DETILE_POOL_CONCURRENT live_unique=4 retained={count} oracle=exact");
+        println!("GPU_DETILE_MIXED_IDLE_EXPIRY four_pairs=4 exact=true");
     }
 
     #[test]
