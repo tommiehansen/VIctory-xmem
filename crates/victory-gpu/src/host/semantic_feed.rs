@@ -887,6 +887,13 @@ fn dr15_submission_replay_exact() {
         _=>panic!("invalid idle proof control"),
     };
     super::DR15_REUSE_IDLE_PROOF.set(idle_proof);
+    let empty_heaps=match std::env::var("DR15_REPLAY_EMPTY_HEAPS").as_deref(){
+        Ok("0")=>false,
+        Ok("1")|Err(_)=>true,
+        _=>panic!("invalid empty heap round control"),
+    };
+    crate::descriptor::DR15_ALLOW_EMPTY_HEAP_ROUND.set(empty_heaps);
+    let heap_rounds_before=crate::descriptor::DR15_EMPTY_HEAP_ROUNDS.load(Ordering::Relaxed);
     let forced_separate=std::env::var("DR15_REPLAY_SEPARATE").ok().map(|value|{
         assert!(value=="0" || value=="1");
         value=="1"
@@ -1122,6 +1129,10 @@ fn dr15_submission_replay_exact() {
     }
     println!("DR15_FENCE_CONTROL mode={mode} blocking={} frames={frames}",u8::from(blocking));
     println!("DR15_IDLE_PROOF_CONTROL mode={mode} enabled={} frames={frames} exact=1",u8::from(idle_proof));
+    let elided=crate::descriptor::DR15_EMPTY_HEAP_ROUNDS.load(Ordering::Relaxed)-heap_rounds_before;
+    if semantic && empty_heaps {assert!(elided>0,"empty heap round proof must activate");}
+    else {assert_eq!(elided,0);}
+    println!("DR15_HEAP_ROUND_CONTROL mode={mode} enabled={} elided={elided} frames={frames} exact=1",u8::from(empty_heaps));
     if semantic && forced_separate.is_none() && !timing_control{
         assert_eq!(policy_counts,[0,0,(frames*3/4) as u64],
             "strict replay must execute the synchronous direct decay policy");

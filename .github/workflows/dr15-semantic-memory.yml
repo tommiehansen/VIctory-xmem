@@ -51,6 +51,7 @@ jobs:
       - run: cargo test --locked -p victory-loader --lib semantic_events::tests
       - run: cargo test --locked -p victory-loader --lib heap_events::tests
       - run: cargo test --locked -p victory-loader --lib semantic_pager::tests
+      - run: cargo test --locked -p victory-gpu --lib dr15_empty_heap_round_preserves_order
       - run: cargo test --locked -p victory-gpu --lib rootsize::tests
       - run: cargo test --locked -p victory-gpu --lib semantic_memory::tests
       - run: cargo test --locked -p victory-gpu --lib concurrent_ownership_tests
