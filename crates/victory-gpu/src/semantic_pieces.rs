@@ -411,7 +411,7 @@ pub(crate) mod native {
             unsafe{self.map_scope_captured(start,len,stamp,src,(0,len))}
         }
 
-        // The source is valid only inside captured. Revalidate every
+        // The source starts at captured.0 and contains captured.1-captured.0 bytes. Revalidate every
         // uncovered gap before writing any system bytes. If an earlier
         // scope closed during the GPU copy, the caller retries full readback.
         pub(crate) unsafe fn map_scope_captured(&self,start:usize,len:usize,stamp:u64,
@@ -419,7 +419,7 @@ pub(crate) mod native {
             let end=start.checked_add(len)?;
             let range=MapRange{start,end,stamp};
             let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
-            if mapped.iter().any(|r|r.start<end && start<r.end && r.stamp!=stamp){return None;}
+            if self.read_stamp()!=Some(stamp) || mapped.iter().any(|r|r.start<end && start<r.end && r.stamp!=stamp){return None;}
             mapped.try_reserve(1).ok()?;
             if let Some(src)=src{
                 let (from,to)=captured;
@@ -435,8 +435,13 @@ pub(crate) mod native {
                     }
                     if at<end && (at-start<from || len>to){return None;}
                 }
+                // The GPU readback allocation begins at captured.0, not
+                // the resource start. Never form a pointer before that allocation.
                 let copy=|from:usize,to:usize|{
-                    from==to || unsafe{crate::safecopy::copy_event(from as *mut u8,src.add(from-start),to-from)}
+                    if from==to{return true;}
+                    let offset=from-start;
+                    if offset<captured.0 || to-start>captured.1{return false;}
+                    unsafe{crate::safecopy::copy_event(from as *mut u8,src.add(offset-captured.0),to-from)}
                 };
                 let mut at=start;
                 for r in &*mapped{
