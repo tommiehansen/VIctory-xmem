@@ -1,0 +1,11 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "6b3115e6360fbf4452c2b55824bd369800551f35",
+  "inputs": {
+    "job/export.py": "0dcbad833ed598fec2292f8f619de40ed1557075",
+    "job/probe.rs": "85d7d42cd90b0070b89fd52845b9c4f1339d1c37",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch14-actual-submission-admission-ten-workloads"
+}
