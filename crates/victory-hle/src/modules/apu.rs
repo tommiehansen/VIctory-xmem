@@ -141,6 +141,10 @@ struct Shared {
     event: usize,
     options: u32,
     streams: Vec<Mutex<StreamState>>,
+    // large connections keep at most one runnable head per stream
+    ready: Option<Vec<Mutex<PendingStream>>>,
+    // identity only, synchronized by in_flight; never dereferenced
+    waiting_slot: std::sync::atomic::AtomicUsize,
     /// Commands queued and not yet decoded, and its change.
     in_flight: Mutex<u32>,
     decoded: Condvar,
@@ -153,6 +157,31 @@ struct StreamState {
     /// stream's commands run in the order queued.
     queued: u64,
     next: u64,
+}
+
+/// Only one job from a stream is runnable at a time.
+#[derive(Default)]
+struct PendingStream {
+    active: bool,
+    jobs: VecDeque<Job>,
+}
+
+impl PendingStream {
+    fn push(&mut self, job: Job) -> Option<Job> {
+        if self.active {
+            self.jobs.push_back(job);
+            None
+        } else {
+            self.active = true;
+            Some(job)
+        }
+    }
+
+    fn next(&mut self) -> Option<Job> {
+        let job = self.jobs.pop_front();
+        self.active = job.is_some();
+        job
+    }
 }
 
 /// A command's result, filled in when it is decoded.
@@ -212,6 +241,8 @@ fn decode_threads() -> usize {
     })
 }
 
+static READY_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// The decoding threads' queue, started with the first command.
 fn decode_queue() -> &'static Mutex<mpsc::Sender<Job>> {
     static QUEUE: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
@@ -231,6 +262,11 @@ fn decode_queue() -> &'static Mutex<mpsc::Sender<Job>> {
                             Ok(job) => job,
                             Err(_) => return,
                         };
+                        if job.shared.ready.is_some() {
+                            READY_JOBS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                            run_ready(job);
+                            continue;
+                        }
                         run(job);
                     }
                 })
@@ -238,6 +274,41 @@ fn decode_queue() -> &'static Mutex<mpsc::Sender<Job>> {
         }
         Mutex::new(send)
     })
+}
+
+// Keep later commands off the worker queue until their stream's head finishes.
+fn send_ready(job: Job) -> Result<(), Job> {
+    if decode_threads() == 0 {
+        return Err(job);
+    }
+    READY_JOBS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    lock(decode_queue()).send(job).map_err(|e| {
+        READY_JOBS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        e.0
+    })
+}
+
+fn run_ready(mut job: Job) {
+    let mut consecutive = 0usize;
+    loop {
+        let shared = job.shared.clone();
+        let stream = job.id.stream as usize;
+        run(job);
+        let next = lock(&shared.ready.as_ref().expect("ready scheduler")[stream]).next();
+        let Some(next) = next else { return };
+        // Continue a short local burst when no other ready stream is queued.
+        // Bound the burst so a newly arriving stream cannot be starved.
+        consecutive += 1;
+        if consecutive < 4 && READY_JOBS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            job = next;
+            continue;
+        }
+        // Requeue the next head so other ready streams also get a turn.
+        match send_ready(next) {
+            Ok(()) => return,
+            Err(next) => job = next,
+        }
+    }
 }
 
 thread_local! {
@@ -249,7 +320,8 @@ fn run(job: Job) {
     let shared = &job.shared;
     let stream = &shared.streams[job.id.stream as usize];
     let mut state = lock(stream);
-    while state.next != job.order {
+    let ready = shared.ready.is_some();
+    while !ready && state.next != job.order {
         drop(state);
         std::thread::yield_now();
         state = lock(stream);
@@ -297,17 +369,25 @@ fn run(job: Job) {
             None => result.error = INVALID_STREAM,
         },
     }
-    state.next += 1;
+    if !ready {
+        state.next += 1;
+    }
     drop(state);
     *lock(&job.slot.result) = Some(result);
     {
         let mut in_flight = lock(&shared.in_flight);
+        if job.id.options & SIGNAL != 0 && shared.event != 0 {
+            // signal before disconnect can close the event
+            unsafe { SetEvent(shared.event as HANDLE) };
+        }
         *in_flight -= 1;
+        if ready && *in_flight != 0 {
+            if shared.waiting_slot.load(std::sync::atomic::Ordering::Relaxed) == Arc::as_ptr(&job.slot) as usize {
+                shared.decoded.notify_all();
+            }
+            return;
+        }
         shared.decoded.notify_all();
-    }
-    if job.id.options & SIGNAL != 0 && shared.event != 0 {
-        // SAFETY: our event, closed only after every job is done.
-        unsafe { SetEvent(shared.event as HANDLE) };
     }
 }
 
@@ -316,7 +396,14 @@ fn wait(shared: &Shared, slot: &Slot) -> ApuResult {
     let mut in_flight = lock(&shared.in_flight);
     loop {
         if let Some(result) = *lock(&slot.result) {
+            if shared.ready.is_some() {
+                shared.waiting_slot.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
             return result;
+        }
+        if shared.ready.is_some() {
+            // result consumers hold connection.state; disconnect waits for zero separately
+            shared.waiting_slot.store(slot as *const Slot as usize, std::sync::atomic::Ordering::Relaxed);
         }
         in_flight = shared
             .decoded
@@ -387,6 +474,9 @@ pub(crate) extern "system" fn XApuConnect(
             event: event as usize,
             options: input.options,
             streams: (0..streams).map(|_| Mutex::default()).collect(),
+            ready: (decode_threads() >= 2 && streams >= 4 && input.commands_per_stream > 1)
+                .then(|| (0..streams).map(|_| Mutex::default()).collect()),
+            waiting_slot: std::sync::atomic::AtomicUsize::new(0),
             in_flight: Mutex::new(0),
             decoded: Condvar::new(),
         }),
@@ -464,7 +554,8 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
         _ => return INVALID_COMMAND,
     };
     let shared = &connection.shared;
-    let order = {
+    let ready = shared.ready.is_some();
+    let order = if ready { 0 } else {
         let mut stream = lock(&shared.streams[stream]);
         stream.queued += 1;
         stream.queued - 1
@@ -479,7 +570,6 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
         // SAFETY: optional out parameter.
         unsafe { total.write(state.commands) };
     }
-    drop(state);
     *lock(&shared.in_flight) += 1;
     let job = Job {
         shared: shared.clone(),
@@ -488,10 +578,24 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
         order,
         work,
     };
+    if let Some(pending) = &shared.ready {
+        let head = lock(&pending[stream]).push(job);
+        drop(state);
+        if let Some(head) = head {
+            if let Err(head) = send_ready(head) {
+                run_ready(head);
+            }
+        }
+        return S_OK;
+    }
+    // enqueue while the producer lock still establishes FIFO order
     if decode_threads() == 0 {
+        drop(state);
         run(job);
-    } else if let Err(mpsc::SendError(job)) = lock(decode_queue()).send(job) {
-        run(job);
+    } else {
+        let submitted = lock(decode_queue()).send(job);
+        drop(state);
+        if let Err(mpsc::SendError(job)) = submitted { run(job); }
     }
     S_OK
 }
