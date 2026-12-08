@@ -399,9 +399,12 @@ mod tests {
     #[test]
     #[ignore="requires WARP device; paired real COM retirement transfer"]
     fn meshlet_block_retirement_transfer_exact() {
-        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
-        let h=host().expect("software D3D12 host");
-        assert_eq!(u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap()),0x1414);
+        let physical=std::env::var("VICTORY_D3D12_WARP").as_deref()==Ok("0");
+        let h=host().expect("requested D3D12 host");
+        let vendor=u32::from_le_bytes(h.adapter_id()[..4].try_into().unwrap());
+        assert_eq!(vendor,if physical {0x1002} else {0x1414});
+        if physical {assert!(supported(&h.device),"DXR 1.1 required");}
+        println!("MESHLET_RETIRE_DEVICE vendor={vendor:#x}");
         for size in [BLOCK,MEDIUM_BLOCK] {
             let arm=|transfer:bool| {
                 let payload:Vec<u8>=(0..size as usize).map(|i|((i*73+19)&255) as u8).collect();
