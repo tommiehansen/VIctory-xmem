@@ -1,0 +1,52 @@
+name: HWRT portable exact remap rebuild
+on:
+  push:
+    branches:
+      - hwrt/reset-remap-fast-portable-f31bd1a5
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        replicate: [1, 2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 037d3c5d7e1a4b01c8c848c69cb6b696ac91e964
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git hash-object crates/victory-gpu/src/hwrt/remap.rs)" = e92be63a087288be585fce6265dbd9261b6cbef5
+          printf '#[path="crates/victory-gpu/src/hwrt/remap.rs"]\nmod remap;\n' > remap_test.rs
+          rustc --edition=2024 --test -O remap_test.rs -o remap_test.exe
+          ./remap_test.exe --test-threads=1
+          ./remap_test.exe stable_slots_rebuild_bench --ignored --nocapture --test-threads=1 | tee remap.log
+          python - <<'PY'
+          import re, statistics
+          from collections import defaultdict
+          d=defaultdict(lambda:defaultdict(lambda:[[],[]]))
+          for line in open("remap.log"):
+              m=re.search(r"remap_stable_slots,([^,]+),(\d+),(false|true),(\d+)",line)
+              if m:
+                  shape,b,a,ns=m.groups()
+                  d[shape][int(b)][int(a=="true")].append(int(ns))
+          assert set(d)=={"stable_1k","stable_32k","churn_32k"}
+          fails=0
+          for shape,rows in sorted(d.items()):
+              assert set(rows)==set(range(8))
+              assert all(len(a)==len(b)==2 and min(a+b)>0 for a,b in rows.values())
+              delta=statistics.median(100*(statistics.median(b)/statistics.median(a)-1) for a,b in rows.values())
+              print("REMAP_GATE",shape,delta)
+              fails+=delta>0
+          assert fails==0,("positive timing gates",fails)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: remap-${{ matrix.replicate }}
+          path: remap.log
