@@ -1009,7 +1009,9 @@ fn direct_texture_source_paired() {
     let mut submit=|list:&HostList| {
         tick+=1;
         unsafe{
-            list.list.Close().unwrap();
+            if let Err(e) = list.list.Close() {
+                panic!("B10_CLOSE_FAILURE submission={tick} error={e:?} debug={:?}",host.log_messages());
+            }
             let command:ID3D12CommandList=list.list.cast().unwrap();
             queue.ExecuteCommandLists(&[Some(command)]);
             queue.Signal(&fence,tick).unwrap();
@@ -1029,6 +1031,7 @@ fn direct_texture_source_paired() {
         unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(),ptr,pattern.len()); }
         let seed=host.new_list().unwrap();
         unsafe { seed.list.CopyBufferRegion(&source.buffer,512,&upload,0,len); }
+        println!("B10_STAGE seed shape={width}x{height}");
         submit(&seed);
         let guest=crate::resource::PlacedFootprint::direct_source_test_shape(width,height);
         let fp=D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT(28),Width:width,Height:height,Depth:1,RowPitch:width*4};
@@ -1064,6 +1067,7 @@ fn direct_texture_source_paired() {
             list.ran(crate::waits::COPIES);
             if arm==1 {list.finish_direct_texture_source();}
             let record=start.elapsed().as_nanos();
+            println!("B10_STAGE timed shape={width}x{height} arm={arm}");
             submit(&list);
             let total=start.elapsed().as_nanos();
             // Full readback on a separate submission, outside candidate timing.
@@ -1076,6 +1080,7 @@ fn direct_texture_source_paired() {
                 check.list.ResourceBarrier(&[transition(&tex,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 check.list.CopyTextureRegion(&back,0,0,0,&to,None);
             }
+            println!("B10_STAGE verify shape={width}x{height} arm={arm}");
             submit(&check);
             let mut data=std::ptr::null_mut();
             unsafe {
