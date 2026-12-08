@@ -1,0 +1,23 @@
+name: Batch 2 guard remap independent confirmation
+on:
+  push:
+    branches: ['dev/batch2-381-remap-confirm-20261208']
+permissions:
+  contents: read
+jobs:
+  guard:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Independent actual remap timing, 64 ABBA/BAAB and A/A blocks
+        shell: bash
+        run: |
+          set -euo pipefail
+          BATCH2_GUARD_CONFIRM=1 cargo test --locked --release -p victory-gpu --lib batch2_guard_dirty_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee confirm.log
+          test "$(grep -c 'BATCH2_GUARD_CONFIRM .*oracle=exact' confirm.log)" -eq 64
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch2-381-confirm
+          path: confirm.log

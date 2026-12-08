@@ -4767,12 +4767,13 @@ mod tests {
     #[ignore = "native paired dirty and remapped guard timing"]
     fn batch2_guard_dirty_paired() {
         use std::{hint::black_box,time::Instant};
-        for blocks in [2usize,64,256] {
+        let confirm=std::env::var_os("BATCH2_GUARD_CONFIRM").is_some_and(|v|v=="1");
+        for blocks in if confirm {vec![256usize]} else {vec![2usize,64,256]} {
             let size=blocks*BLOCK;
             let (section,view,other)=two_views(size);
             let all=(0..blocks).map(|i|(view+i*BLOCK)/PAGE).collect::<Vec<_>>();
             assert_eq!(guard(view,view+size),Some(all.clone()));
-            for mode in ["dirty","remap"] {
+            for mode in if confirm {vec!["remap"]} else {vec!["dirty","remap"]} {
                 let run=|baseline:bool| {
                     CLEAN_SCAN_BASELINE.set(baseline);
                     let mut ns=0u128;
@@ -4795,6 +4796,23 @@ mod tests {
                     ns as f64/32.0
                 };
                 let _=(run(true),run(false));
+                if confirm {
+                    // Independent ABBA/BAAB blocks to distinguish small
+                    // remap timing differences from environmental variation.
+                    for block in 0..64 {
+                        let order=if block%2==0 {[true,false,false,true]} else {[false,true,true,false]};
+                        let (mut ns,mut aa) = ([0.0;4],[0.0;4]);
+                        if block%2==0 {
+                            for (i,baseline) in order.into_iter().enumerate() { ns[i]=run(baseline); }
+                            for t in &mut aa { *t=run(true); }
+                        } else {
+                            for t in &mut aa { *t=run(true); }
+                            for (i,baseline) in order.into_iter().enumerate() { ns[i]=run(baseline); }
+                        }
+                        println!("BATCH2_GUARD_CONFIRM block={block} order={order:?} ns={ns:?} aa={aa:?} oracle=exact");
+                    }
+                    continue;
+                }
                 for pair in 0..16 {
                     let (a,b)=if pair%2==0 {(run(true),run(false))} else {let b=run(false);(run(true),b)};
                     let (aa1,aa2)=(run(true),run(true));
