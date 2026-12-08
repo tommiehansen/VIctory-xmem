@@ -43,3 +43,7 @@ See [immutable checkpoint 07c70480](https://github.com/tommiehansen/VIctory-xmem
 
 ## PR #1 → HWRT — mandatory user dependency rule
 All four layers published: #825 ready, #833/#834/#842 drafts, all mergeable at publication. Build qualified via exact local-only recovery CI48077318416 (8/8 physical, 4/4 cold, 33/33 hosted, parity PASS), supersedes stale pending status above. Every HWRT upstream PR must have a dedicated `## Dependency Tree` after the four mandatory headings. List all four linked PRs, mark the current layer, explicitly state prerequisites and draft release condition: #825 Foundation → #833 Memory → #834 Geometry → #842 Build. Foundation ready; downstream drafts stay draft until all preceding layers merge and isolated diff against main is verified/requalified as applicable. Never promote all drafts merely on Foundation merge; PR #1 alone promotes sequentially. No upstream merges by agents. All four public descriptions updated; preserve this section in future HWRT handoffs.
+
+
+## PR #1 — post-P0 delivery priority
+#833 is updated to qualified 9bd893a2. [Exact downstream assignment](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/HWRT-P0-DOWNSTREAM-REQUALIFICATION.md): reconcile/requalify stable Geometry then Build against P0 immediately, before new experimental scope reaches existing drafts. Preserve all stable refs, original gates, P0 ownership checks; hand off exact pins to PR #1. No duplicated nextgen work or upstream writes.
