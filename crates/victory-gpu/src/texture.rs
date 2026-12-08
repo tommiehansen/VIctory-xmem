@@ -4111,7 +4111,7 @@ fn batch5_linear_case(width:u32) {
     let height=width;
     let layout = Layout::new(&Desc {dimension:Dimension::Tex2d,width,height,depth:1,mips:1,element_bytes:4,block:1,samples:1,swizzle:Swizzle::LINEAR}).unwrap();
     let size = layout.size as usize;
-    let memory = unsafe { VirtualAlloc(std::ptr::null(),size,MEM_COMMIT | MEM_RESERVE | 0x0020_0000,PAGE_READWRITE) }.cast::<u8>();
+    let memory = unsafe { VirtualAlloc(std::ptr::null(),size.next_multiple_of(1<<16),MEM_COMMIT | MEM_RESERVE | 0x0020_0000,PAGE_READWRITE) }.cast::<u8>();
     assert!(!memory.is_null());
     let mut expected = vec![0x31u8;size];
     unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(),memory,size); }
