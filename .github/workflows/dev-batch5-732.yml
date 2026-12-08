@@ -1,0 +1,41 @@
+name: Dev batch5 sampler recording qualification
+on:
+  push:
+    branches: ['dev/batch5-732-sampler-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check -p victory-gpu --features diagnostics
+          cargo test -p victory-gpu --release dr18_sampler_table_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee sampler.log
+          python - <<'PY'
+          import re, statistics as st
+          from collections import defaultdict
+          groups=defaultdict(list)
+          for l in open('sampler.log'):
+              m=re.search(r'DR18_SAMPLER_PAIRED n=(\d+) changing=(\w+) pair=(\d+) base_ns=(\d+) candidate_ns=(\d+)',l)
+              if m:
+                  n,c,p,b,v=m.groups();groups[(n,c)].append((int(b),int(v)))
+              m=re.search(r'PR_SAMPLER_FALLBACK mode=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',l)
+              if m:
+                  n,p,b,v=m.groups();groups[(n,'fallback')].append((int(b),int(v)))
+          assert len(groups)==10 and all(len(v)==16 for v in groups.values()),groups
+          gates=[]
+          for k,v in sorted(groups.items()):
+              d=st.median((c/b-1)*100 for b,c in v);gates.append(d)
+              print('BATCH5_SAMPLER_GATE',k,st.median(b for b,c in v),st.median(c for b,c in v),d)
+          assert max(gates)<=0 and min(gates)<=-10,gates
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch5-sampler-evidence
+          path: sampler.log
