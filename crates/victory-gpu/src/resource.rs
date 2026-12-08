@@ -6087,6 +6087,10 @@ mod tests {
         let (dst,n)=buffer_bytes(dest).unwrap();
         let allocator_iid=guid(0x6102dee4,0xaf59,0x4b09,[0xb9,0x99,0xb4,0x4d,0x73,0xf0,0x9b,0x24]);
         let list_iid=guid(0x5b160d0f,0xac1b,0x4185,[0x8b,0xa8,0xb3,0xae,0x42,0xa5,0xa4,0x55]);
+        let queue_iid=guid(0x0ec870a6,0x5d7e,0x4c22,[0x8c,0xfc,0x5b,0xaa,0xe0,0x76,0x16,0xed]);
+        let mut queue=null;
+        let queue_desc=[0u32;4];
+        assert_eq!(crate::queue::create(null,queue_desc.as_ptr().cast(),&queue_iid,&mut queue),S_OK);
         let mut allocator=null;
         let mut list=null;
         assert_eq!(crate::list::create_allocator(null,0,&allocator_iid,&mut allocator),S_OK);
@@ -6130,15 +6134,16 @@ mod tests {
                         }
                     }
                 }
-                let actual=crate::list::host_list(list).expect("host recording");
                 assert_eq!(close(list),S_OK);
-                host.execute(&[actual]);
+                slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
+                // Drain thin translation and settle the actual submitted flight before observation.
+                host.execute(&[]);
                 assert_eq!(unsafe { std::slice::from_raw_parts(dst,n as usize) },expected.as_slice(),"variant={variant} regions={regions}");
                 assert_eq!(reset(list,allocator,null),S_OK);
                 println!("BATCH16_TITLE_TEXTURE_EXACT variant={variant} regions={regions} bytes={n}");
             }
         }
-        for object in [list,allocator,source,dest,image] { assert_eq!(release(object),0); }
+        for object in [list,allocator,queue,source,dest,image] { assert_eq!(release(object),0); }
     }
 
     /// A 4x4 texture filled from a title buffer through our list and queue,
