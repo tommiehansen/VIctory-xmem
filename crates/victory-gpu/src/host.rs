@@ -4750,6 +4750,11 @@ impl Host {
                 }
                 if let Some(upload) = &native {
                     upload.record(list);
+                    let (bytes, ranges) = upload.counts();
+                    send::STATS[0].fetch_add(bytes, Ordering::Relaxed);
+                    send::STATS[1].fetch_add(ranges, Ordering::Relaxed);
+                    crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
+                    crate::shadow::CARD_STATS[1].fetch_add(ranges, Ordering::Relaxed);
                 }
                 for (shadow, ranges) in &dirty {
                     let Some(staging) = shadow.card_side() else {
