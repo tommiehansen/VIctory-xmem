@@ -1,0 +1,26 @@
+name: Dev batch11 synchronous fence completion proof
+on:
+  push:
+    branches: ['dev/batch11-760-sync-fence-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p victory-gpu --all-targets
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+          cargo test --locked --release -p victory-gpu --lib batch11_fence_oracle -- --nocapture --test-threads=1 2>&1 | tee fence.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch11-fence-evidence
+          path: fence.log
