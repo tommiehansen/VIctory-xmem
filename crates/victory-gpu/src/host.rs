@@ -11134,6 +11134,31 @@ mod dr20_relay_direct_prefix {
     use super::*;
     use std::hint::black_box;
 
+    // Real retained fence identities shared by all test arms.
+    struct TestFences(Vec<usize>);
+    impl TestFences {
+        fn new() -> Self {
+            Self((0..256).map(|_| {
+                let mut title: crate::object::This=std::ptr::null();
+                assert_eq!(crate::fence::create(std::ptr::null(),0,0,&crate::fence::FENCE_IIDS[0],&mut title),crate::object::S_OK);
+                title as usize
+            }).collect())
+        }
+        fn at(&self,i:usize)->crate::fence::FenceRef {
+            crate::fence::FenceRef::new(self.0[i] as crate::object::This)
+        }
+    }
+    impl Drop for TestFences {
+        fn drop(&mut self) {
+            for &f in &self.0 {
+                let title=f as crate::object::This;
+                crate::object::slot::<extern "system" fn(crate::object::This)->u32>(title,0x10)(title);
+            }
+        }
+    }
+    thread_local! {
+        static TEST_FENCES: TestFences=TestFences::new();
+    }
     fn fixture(flights:usize,writes:usize)->Line {
         let mut line=Line {
             line:Vec::new(),written:Vec::new(),lists:flights,settling:false,
@@ -11147,7 +11172,7 @@ mod dr20_relay_direct_prefix {
             for j in 0..writes {
                 line.line.push(Late::Write(i*4096+j*8,crate::queue::Written::Value(fence),8));
             }
-            line.line.push(Late::Signal(i+1,fence));
+            line.line.push(Late::Signal(TEST_FENCES.with(|f| f.at(i)),fence));
         }
         line
     }
@@ -11157,7 +11182,7 @@ mod dr20_relay_direct_prefix {
             Late::Run(f)=>(0,f.number,f.fence),
             Late::Write(at,crate::queue::Written::Value(v),bytes)=>(1,*at as u64,*v^(*bytes as u64)),
             Late::Write(..)=>panic!("unexpected fixture write"),
-            Late::Signal(f,v)=>(2,*f as u64,*v),
+            Late::Signal(f,v)=>(2,f.as_this() as u64,*v),
         }).collect()
     }
     fn result_signature(result:Result<Vec<Late>,u64>)->Result<Vec<(u64,u64,u64)>,u64> {
