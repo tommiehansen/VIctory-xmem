@@ -5064,12 +5064,26 @@ impl<'a> Lower<'a> {
         let copy=if write_bytes!=0 && super::native_write_scope::enabled(){
             let scope=self.s.root_srv_handle(super::native_write_scope::SLOT);
             let native=super::native_write_scope::in_aperture(&mut self.s,c,scope,page);
-            let nonzero=self.s.m.cmp(c,pred::NE,copy,zero);
-            let check=self.s.m.bin(c,Bin::And,native,nonzero);
+            // A denied live native store must leave a durable diagnostic.
+            // Inactive lanes do not enter the scope check.
+            let check=match guard{
+                Some(g)=>self.s.m.bin(c,Bin::And,native,g),
+                None=>native,
+            };
             let at=self.begin_guarded(Some(check));
             let (allowed,next)=super::native_write_scope::allows(&mut self.s,self.cur,scope,lo,hi,write_bytes);
             self.cur=next;
+            let mapped=self.s.m.cmp(self.cur,pred::NE,copy,zero);
+            let allowed=self.s.m.bin(self.cur,Bin::And,allowed,mapped);
             let inside=self.s.m.select(self.cur,allowed,copy,zero);
+            let denied=self.s.m.bin(self.cur,Bin::Xor,allowed,yes);
+            let fault=self.begin_guarded(Some(denied));
+            // Fault word zero is not part of the existing page hash table.
+            // Keep the first denied page (+1) without racing other lanes.
+            let first=self.s.m.bin(self.cur,Bin::Add,page,one);
+            self.s.op(self.cur,"atomicCompareExchange.i32",Attr::NoUnwind,i32t,79,
+                &[faults,zero,iu,iu,zero,first]);
+            self.end_guarded(fault,&[]);
             self.end_guarded(at,&[(inside,copy)])[0]
         }else{copy};
         let c=self.cur;
@@ -21064,11 +21078,13 @@ mod tests {
             expected[3]=7;expected[4]=9;expected[64]=7;expected[65]=7;
         }
         assert_eq!(out[1],expected,"exact directory target readback");
-        assert!(out[2].iter().all(|&x|x==0),"no directory faults expected");
+        assert!(out[2][1..].iter().all(|&x|x==0),"no missing-page directory faults expected");
+        assert_eq!(out[2][0],if enabled{page as u32+1}else{0},
+            "first denied native write must remain observable");
         if enabled{
             assert_eq!((out[0][3],out[0][4],out[0][64],out[0][65]),(7,9,7,7),
                 "denied writes must select the null-slot stand-in");
-            println!("DR15_NATIVE_SCOPE_TRANSLATED_EXACT stores=3 atomics=2 neighbors=1 crossing=1");
+            println!("DR15_NATIVE_SCOPE_TRANSLATED_EXACT stores=3 atomics=2 neighbors=1 crossing=1 denied_marker=1");
         }else{
             assert!(out[0].iter().all(|&x|x==0));
             println!("DR15_NATIVE_SCOPE_LEGACY_EXACT stores=3 atomics=2");

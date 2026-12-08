@@ -39,7 +39,7 @@ jobs:
         run: |
           cargo test --locked --profile diag -p victory-shader --lib dr15_native_scope_translated_stores_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath scope-store.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Select-String -Path scope-store.log -Pattern 'DR15_NATIVE_SCOPE_TRANSLATED_EXACT stores=3 atomics=2 neighbors=1 crossing=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path scope-store.log -Pattern 'DR15_NATIVE_SCOPE_TRANSLATED_EXACT stores=3 atomics=2 neighbors=1 crossing=1 denied_marker=1' -Quiet)) { exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

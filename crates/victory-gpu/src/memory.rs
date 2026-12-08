@@ -1284,6 +1284,18 @@ impl Memory {
 
     /// The pages shaders found empty since the last frame.
     fn take_faults(&mut self) {
+        // Word zero is a sticky native write-scope violation, not a missing
+        // page request. Never clear it or let the page-recovery path retry it.
+        if victory_shader::emit::native_write_scope::enabled(){
+            let first=unsafe{self.faults.1.read_volatile()};
+            if first!=0{
+                static REPORTED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+                if !REPORTED.swap(true,std::sync::atomic::Ordering::Relaxed){
+                    tracing::error!(page=first-1,address=u64::from(first-1)*PAGE,
+                        "native write outside its declared dispatch scope; qualification failed");
+                }
+            }
+        }
         let mut pages = Vec::new();
         #[cfg(feature = "diagnostics")]
         let mut tagged: Vec<(u64, u32)> = Vec::new();
