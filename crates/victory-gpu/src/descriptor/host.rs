@@ -8445,7 +8445,6 @@ impl HostHeap {
 #[test]
 #[ignore = "explicit physical descriptor snapshot lifetime proof"]
 fn b10_recorded_texture_srv_lifetime() {
-    use std::sync::Arc;
     use windows::core::Interface;
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
     let host = host().expect("host");
@@ -8580,8 +8579,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             check(&newer,!seed);
         }
         drop(check);
-        // Keep a flight reference while releasing the recording owner; the
-        // allocator must not reuse that slot until the last owner drops.
+        // The actual HostList owns the slot while its submission is pending.
         let flight_list=recorded;
         let gate:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
         let pending_done:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
@@ -8608,10 +8606,12 @@ void main(uint3 id : SV_DispatchThreadID) {
             readback.Unmap(0,None);
         }
         exact+=1;
-        drop(flight_list);
+        // Reset the completed list, releasing its recording ownership.
+        flight_list.reset();
         heap.next.lock().unwrap().0=old_slot-heap.count;
         let recycled=create_slot(&b);
         assert_eq!(recycled.slot,old_slot);
+        drop(flight_list);
         drop(newer);
         drop(new);
         drop(churn);
