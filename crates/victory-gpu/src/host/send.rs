@@ -332,6 +332,101 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+// One authoritative dirty plan, with no producer hooks or new ownership.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundedLayout {
+    Direct { at: usize, len: usize },
+    Pairs { words: usize },
+}
+
+fn bounded_layout(ranges: &[(usize, usize)]) -> Option<BoundedLayout> {
+    if ranges.is_empty() || ranges.len() > 32 {
+        return None;
+    }
+    if let [(a, b)] = ranges {
+        let len = b.checked_sub(*a)?;
+        if len == 0 || len > 256 << 10 {
+            return None;
+        }
+        // An exact contiguous interval does not need offset/value expansion.
+        if len >= 32 || !short(*a, len) {
+            return Some(BoundedLayout::Direct { at: *a, len });
+        }
+    }
+    let mut end = 0;
+    let mut words = 0;
+    for &(a, b) in ranges {
+        let n = b.checked_sub(a)?;
+        if a < end || n == 0 || b > u32::MAX as usize || !short(a, n) {
+            return None;
+        }
+        end = b;
+        words += n / 4;
+    }
+    Some(BoundedLayout::Pairs { words })
+}
+
+fn take_bounded(
+    host: &Host,
+    shadow: &Shadow,
+    ranges: &[(usize, usize)],
+    layout: BoundedLayout,
+    began: crate::clock::Instant,
+) -> Option<Own> {
+    let source = shadow.card_data();
+    let (memory, copy, raw_bytes, raw_runs, words) = match layout {
+        BoundedLayout::Direct { at, len } => {
+            let memory = memory(host, (len as u64).next_multiple_of(16))?;
+            // Same authoritative CPU-side snapshot as the ordinary send.
+            unsafe {
+                std::ptr::copy_nonoverlapping(source.add(at), memory.data as *mut u8, len);
+            }
+            (memory, Copy { runs: vec![(at, 0, len)], pairs: (0, 0) },
+                len as u64, 1, 0)
+        }
+        BoundedLayout::Pairs { words } => {
+            let memory = memory(host, ((words as u64) * 8).next_multiple_of(16))?;
+            let mut to = memory.data as *mut [u32; 2];
+            for &(a, b) in ranges {
+                for offset in (a..b).step_by(4) {
+                    // Same pair representation as the original scatter.
+                    unsafe {
+                        let word = source.add(offset).cast::<u32>().read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+            }
+            (memory, Copy { runs: Vec::new(), pairs: (0, words as u32) },
+                0, 0, words as u64)
+        }
+    };
+    STATS[0].fetch_add(raw_bytes, Ordering::Relaxed);
+    STATS[1].fetch_add(raw_runs, Ordering::Relaxed);
+    STATS[2].fetch_add(words, Ordering::Relaxed);
+    STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    Some(Own { memory, copies: vec![copy] })
+}
+
+#[cfg(test)]
+#[test]
+fn dr15_bounded_layout_exact() {
+    use BoundedLayout::*;
+    assert_eq!(bounded_layout(&[(128,192)]), Some(Direct { at:128, len:64 }));
+    assert_eq!(bounded_layout(&[(1,9)]), Some(Direct { at:1, len:8 }));
+    assert_eq!(bounded_layout(&[(0,4)]), Some(Pairs { words:1 }));
+    assert_eq!(bounded_layout(&[(0,64),(128,192)]), Some(Pairs { words:32 }));
+    assert_eq!(bounded_layout(&[(0,131072)]), Some(Direct { at:0, len:131072 }));
+    assert_eq!(bounded_layout(&[(0,262145)]), None);
+    assert_eq!(bounded_layout(&[(0,0)]), None);
+    assert_eq!(bounded_layout(&[(8,4)]), None);
+    assert_eq!(bounded_layout(&[(0,64),(32,96)]), None);
+    assert_eq!(bounded_layout(&[(0,64),(128,129)]), None);
+    assert_eq!(bounded_layout(&[(0,64),(128,512)]), None);
+    assert_eq!(bounded_layout(&[(0,4);33]), None);
+    assert_eq!(bounded_layout(&[]), None);
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(
     host: &Host,
@@ -339,6 +434,14 @@ pub(super) fn take(
 ) -> Option<Own> {
     let began = crate::clock::Instant::now();
     pass(host)?;
+    if let [(shadow, ranges)] = dirty {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if *ENABLED.get_or_init(|| std::env::var("VICTORY_SGM_BOUNDED_STAGING").as_deref() == Ok("1"))
+            && let Some(layout) = bounded_layout(ranges)
+        {
+            return take_bounded(host, shadow, ranges, layout, began);
+        }
+    }
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
