@@ -3476,6 +3476,7 @@ pub fn title_memory_remapping() -> Remapping {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    forget_watch_hints(at,len);
     crate::texback::remapped(at, len);
     open(
         &mut title_memory_changed(at, len),
@@ -3536,6 +3537,7 @@ pub fn title_memory_unmapping_batch(ranges: &[(usize, usize)]) {
     if ranges.is_empty() {
         return;
     }
+    for &(at,len) in ranges { if len!=0 {forget_watch_hints(at,len);} }
     crate::texback::remapped_batch(ranges);
     for &(at, len) in ranges {
         if len != 0 {
@@ -3602,6 +3604,7 @@ pub fn title_memory_mapped_batch(runs: &[(usize, usize, usize, u64, bool)]) {
     if runs.is_empty() {
         return;
     }
+    for &(at,len,..) in runs {if len!=0 {forget_watch_hints(at,len);}}
     let all_ranges: Vec<(usize, usize)> = runs.iter().map(|&(at, len, ..)| (at, len)).collect();
     let open_ranges: Vec<(usize, usize)> = runs
         .iter()
