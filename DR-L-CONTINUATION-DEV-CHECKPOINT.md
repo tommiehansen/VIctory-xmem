@@ -46,12 +46,8 @@ Current: 3/6 terminal (1 PASS handed off, 1 ALREADY PRESENT, 1 BLOCKED), 2 hoste
 ## Lead ownership update
 #645 correction is assigned to Dev #2 Batch 9 after Dev's completed read-only audit. Dev must not duplicate this source work. #760 and #761 remain separate Lead decisions. Preserve active Batch 8 work.
 
-## Latest continuation and explicit user-authorized reject review
-- #729 PASS CI47999919516, seven nonpositive independent gates; PR queue handoff verified, clean delivery CI48033590410 completed success. #774 published upstream #819. No duplicate publishing.
-- #720 newest production head b5fecbe472c01752aa13caf77a4f37f97d22467c CI48003111309 exact, strict REJECT: no read/no producer -53.066%, read/no producer +1.673% (A/A abs 5.130%), no read/producer -33.329%, read/producer -35.843%. Prior head ceb8fb7f had +1.047% on prior-reader control. The prior-reader/no-producer path issues the same GPU work; no proven causal regression yet. Phase-isolated CI48038180268 results below; physical validation required for any PASS.
-- #716 hosted PASS retained; physical job failed on baseline host() initialization, not candidate. Shared CI environment blocker reported to CI Bazzite owner (CI-BAZZITE-CHECKPOINT.md). No repeat of broken environment, no physical result claimed.
-- Batch 9 closed (DEV-BATCH9.md); #645 missing rebind retention and #760 premature fence retirement confirmed CI48002784841; Lead notified. Audit-only, no unauthorized production fix. Batch 10 closed.
-- Explicit user requests review of prior rejected Dev candidates. New review [DEV-REJECT-REVIEW.md](DEV-REJECT-REVIEW.md). #248 and #767 new qualification active; #222/#233 prior continuation reruns processed, still REJECT. No duplicate jobs, no HWRT or semantic-memory work.
+## Previous continuation
+Historical details preserved in checkpoint commit 3bcb2fdfb1b35347fa05516b3a7b0b277a085cc8 and [review](DEV-REJECT-REVIEW.md). #729/#774/#767 published; #645 assigned Dev2. Batch 9/10 closed.
 ## Latest dispositions (2026-12-08)
 - #720 CI48038180268/job147380247252 exact, 32 mirrored blocks: -51.449940/+0.723771/-28.532944/-33.989071%; prior-reader/no-producer A/A abs 1.848456%. Phase logs (512 samples per arm/case): prior-reader admission 100→200 ns, record 2000→2000 ns, submit 391350→395200 ns (pooled medians, not paired). Small positive is concentrated in submit; no demonstrated causal fix after multiple source variants. Strict REJECT; no physical request or unchanged rerun. #723 remains BLOCKED.
 - #767 PASS and handed to PR #1: [handoff](DEV-REJECT-767-HANDOFF.md), queue commit 7b8bc231441d492421d30a6ae02b35fab195250a. #248 and #726 REJECT with exact evidence in [review](DEV-REJECT-REVIEW.md). #599 CI48039451366 exact but REJECT: 256/1500/4096 total -6.677/-3.079/-9.289%, 1500 tail +1.431%, submit +5.537%; same-binary toggle only. No new code or upstream writes.
@@ -59,3 +55,6 @@ Batch 8: 2 PASS/published, 1 ALREADY PRESENT, 1 BLOCKED (#784), #720 hosted PASS
 
 ## New parallel assignment
 [Dev Batch 11](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH11.md). Retain prior active evidence and physical CI limits. #760 coordinate Dev2 #663; #761/#747 isolated correctness only. 
+
+## Batch 11 — active
+[Batch 11](DEV-BATCH11.md), [ownership and active results](DEV-BATCH11-COORDINATION.md). Exact upstream f31bd1a5. #790/#788/#693 hold for Semantic owner clearance; #747 hold for General/PR #665 overlap. #760 isolated sync proof 3efdc359 CI48057343110 active, #761 baseline ordinary UAV/alias lifetime audit b234581b CI48056941509 active; no shared #663 integration. #720 physical CI48055859083 active. No new GPU gain or handoff.
