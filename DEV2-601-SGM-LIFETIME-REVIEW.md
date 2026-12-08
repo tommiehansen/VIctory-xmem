@@ -1,0 +1,9 @@
+# Dev2 #601 — immutable descriptor lifetime proof / SGM follow-up
+
+Current main f31bd1a5dbca386a3a3bb755f040b56abc4d49ac, isolated test-only pin dfe12453c1a9f203d001e857831d7a818e334b55. Lead approved isolated proof only; SGM follow-up required before binder integration.
+
+WARP48131162203 and physical48132824151 both PASS: 18 exact actual Texture2D<uint> dispatch outputs per backend across two data patterns; old/new canonical descriptor remirror and repeated closed-list replay; queue blocked by fence and allocation cursor forced to old slot; slot not reusable while last flight owner exists; fence completion and final owner drop permits recycling. Real physical RX9060 XT / Ryzen7500F / 32GB DDR5-6400 / Bazzite RADV Mesa26.2.8, 14.552s native execution. No measured performance or full title binder activation.
+
+Request SGM and Lead review narrow next implementation: immutable read-only ordinary texture SRV recreated into an isolated recording-owned descriptor slot using exact host resource and complete final view description. Retain owner across recording, closed-list replay and in-flight submission; never use canonical texture queue lease as recording owner. Do not copy from shader-visible descriptor heap, alter canonical invalidation, guest memory mapping, ABI, slot remirror policy, allocation/retirement policy or SGM architecture. Refuse aliases, placed/remapped/queued/partially uploaded resources, unknown identity/version, unsupported descriptor, mutable input, exhaustion; original path for everything else. Require exact replay/reset/flight/exhaustion/remap/visibility and actual binder activation then independent end-to-end A/B. The proof uses a test-local lease and actual HostHeap allocator, not a shipping lifetime implementation. It does not show real HostList/Detached ownership across the full guest submission path.
+
+Do not publish; request explicit approval of the concrete production ownership interface first.
