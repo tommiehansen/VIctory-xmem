@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "af015d201ae789040e5b6da61d77b2514efdc71b",
+  "candidate": "cdbac208573da0921e06de9ce39a4f529f2efb47",
+  "inputs": {
+    "job/export.py": "6417d65bdd7107ad3a98656cebdd4b64cf167f8b",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch15-apu-targeted-wake-paired"
+}
