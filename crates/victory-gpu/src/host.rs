@@ -4248,7 +4248,7 @@ fn read_backs(list: &HostList) {
     }
     for group in deferred.backs.chunk_by(|a,b| a.0.as_raw() == b.0.as_raw()) {
         let buffer = &group[0].0;
-        let mut data = std::ptr::null_mut();
+        let mut data: *mut std::ffi::c_void = std::ptr::null_mut();
         // SAFETY: this recording owns the buffer through completion; the
         // destination of each copy is checked and the order is unchanged.
         unsafe {
