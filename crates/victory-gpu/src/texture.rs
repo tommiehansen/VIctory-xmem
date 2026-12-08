@@ -2136,8 +2136,10 @@ impl Staging {
             }
             let previous = last.asked;
             static WATCHED_MIPS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let can_select = *WATCHED_MIPS.get_or_init(|| std::env::var_os("VICTORY_WATCHED_MIPS").is_some_and(|v| v == "1"))
+            let watched_mips = *WATCHED_MIPS.get_or_init(|| std::env::var_os("VICTORY_WATCHED_MIPS").is_some_and(|v| v == "1"));
+            let can_select = watched_mips
                 && last.watched_complete
+                && self.uploaded.load(std::sync::atomic::Ordering::Acquire)
                 && previous != 0
                 && self.first == 0
                 && self.read >= (4 << 20)
@@ -2159,6 +2161,11 @@ impl Staging {
                     last.asked = 0;
                     crate::descriptor::host::remapped(start, size);
                     return false;
+                }
+                if !watched_mips {
+                    self.detile_nonblank(read, watch_blank);
+                    self.staged.store(true, std::sync::atomic::Ordering::Release);
+                    return true;
                 }
                 let mask = if can_select && !watch_blank
                     && first_nonzero_mip(&self.layout, self.first, read) == self.first
@@ -2389,8 +2396,7 @@ impl Staging {
         self.detile_selected(tiled, valid, u32::MAX, false)
     }
 
-    /// Detiles `tiled` (the texture's memory) into the staging buffer for all
-    /// subresources whose mip level is at least `from_mip`.
+    /// Detiles selected staging subresources, or all valid levels on fallback.
     fn detile_selected(&self, tiled: &[u8], from_mip: u32, selected: u32, partial: bool) -> bool {
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
@@ -3221,6 +3227,123 @@ fn staging(
         crate::host::retire(old);
     }
     Some(chosen)
+}
+
+#[cfg(test)]
+mod watched_mip_integration {
+    use super::*;
+    use std::sync::atomic::Ordering::{Acquire, Release, Relaxed};
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE};
+
+    #[test]
+    #[ignore = "requires explicit software D3D12 and watched mip opt-in"]
+    fn real_write_watch_refreshes_exact_mips() {
+        assert_eq!(std::env::var("VICTORY_WATCHED_MIPS").as_deref(), Ok("1"));
+        let layout = victory_formats::texture::Layout::new(&victory_formats::texture::Desc {
+            dimension: victory_formats::texture::Dimension::Tex2d,
+            width: 2048, height: 2048, depth: 1, mips: 9, element_bytes: 4, block: 1,
+            samples: 1, swizzle: victory_formats::texture::Swizzle(25),
+        }).unwrap();
+        let size = layout.size as usize;
+        let mut footprints = Vec::new();
+        let mut rows = Vec::new();
+        let mut total = 0u64;
+        for m in &layout.mips {
+            let pitch = (m.width * 4).next_multiple_of(256);
+            total = total.next_multiple_of(512);
+            footprints.push(D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: total, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UINT,
+                    Width: m.width, Height: m.height, Depth: 1, RowPitch: pitch,
+                }
+            });
+            rows.push(m.height);
+            total += u64::from(pitch) * u64::from(m.height);
+        }
+        let adapter = crate::host::warp_adapter().expect("software adapter");
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: WARP-only device and private test resources.
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap(); }
+        let device = device.unwrap();
+        let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: total, Height: 1,
+            DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        unsafe { device.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer).unwrap(); }
+        let buffer = buffer.unwrap();
+        let mut mapped = std::ptr::null_mut();
+        unsafe { buffer.Map(0, None, Some(&mut mapped)).unwrap(); }
+        let data = mapped.cast::<u8>();
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let memory = unsafe { VirtualAlloc(std::ptr::null(),size,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE) }.cast::<u8>();
+        assert!(!memory.is_null());
+        unsafe { memory.write_bytes(0x5a,size); data.write_bytes(0xee,total as usize); }
+        STAGED[0].fetch_add(1,Relaxed);STAGED[1].fetch_add(total,Relaxed);
+        let s = Staging {
+            buffer, base:0, _piece:None, data, from_recheck:Default::default(),
+            footprints, rows, layout, mips:9, first:0, level0:0,
+            partly_first:Default::default(), valid_first:Default::default(), read:size,
+            serial:1, holds:Arc::default(), once:Default::default(), bytes:total,
+            shape:[0;4], memory, last:Default::default(), dirty:true.into(),
+            dirty_levels:u32::MAX.into(), uploaded:Default::default(), staged:Default::default(),
+            used:Default::default(), expected:Default::default(),
+        };
+        let all=0x1ff;
+        let check_exact=||{
+            let tiled=unsafe {std::slice::from_raw_parts(memory,size)};
+            let actual=unsafe {std::slice::from_raw_parts(data,total as usize)};
+            for (i,f) in s.footprints.iter().enumerate(){
+                let pitch=f.Footprint.RowPitch as usize;let len=pitch*s.rows[i] as usize;
+                let mut expected=vec![0xee;len];
+                s.layout.detile(tiled,i as u32,0,&mut expected,pitch,len).unwrap();
+                assert_eq!(&actual[f.Offset as usize..f.Offset as usize+len],&expected,"mip {i}");
+            }
+        };
+        let claim=|first,mask|{
+            assert_eq!(claim_upload(&s.uploaded,&s.dirty),Some(first));
+            assert_eq!(s.dirty_levels.swap(0, std::sync::atomic::Ordering::AcqRel),mask);
+        };
+        assert_eq!(s.refresh_timed(),size);
+        assert!(s.staged.load(Acquire));assert!(s.last.lock().unwrap().watched_complete);
+        check_exact();claim(true,all);
+        assert_eq!(s.refresh_timed(),0);
+        // Actual kernel dirty bits, then a second asker resets them. Journal must preserve the change.
+        let offset=s.layout.mips[1].offset as usize;
+        unsafe { memory.add(offset).write_bytes(0xa5,4096); }
+        let start=memory as usize;
+        assert!(crate::watch::writes(start,start+size,false).is_some());
+        assert_eq!(s.refresh_timed(),size);
+        let mask=s.dirty_levels.load(Acquire);
+        assert_ne!(mask,all);assert_ne!(mask&2,0);assert_eq!(mask&1,0);
+        check_exact();claim(false,mask);
+        // Tail overlap and cumulative updates before a prelude claims them.
+        unsafe { memory.write_bytes(0x19,4096); }
+        assert_eq!(s.refresh_timed(),size);
+        let tail=s.dirty_levels.load(Acquire);
+        assert_ne!(tail,all);assert_ne!(tail,0);
+        for (i,m) in s.layout.mips.iter().enumerate(){if m.tail.is_some(){assert_ne!(tail&(1<<i),0);}}
+        unsafe {memory.add(offset).write_bytes(0xb7,4096);}
+        assert_eq!(s.refresh_timed(),size);
+        check_exact();claim(false,all);
+        // All dirty and changed valid floor must select the original full refresh.
+        unsafe {memory.write_bytes(0x63,size);}
+        assert_eq!(s.refresh_timed(),size);check_exact();claim(false,all);
+        s.partly_first.store(1,Release);
+        unsafe {memory.add(offset).write_bytes(0x66,4096);}
+        assert_eq!(s.refresh_timed(),size);
+        assert_eq!(s.valid_first.load(Acquire),1);
+        assert!(!s.last.lock().unwrap().watched_complete);
+        claim(false,all&!1);
+        s.partly_first.store(0,Release);
+        unsafe {memory.add(offset).write_bytes(0x77,4096);}
+        assert_eq!(s.refresh_timed(),size);assert_eq!(s.valid_first.load(Acquire),0);check_exact();claim(false,all);
+        unsafe {s.buffer.Unmap(0,None);assert_ne!(VirtualFree(memory.cast(),0,MEM_RELEASE),0);}
+    }
 }
 
 #[cfg(test)]
