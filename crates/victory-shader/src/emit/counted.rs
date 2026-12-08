@@ -292,8 +292,8 @@ pub(super) fn note_algorithms(p: &Program, order: &[usize]) {
                 early_exit = true;
             }
             for inst in &p.blocks[b].insts {
-                reads += usize::from(read(inst.name()));
-                effects += usize::from(effect(inst.name()));
+                if read(inst.name()) { reads += 1; }
+                if effect(inst.name()) { effects += 1; }
             }
         }
         let mut walk = 0usize;
