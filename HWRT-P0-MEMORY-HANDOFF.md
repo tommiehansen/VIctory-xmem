@@ -1,6 +1,6 @@
 # P0 HWRT Memory — restore bounded decoded meshlet upload cache
 
-**Status: P0, CPU and WARP PASS; physical lifetime verification submitted. User explicitly authorizes immediate publication following required checks.** User authorizes PR #1 to finalize and publish after qualification. Stable #825/#833/#834/#842 remain unchanged.
+**Status: P0 QUALIFIED AND APPLIED TO UPSTREAM #833; verified live head 9bd893a2461ce960b5546598b252a7546391ccba.** User authorizes PR #1 to finalize and publish after qualification. Stable #825/#833/#834/#842 remain unchanged.
 
 ## Why
 The user-verified #713 cache limit was omitted from consolidated Memory #833. Issue #658 describes GTT growth and severe stalls. Restore the 512 MiB cache-owned upload budget as correctness, independent of next-generation performance changes.
@@ -34,3 +34,6 @@ Physical next: require successful public producer, `windows-input` artifact exac
 
 ## P0 escalation — direct user authorization
 User orders PR #1 to make #833 correction the blocking first priority until upstream head is actually updated. CPU 4/4 PASS and public WARP export 48100342806 SUCCESS (4 cache tests + 1 exact resource test, 393216 bytes). Verified public artifact 16185808012. Physical queue run 48103975694, immutable 6df3cc60020630c24137cb3067b2105b3e7a5adb, now submitted by HWRT; do not duplicate. After physical PASS update existing #833 head to 9bd893a2461ce960b5546598b252a7546391ccba and verify live head and historical user evidence. No redundant Lead approval, no force push, no merge. If physical fails, resolve directly as P0. Keep draft for #825 dependency.
+
+## P0 publication complete
+Physical CI 48103975694 job 147610562309 raw log verified: approved public artifact 16185808012, binary SHA verified, exact source/production/fixture pins; RX 9060 XT RADV GFX1200, AMD vendor 0x1002, 96 uploads, 393216 exact bytes after eviction, idle charge zero, 1/1 test passed, 0 failed/ignored, explicit correctness and execution passed; performance not requested. Bazzite local execute 11.896 s; no private hosted compute. CPU 4/4 and WARP 5/5 remain exact. Fast-forwarded existing #833 branch from e659cab6 to 9bd893a2 (3 commits/2 P0 files) without force. Actual upstream PR head verified, mergeable/draft. PR body updated with P0 evidence, historical #713/#658 reports, stable rollback pin and dependency tree; issue #658 comment 7523315800 posted. Stable refs not moved. P0 publication blocker cleared; #834/#842 remain draft and require ancestry reconciliation/requalification before promotion. No current gameplay retest or new performance claim.
