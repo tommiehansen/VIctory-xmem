@@ -375,6 +375,11 @@ pub(crate) mod native {
             self.piece.write_stamp.fetch_add(1,Ordering::AcqRel);
             PieceWriter{piece:self.piece.clone(),pending:std::sync::atomic::AtomicBool::new(true)}
         }
+        pub(crate) fn append_mapped_ranges(&self,out:&mut Vec<(usize,usize)>){
+            let mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
+            out.extend(mapped.iter().map(|r|(r.start,r.end)));
+        }
+
         pub(crate) fn has_mapped_overlap(&self,start:usize,len:usize)->bool{
             let Some(end)=start.checked_add(len)else{return true;};
             self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner())
