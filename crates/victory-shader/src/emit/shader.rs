@@ -117,6 +117,16 @@ pub const USER_MEMORY_CARD: u32 = 0x10A;
 /// sample mask variant: bit `(x & 1) | (y & 1) << 1` enables the pixel at that
 /// position in its 2x2 quad; clear bits are killed at entry (`kill_by_quad_mask`).
 pub const USER_QUAD_MASK: u32 = 0x10B;
+/// Candidate root word; zero selects ordinary descriptor lookup.
+pub const USER_RESOLVED_RECORD: u32 = 0x10C;
+
+// Staged diagnostic only until the production binder and leases are qualified.
+pub fn records_resolved() -> bool {
+    #[cfg(test)]
+    { return RESOLVED_RECORDS_HERE.get().unwrap_or(false); }
+    #[cfg(not(test))]
+    { false }
+}
 /// The DXIL operation of ours the node test is written as on such a host:
 /// a descriptor (four dwords), a 64-bit node pointer (two), the ray's
 /// extent, origin, direction and inverse direction (ten floats); four
@@ -270,6 +280,7 @@ thread_local! {
     pub(crate) static RECORDS_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static CARRY_PLACES_HERE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(crate) static CARRY_RANGES_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(crate) static RESOLVED_RECORDS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 static RECORDS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
