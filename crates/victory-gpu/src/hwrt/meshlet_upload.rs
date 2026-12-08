@@ -233,7 +233,13 @@ fn dedicated(device:&ID3D12Device,bytes:&[u8],width:u64,skip_zero:bool)->windows
             buffer.Unmap(0, Some(&empty));
         })?;
         std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.as_ptr(),bytes.len());
-        buffer.Unmap(0,Some(&written));
+        // A complete visible overwrite needs no partial-range descriptor.
+        // Keep the precise written range for padded uploads.
+        if bytes.len() as u64 == width {
+            buffer.Unmap(0,None);
+        } else {
+            buffer.Unmap(0,Some(&written));
+        }
         buffer.GetGPUVirtualAddress()
     };
     Ok(MeshletUpload {buffer:Some(buffer),gpu_va,block:None})
