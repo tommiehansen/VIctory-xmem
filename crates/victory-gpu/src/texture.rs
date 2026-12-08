@@ -1740,7 +1740,7 @@ impl PreludeUpload {
         {
             crate::descriptor::host::levels_changed_after(self.staging.memory as u64);
         }
-        if crate::gpudetile::production_enabled() {
+        if self.staging.may_gpu_detile() {
             self.gpu_detile = self.staging.gpu_detile.lock().unwrap_or_else(|e| e.into_inner()).clone();
         }
         Some((first_upload, levels))
@@ -2368,6 +2368,15 @@ impl Staging {
         self.detile_from(tiled, valid);
     }
 
+    /// Immutable size refusal: a snapshot can never exist below the admission floor.
+    #[inline]
+    fn may_gpu_detile(&self) -> bool {
+        self.layout.size >= (2 << 20)
+            && self.first == 0 && self.level0 == 0 && self.mips == 1
+            && self.footprints.len() == 1 && self.rows.len() == 1
+            && crate::gpudetile::production_enabled()
+    }
+
     /// Detiles `tiled` (the texture's memory) into the staging buffer for all
     /// subresources whose mip level is at least `from_mip`.
     fn detile_from(&self, tiled: &[u8], from_mip: u32) {
@@ -2379,11 +2388,9 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
-        if crate::gpudetile::production_enabled() {
+        if self.may_gpu_detile() {
             *self.gpu_detile.lock().unwrap_or_else(|e|e.into_inner())=None;
-            if from_mip==0 && self.first==0 && self.level0==0 && self.mips==1
-                && self.footprints.len()==1 && self.rows.len()==1
-                && let Some(gpu)=crate::gpudetile::Prepared::prepare(&self.layout,tiled,self.footprints[0],self.rows[0]) {
+            if from_mip==0 && let Some(gpu)=crate::gpudetile::Prepared::prepare(&self.layout,tiled,self.footprints[0],self.rows[0]) {
                 *self.gpu_detile.lock().unwrap_or_else(|e|e.into_inner())=Some(Arc::new(gpu));
                 self.dirty_levels.store(1,std::sync::atomic::Ordering::Release);
                 self.dirty.store(true,std::sync::atomic::Ordering::Release);
@@ -2416,7 +2423,7 @@ impl Staging {
         footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         rows: u32,
     ) -> bool {
-        if crate::gpudetile::production_enabled() {
+        if self.may_gpu_detile() {
             *self.gpu_detile.lock().unwrap_or_else(|e|e.into_inner())=None;
         }
         let _cost = cost(3);
