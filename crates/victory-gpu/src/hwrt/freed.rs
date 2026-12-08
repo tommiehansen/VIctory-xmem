@@ -215,6 +215,7 @@ pub(super) struct AddressMap<K, V>(Layout<K, V>);
 enum Layout<K, V> {
     Flat(HashMap<K, V>),
     Learning(HashMap<K, V>),
+    Dispersed(DirectMap<K, V>),
     Partitioned(Box<Partitions<K, V>>),
 }
 
@@ -245,7 +246,8 @@ fn concentrated<K: AddressKey, V>(map: &HashMap<K, V>) -> bool {
 
 /// Seeded integer hash for address-partitioned tables. Aligned guest VAs
 /// need entropy in both the bucket bits and the control-byte fingerprint.
-/// Keep the ordinary flat and overflow tables on RandomState.
+/// Keep disabled-index and overflow tables on RandomState. An indexed map
+/// that rejects address partitioning can still use the seeded integer hash.
 #[derive(Clone, Copy)]
 struct DirectHashBuilder(u64);
 
@@ -566,6 +568,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn get(&self, key: &K) -> Option<&V> {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.get(key),
+            Layout::Dispersed(map) => map.get(key),
             Layout::Partitioned(parts) => {
                 if let Some(slot) = parts.direct_at(key.address()) {
                     parts.direct[slot].get(key)
@@ -579,6 +582,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn get_mut(&mut self, key: &K) -> Option<&mut V> {
         match &mut self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.get_mut(key),
+            Layout::Dispersed(map) => map.get_mut(key),
             Layout::Partitioned(parts) => {
                 if let Some(slot) = parts.direct_at(key.address()) {
                     parts.direct[slot].get_mut(key)
@@ -592,6 +596,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn insert(&mut self, key: K, value: V) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) => map.insert(key, value),
+            Layout::Dispersed(map) => map.insert(key, value),
             Layout::Partitioned(parts) => {
                 let slot = (key.address() >> BLOCK_SHIFT).wrapping_sub(parts.base >> BLOCK_SHIFT);
                 if slot < DIRECT_SHARDS as u64 {
@@ -631,7 +636,11 @@ impl<K: AddressKey, V> AddressMap<K, V> {
             }
             self.0 = Layout::Partitioned(parts);
         } else {
-            self.0 = Layout::Flat(std::mem::take(map));
+            // Keep one table for dispersed addresses, without partition lookup.
+            let seed = RandomState::new().hash_one(map.len());
+            let mut dispersed = HashMap::with_capacity_and_hasher(map.len(), DirectHashBuilder(seed));
+            dispersed.extend(map.drain());
+            self.0 = Layout::Dispersed(dispersed);
         }
     }
 
@@ -650,6 +659,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn remove(&mut self, key: &K) -> Option<V> {
         match &mut self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.remove(key),
+            Layout::Dispersed(map) => map.remove(key),
             Layout::Partitioned(parts) => {
                 if let Some(slot) = parts.direct_at(key.address()) {
                     parts.direct[slot].remove(key)
@@ -664,18 +674,20 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn len(&self) -> usize {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => map.len(),
+            Layout::Dispersed(map) => map.len(),
             Layout::Partitioned(parts) => parts.len(),
         }
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        let (flat, parts) = match &self.0 {
-            Layout::Flat(map) | Layout::Learning(map) => (Some(map), None),
-            Layout::Partitioned(parts) => (None, Some(parts)),
+        let (flat, dispersed, parts) = match &self.0 {
+            Layout::Flat(map) | Layout::Learning(map) => (Some(map), None, None),
+            Layout::Dispersed(map) => (None, Some(map), None),
+            Layout::Partitioned(parts) => (None, None, Some(parts)),
         };
-        flat.into_iter().flatten().chain(
-            parts.into_iter().flat_map(|parts| parts.iter()),
-        )
+        flat.into_iter().flatten()
+            .chain(dispersed.into_iter().flatten())
+            .chain(parts.into_iter().flat_map(|parts| parts.iter()))
     }
 
     pub(super) fn values(&self) -> impl Iterator<Item = &V> {
@@ -689,21 +701,19 @@ impl<K: AddressKey, V> AddressMap<K, V> {
                     entry(key, value);
                 }
             }
+            Layout::Dispersed(map) => {
+                map.iter().for_each(|(key, value)| entry(key, value));
+            }
             Layout::Partitioned(parts) => {
-                // Keep direct and overflow traversal separate. No iterator
-                // dispatch for each shard and no scan of empty retained capacity.
+                // Use the table iterator's internal traversal for each nonempty shard.
                 for map in &parts.direct {
                     if !map.is_empty() {
-                        for (key, value) in map {
-                            entry(key, value);
-                        }
+                        map.iter().for_each(|(key, value)| entry(key, value));
                     }
                 }
                 for shard in parts.overflow.iter() {
                     if !shard.map.is_empty() {
-                        for (key, value) in &shard.map {
-                            entry(key, value);
-                        }
+                        shard.map.iter().for_each(|(key, value)| entry(key, value));
                     }
                 }
             }
@@ -719,6 +729,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
             Layout::Flat(map) | Layout::Learning(map) => {
                 map.keys().copied().filter(inside).collect()
             }
+            Layout::Dispersed(map) => map.keys().copied().filter(inside).collect(),
             Layout::Partitioned(parts) => parts.keys_in((lo, hi)),
         }
     }
@@ -732,6 +743,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
             Layout::Flat(map) | Layout::Learning(map) => {
                 invalidate(map, spans, |key| key.address(), removed)
             }
+            Layout::Dispersed(map) => invalidate(map, spans, |key| key.address(), removed),
             Layout::Partitioned(parts) => parts.invalidate(spans, &mut removed),
         }
     }
@@ -1225,7 +1237,7 @@ mod tests {
             let key = n << (BAND_SHIFT + 9);
             map.insert(key, key);
         }
-        assert!(matches!(map.0, Layout::Flat(_)));
+        assert!(matches!(map.0, Layout::Dispersed(_)));
     }
 
     #[test]
@@ -1260,7 +1272,7 @@ mod tests {
             assert_eq!(scattered.insert(n << BAND_SHIFT, n), None);
         }
         assert!(matches!(clustered.0, Layout::Partitioned(_)));
-        assert!(matches!(scattered.0, Layout::Flat(_)));
+        assert!(matches!(scattered.0, Layout::Dispersed(_)));
         for n in 0..LAYOUT_SAMPLE as u64 {
             assert_eq!(clustered.get(&(n * 256)), Some(&n));
             assert_eq!(scattered.get(&(n << BAND_SHIFT)), Some(&n));
@@ -1313,4 +1325,49 @@ mod tests {
                 .eq((0..LAYOUT_SAMPLE as u64).chain([2 << BAND_SHIFT, 3 << BAND_SHIFT]))
         );
     }
+    #[test]
+    fn dispersed_hash_preserves_composite_keys_mutation_and_eviction() {
+        let mut reference = AddressMap::new(false);
+        let mut candidate = AddressMap::new(true);
+        let addr = |n: u64| ((n.wrapping_mul(104729) & ((1 << 20) - 1)) << 20);
+        for n in 0..8192u64 {
+            let key = (addr(n / 2), n as u32 & 7, n & 1 != 0);
+            assert_eq!(candidate.insert(key, n), reference.insert(key, n));
+        }
+        assert!(matches!(candidate.0, Layout::Dispersed(_)));
+        for n in (0..8192u64).step_by(7) {
+            let key = (addr(n / 2), n as u32 & 7, n & 1 != 0);
+            assert_eq!(candidate.get(&key), reference.get(&key));
+            if let Some(value) = candidate.get_mut(&key) { *value ^= 0x7ff; }
+            if let Some(value) = reference.get_mut(&key) { *value ^= 0x7ff; }
+            if n & 1 == 0 {
+                assert_eq!(candidate.remove(&key), reference.remove(&key));
+            }
+        }
+        let spans = Spans::joined(vec![(0, 1 << 36), (1 << 38, 1 << 39)]);
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        assert_eq!(
+            candidate.invalidate(&spans, |va, value, span| a.push((va, *value, span))),
+            reference.invalidate(&spans, |va, value, span| b.push((va, *value, span))),
+        );
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b);
+        let mut a: Vec<_> = candidate.iter().map(|(k, v)| (*k, *v)).collect();
+        let mut b: Vec<_> = reference.iter().map(|(k, v)| (*k, *v)).collect();
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b);
+        let mut visited = Vec::new();
+        candidate.visit(|k, v| visited.push((*k, *v)));
+        visited.sort_unstable();
+        assert_eq!(visited, b);
+        let mut a = candidate.keys_in((1 << 39, 1 << 40));
+        let mut b = reference.keys_in((1 << 39, 1 << 40));
+        a.sort_unstable();
+        b.sort_unstable();
+        assert_eq!(a, b);
+    }
+
 }
