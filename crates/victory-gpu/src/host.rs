@@ -2342,6 +2342,137 @@ fn record_plane_pass(
     }
 }
 
+
+const STENCIL_DIRECT_CS: &str = r#"
+#define RS "DescriptorTable(SRV(t0), UAV(u0))"
+Texture2D<uint2> src : register(t0);
+RWTexture2D<uint> dst : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint w, h;
+    dst.GetDimensions(w, h);
+    if (id.x < w && id.y < h)
+        dst[id.xy] = src.Load(int3(id.xy, 0)).y;
+}
+"#;
+
+/// Exact, immutable descriptor pair; the original Twin owner holds this
+/// through the same list/flight lifetime as its staging buffer.
+pub(crate) struct StencilDirect {
+    depth: std::sync::Arc<crate::resource::HostTexture>,
+    heap: ID3D12DescriptorHeap,
+    width: u32,
+    height: u32,
+}
+
+type StencilPipeline = (ID3D12RootSignature, ID3D12PipelineState);
+
+fn stencil_pipeline(host: &Host) -> Option<&'static StencilPipeline> {
+    static PIPELINE: OnceLock<Option<StencilPipeline>> = OnceLock::new();
+    PIPELINE.get_or_init(|| {
+        for (format, support1, support2) in [
+            (DXGI_FORMAT_X32_TYPELESS_G8X24_UINT, D3D12_FORMAT_SUPPORT1_TEXTURE2D.0 | D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0, 0),
+            (DXGI_FORMAT_R8_UINT, D3D12_FORMAT_SUPPORT1_TEXTURE2D.0 | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0, D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0),
+        ] {
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+            if unsafe {
+                host.device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+            }.is_err() || support.Support1.0 & support1 != support1 || support.Support2.0 & support2 != support2 {
+                return None;
+            }
+        }
+        let bytes = compile(STENCIL_DIRECT_CS, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &bytes).ok()?;
+            let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                ..Default::default()
+            }).ok()?;
+            Some((root, pipeline))
+        }
+    }).as_ref()
+}
+
+impl StencilDirect {
+    fn make(host: &Host, depth: &std::sync::Arc<crate::resource::HostTexture>, twin: &crate::resource::Twin) -> Option<Self> {
+        let (src, dst) = unsafe { (depth.texture.GetDesc(), twin.colour.texture.GetDesc()) };
+        if src.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || dst.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || src.Format != DXGI_FORMAT_R32G8X24_TYPELESS
+            || dst.Format != DXGI_FORMAT_R8_TYPELESS
+            || src.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 != 0
+            || dst.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0
+            || src.SampleDesc.Count != 1 || dst.SampleDesc.Count != 1
+            || src.MipLevels != 1 || dst.MipLevels != 1
+            || src.DepthOrArraySize != 1 || dst.DepthOrArraySize != 1
+            || src.Width != dst.Width || src.Height != dst.Height
+            || src.Width == 0 || src.Height == 0 || src.Width > 16384 || src.Height > 16384
+        {
+            return None;
+        }
+        stencil_pipeline(host)?;
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 2,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            }).ok()?;
+            let first = heap.GetCPUDescriptorHandleForHeapStart();
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            host.device.CreateShaderResourceView(&depth.texture, Some(&D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, PlaneSlice: 1, ..Default::default() },
+                },
+            }), first);
+            host.device.CreateUnorderedAccessView(&twin.colour.texture, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R8_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_UAV::default(),
+                },
+            }), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + step as usize });
+            Some(Self { depth: depth.clone(), heap, width: src.Width as u32, height: src.Height })
+        }
+    }
+
+    fn record(&self, list: &ID3D12GraphicsCommandList, twin: &crate::resource::Twin, before_uav: bool, after_uav: bool) {
+        let (root, pipeline) = stencil_pipeline(host().expect("host for stencil pipeline")).expect("prepared stencil pipeline");
+        let uav = || D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: unsafe { std::mem::transmute_copy(&twin.colour.texture) },
+                }),
+            },
+        };
+        #[cfg(feature = "diagnostics")]
+        let _port = rtstamps::port(|| list, "port: stencil direct compute");
+        unsafe {
+            if before_uav { list.ResourceBarrier(&[uav()]); }
+            list.SetDescriptorHeaps(&[Some(self.heap.clone())]);
+            list.SetComputeRootSignature(root);
+            list.SetPipelineState(pipeline);
+            list.SetComputeRootDescriptorTable(0, self.heap.GetGPUDescriptorHandleForHeapStart());
+            list.Dispatch(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+            if after_uav { list.ResourceBarrier(&[uav()]); }
+        }
+        crate::resource::TWINS[3].fetch_add(1, Ordering::Relaxed);
+        crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        STENCIL_DIRECT_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(crate) static STENCIL_DIRECT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Records into `list` the copy of a depth texture into its colour twin
 /// (`colour`) or of the twin into the depth texture, both already in their
 /// copy states: whole textures of one size in one format family, which the
@@ -6159,6 +6290,22 @@ impl HostList {
             u.twin.behind.store(left, Ordering::Relaxed);
         }
         drop(twins);
+        // Only a separate, otherwise empty prelude can change its bindings.
+        // Leave all same-list, reverse, mixed and unsupported transfers alone.
+        let direct = if syncs.len() == 1 && uploads.is_empty() && joint_before.is_none()
+            && !self.arena_uses.load(Ordering::Acquire) {
+            let (depth, twin, colour) = &syncs[0];
+            if *colour && twin.through.is_some() {
+                twin.stencil_direct.get_or_init(|| StencilDirect::make(host, depth, twin))
+                    .as_ref().filter(|pass| std::sync::Arc::ptr_eq(&pass.depth, depth))
+            } else { None }
+        } else { None };
+        let (before_uav, after_uav) = if direct.is_some() {
+            let twin = &syncs[0].1.colour;
+            let key = std::sync::Arc::as_ptr(twin) as usize;
+            let real = twin.state.load(Ordering::Relaxed);
+            (real == 0x8, states.get(&key).map_or(real, |state| state.0) == 0x8)
+        } else { (false, false) };
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
@@ -6176,7 +6323,10 @@ impl HostList {
             } else {
                 (&twin.colour, depth)
             };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+            let (source_state, destination_state) = if direct.is_some() {
+                (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32, D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32)
+            } else { (COPY_SOURCE, COPY_DEST) };
+            for (texture, state) in [(from, source_state), (to, destination_state)] {
                 let key = std::sync::Arc::as_ptr(texture) as usize;
                 let real = texture.state.load(Ordering::Relaxed);
                 copying.insert(key, state);
@@ -6264,7 +6414,11 @@ impl HostList {
                     }
                 }
                 for (depth, twin, colour) in &syncs {
-                    record_twin_copy(list, &depth.texture, twin, *colour);
+                    if let Some(pass) = direct {
+                        pass.record(list, twin, before_uav, after_uav);
+                    } else {
+                        record_twin_copy(list, &depth.texture, twin, *colour);
+                    }
                 }
                 crate::memory::card::record(self, list, &arena);
                 {

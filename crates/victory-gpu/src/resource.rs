@@ -406,6 +406,8 @@ pub(crate) struct Twin {
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
     pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// Immutable stencil views, created only for an eligible isolated prelude.
+    pub(crate) stencil_direct: std::sync::OnceLock<Option<crate::host::StencilDirect>>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -611,6 +613,7 @@ fn twin_texture(
         colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
         behind: std::sync::atomic::AtomicU32::new(0),
         through,
+        stencil_direct: std::sync::OnceLock::new(),
         plane,
     }))
 }
