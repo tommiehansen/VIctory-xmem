@@ -1,0 +1,11 @@
+name: Launcher first install regression
+on:
+  push:
+    branches: ['fix/791-first-flatpak-install-20261208']
+jobs:
+  installer:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n install-launcher.sh tools/test-install-launcher.sh
+      - run: bash tools/test-install-launcher.sh
