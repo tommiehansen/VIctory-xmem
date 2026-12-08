@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "e5143edcaeb98f4a7ec71f4943fc85ff517331e0",
-  "baseline": "b54b4548a30078da6ea9d2d5d142049b2d583f64",
-  "test_family": "Vectorized 16-byte aligned run staging; unchanged full strict qualification, identical WARP/physical binaries, exact unaligned fallback",
+  "candidate": "4145b13e4a7ef5497e282f0fa4681170a3437eb8",
+  "baseline": "8c7bcbaad895821e29619c3e31b9358065326f01",
+  "test_family": "Direct immutable contiguous dirty intervals and vectorized run staging; unchanged full strict qualification, exact default-off and direct/unaligned fallback",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "e10d2e5c252c3016e6d9aae810634751793c17e2",
+    "crates/victory-gpu/src/host.rs": "31127bbd7c7fce31401c12f3526667cfc50aefd4",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
-    "crates/victory-gpu/src/host/send.rs": "0cb9c2e966537aa52b65f369d582bd575bb1d41a"
+    "crates/victory-gpu/src/host/send.rs": "5c2170a534fb42f454cd9a1dcc17b0e6ed0001d5"
   },
   "inputs": {
-    "job/windows.ps1": "0abb8505081d0307707b32d0fb64c0becac77234"
+    "job/windows.ps1": "b9704b8205a76aef4db0c42c8ddc63f35c676100"
   }
 }
