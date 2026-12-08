@@ -3,25 +3,24 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
-git init -q "$RUNNER_TEMP/atomic-elected-pilot"
-cd "$RUNNER_TEMP/atomic-elected-pilot"
-git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 158501cbfa34ce5d4f243a812826eaca214fcfc8
+git init -q "$RUNNER_TEMP/lds-s5-production"
+cd "$RUNNER_TEMP/lds-s5-production"
+git fetch --depth=2 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 893cc5da35192367f18149484c2b9bb6d2c8a796
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "158501cbfa34ce5d4f243a812826eaca214fcfc8"
+test "$(git rev-parse HEAD)" = "893cc5da35192367f18149484c2b9bb6d2c8a796"
 git rev-parse HEAD > "$out/candidate.source.txt"
-sha256sum crates/victory-shader/src/emit/{lower.rs,atomic_census.rs} > "$out/candidate.source.sha256"
+sha256sum crates/victory-shader/src/emit/{lower.rs,wave64_tests.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
 cargo test --locked --release -p victory-shader --lib --no-run --message-format=json > "$out/build.json"
 exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="victory_shader"]; assert len(xs)==1,xs; print(xs[0])' "$out/build.json")"
+cp "$exe" "$out/candidate.exe"
 "$exe" --list | tr -d '\r' > "$out/test-list.txt"
-for name in decoded_atomic_screen_controls decoded_atomic_counted_loop_controls; do
-  full="emit::lower::atomic_census::$name"
-  grep -Fx "$full: test" "$out/test-list.txt"
-  "$exe" --exact "$full" --nocapture --test-threads=1 2>&1 | tee "$out/$name.log"
-  grep -F '1 passed; 0 failed' "$out/$name.log"
-done
-grep -F 'DEV2_ATOMIC_CONTROL_PASS cases=5 external_proof=0' "$out/decoded_atomic_screen_controls.log"
-grep -F 'DEV2_ATOMIC_LOOP_CONTROL_PASS cases=4 external_proof=0' "$out/decoded_atomic_counted_loop_controls.log"
+name=emit::wave64_tests::dev2_s5_closed_lds_exact
+grep -Fx "$name: test" "$out/test-list.txt"
+export VICTORY_WARP=1 VICTORY_D3D12_WARP=1
+"$exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/lds.warp.log"
+grep -F '1 passed; 0 failed' "$out/lds.warp.log"
+grep -E 'DEV2_S5_CLOSED_LDS_EXACT variants=[1-9][0-9]* dispatches=[1-9][0-9]* words=[1-9][0-9]* max_wave=' "$out/lds.warp.log"
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
-if ($LASTEXITCODE -ne 0) { throw "Elected atomic pilot failed: $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) { throw "Closed LDS exact execution failed: $LASTEXITCODE" }
