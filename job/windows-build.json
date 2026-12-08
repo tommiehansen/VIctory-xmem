@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "f9b2bc09d10968748a844c3e713823d31bc75f97",
-  "baseline": "cb83ae51501cbfcf463d194d273e008b69d8e186",
-  "test_family": "Identical precise full replay and large burst on explicitly selected WARP or RX 9060 XT; exact no-patch binaries; one cached producer, original strict A/B+A/A gate",
+  "candidate": "e5143edcaeb98f4a7ec71f4943fc85ff517331e0",
+  "baseline": "b54b4548a30078da6ea9d2d5d142049b2d583f64",
+  "test_family": "Vectorized 16-byte aligned run staging; unchanged full strict qualification, identical WARP/physical binaries, exact unaligned fallback",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "e10d2e5c252c3016e6d9aae810634751793c17e2",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
-    "crates/victory-gpu/src/host/send.rs": "409308d1e8e0e73c1a76d6849c9ee073b270af51"
+    "crates/victory-gpu/src/host/send.rs": "0cb9c2e966537aa52b65f369d582bd575bb1d41a"
   },
   "inputs": {
-    "job/windows.ps1": "f960e334097120ea2496f88100de46f126382ca5"
+    "job/windows.ps1": "0abb8505081d0307707b32d0fb64c0becac77234"
   }
 }

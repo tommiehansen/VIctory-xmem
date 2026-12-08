@@ -15,8 +15,8 @@ import time
 
 ORDER = ("baseline","semantic","semantic","baseline",
          "semantic","baseline","baseline","semantic")
-BASE = "cb83ae51501cbfcf463d194d273e008b69d8e186"
-CANDIDATE = "f9b2bc09d10968748a844c3e713823d31bc75f97"
+BASE = "b54b4548a30078da6ea9d2d5d142049b2d583f64"
+CANDIDATE = "e5143edcaeb98f4a7ec71f4943fc85ff517331e0"
 
 
 def digest(path):
