@@ -2163,3 +2163,62 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+#[test]
+fn dev2_s4_closed_lds_xor_exact() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("a real D3D12 execution device is required");
+    assert!(host.runs_wave32(), "wave32 execution required");
+    let (max_wave, _) = host.translation_caps().expect("query wave capabilities");
+    let mut cases = 0u32;
+    for (shift, atomic, eligible) in [(7, false, true), (2, false, false), (7, true, false)] {
+        let mut body = vec![
+            vop2(0x1A, 9, k(shift), 0), // column-strided or contiguous address
+            vop2(0x25, 2, 0, 0), // seed plus thread index
+        ];
+        body.extend(ds(DS_WRITE_B32, 0, 9, 2));
+        body.extend([0xBF8C_0000, 0xBF8A_0000]);
+        if atomic {
+            body.push(vop1(1, 6, k(0)));
+            body.extend(ds(0, 0, 9, 6)); // excluded atomic add of zero
+            body.extend([0xBF8C_0000, 0xBF8A_0000]);
+        }
+        body.extend([
+            vop2(0x1D, 10, k(31), 0),
+            vop2(0x1A, 10, k(shift), 10),
+        ]);
+        body.extend(ds(DS_READ_B32, 5, 10, 0));
+        body.extend([vop1(1, 10, LIT), 4096]);
+        body.extend(ds(DS_READ_B32, 7, 10, 0));
+        body.extend(stores([5,7,0,9]));
+        let mut native = native_of(&body, false, 32);
+        if let StageIo::Cs(cs) = &mut native.io { cs.rsrc2 |= 8 << 15; }
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("decode");
+        lower::DEV2_LDS_XOR_BASELINE.set(true);
+        let baseline = lowered_sized(&native,&p,&HashSet::new(),max_wave,false).expect("baseline lower").1;
+        lower::DEV2_LDS_XOR_BASELINE.set(false);
+        lower::DEV2_LDS_XOR_HITS.set(0);
+        let candidate = lowered_sized(&native,&p,&HashSet::new(),max_wave,false).expect("candidate lower").1;
+        assert_eq!(lower::DEV2_LDS_XOR_HITS.get() > 0, eligible);
+        assert_eq!(baseline.dxil == candidate.dxil, !eligible);
+        for shader in [baseline,candidate] {
+            let (root,pso) = host.compute_pipeline(&shader).expect("create translated DXIL pipeline");
+            for seed in [17u32, u32::MAX - 15] {
+                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    if let (RootType::Constants, 0, 0) = (u.root,u.slot,u.dword) {
+                        ud[u.index as usize] = seed;
+                    }
+                }
+                let out = host.dispatch(&root,&pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))], views:&[View::RawUav(128)], samplers:&[], groups:[1,1,1],
+                }).expect("execute translated shader");
+                let want: Vec<u32> = (0..32u32).flat_map(|lane| [seed.wrapping_add(31-lane),0,lane,lane<<shift]).collect();
+                assert_eq!(out[0],want,"shift={shift} atomic={atomic}");
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases,12);
+    println!("DEV2_S4_CLOSED_LDS_EXACT variants=3 admitted=1 dispatches=12 words=1536");
+}
