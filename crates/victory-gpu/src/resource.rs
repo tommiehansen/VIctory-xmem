@@ -7863,3 +7863,52 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(mips3.landed_at(50), Some(0));
     }
 }
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr20_test_uav_texture() -> This {
+    dr20_test_barrier_texture(28,4)
+}
+
+#[cfg(all(test,windows))]
+pub(crate) fn dr20_test_barrier_texture(format:u32,flags:u32)->This {
+    let heap=HeapProperties {kind:1,cpu_pages:0,pool:0,creation_nodes:0,visible_nodes:0};
+    let desc=ResourceDesc {dimension:3,alignment:0,width:4,height:4,depth_or_array_size:1,
+        mip_levels:1,format,sample_count:1,sample_quality:0,layout:0,flags};
+    let mut out=std::ptr::null();
+    assert_eq!(create_committed(std::ptr::null(),&heap,0,&desc,0,std::ptr::null(),
+        &RESOURCE_IIDS[0],&mut out),S_OK);
+    out
+}
+
+// Actual overlapping D3D12 placed textures for the aliasing oracle.
+// The ordinary title fixture is a committed texture and cannot stand
+// in for a valid host aliasing workload on WARP.
+#[cfg(all(test,windows))]
+pub(crate) fn dr20_test_alias_pair()->([This;2],windows::Win32::Graphics::Direct3D12::ID3D12Heap) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let host=crate::host::host().expect("WARP host");
+    let desc=D3D12_RESOURCE_DESC {
+        Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,
+        MipLevels:1,Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+        Flags:D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,..Default::default()
+    };
+    let info=unsafe{host.device.GetResourceAllocationInfo(0,&[desc])};
+    let mut heap:Option<ID3D12Heap>=None;
+    unsafe{host.device.CreateHeap(&D3D12_HEAP_DESC {
+        SizeInBytes:info.SizeInBytes,Alignment:info.Alignment,
+        Properties:D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()},
+        Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+    },&mut heap).unwrap();}
+    let heap=heap.unwrap();
+    let pair=std::array::from_fn(|_|{
+        let title=dr20_test_uav_texture();
+        let mut made:Option<ID3D12Resource>=None;
+        unsafe{host.device.CreatePlacedResource(&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,None,&mut made).unwrap();}
+        *resource(title).host.made.lock().unwrap()=
+            Some((std::sync::Arc::new(HostTexture::new(made.unwrap(),0)),None));
+        title
+    });
+    (pair,heap)
+}
+

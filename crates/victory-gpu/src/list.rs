@@ -3103,3 +3103,43 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test,windows))]
+mod batch11_barrier_lifetime {
+    use super::*;
+    #[test]
+    fn batch11_barrier_owner_audit() {
+        let host=crate::host::host().expect("D3D12 host");
+        let uav=crate::resource::dr20_test_uav_texture();
+        let ([a,b],_heap)=crate::resource::dr20_test_alias_pair();
+        let copies=[uav,a,b].map(|r|crate::resource::host_copy(r).expect("host texture"));
+        let weak=copies.each_ref().map(std::sync::Arc::downgrade);
+        let mut recorded=boxed(0,std::ptr::null(),false);
+        let this:This=std::ptr::from_mut(&mut *recorded).cast();
+        let barriers=[
+            Barrier{kind:2,flags:0,first:uav,second:0,last:0},
+            Barrier{kind:1,flags:0,first:a,second:b as u64,last:0},
+            UAV_BARRIER,
+        ];
+        assert_eq!(barrier(this,3,barriers.as_ptr()),0);
+        close(this);
+        drop(copies);
+        for resource in [uav,a,b] {
+            assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(resource,0x10)(resource),0);
+        }
+        let initial=weak.each_ref().map(|w|w.upgrade().is_some());
+        assert_eq!(initial,[true;3],"initial retirement lag");
+        let unrelated=host.new_list().unwrap();
+        unrelated.close();
+        for _ in 0..132 {host.execute(&[&unrelated]);}
+        let alive=weak.each_ref().map(|w|w.upgrade().is_some());
+        println!("BATCH11_BARRIER_OWNER_AFTER_LAG uav={} alias_before={} alias_after={}",alive[0],alive[1],alive[2]);
+        // Never submit a recording containing a potentially dangling pointer.
+        if alive.iter().all(|&x|x) {
+            host.execute(&[host_list(this).unwrap()]);
+            assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+        }
+        drop(recorded);
+        assert!(weak.iter().all(|w|w.upgrade().is_none()),"no permanent owner");
+    }
+}
