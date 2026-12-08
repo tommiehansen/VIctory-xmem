@@ -1,0 +1,57 @@
+name: HWRT unified lean ownership native probe
+on:
+  push:
+    branches:
+      - hwrt/reset-714-unified-probe-56f83d7a
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: afe6f140ed69765ef7e4ce217cff482cc540e88d
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact production module and paired lifetime gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "afe6f140ed69765ef7e4ce217cff482cc540e88d"
+          test "$(git rev-parse HEAD^^^^)" = "da04bcd2fa5154f16f801b3c6b84ec31261ca9b5"
+          git diff HEAD^^^^ HEAD --check
+          rustc --edition=2024 --test -O crates/victory-gpu/src/hwrt/lean_real.rs -o lean-test.exe
+          ./lean-test.exe --test-threads=1 2>&1 | tee correctness.log
+          grep -F 'test result: ok. 3 passed; 0 failed' correctness.log
+          ./lean-test.exe lean_real_lifetime_paired_bench --ignored --nocapture --test-threads=1 2>&1 | tee timing.log
+          python - <<'PY'
+          import re
+          from collections import defaultdict
+          from statistics import median
+          data=defaultdict(lambda:defaultdict(lambda:[[],[]]))
+          for line in open("timing.log",encoding="utf-8",errors="replace"):
+              m=re.search(r"\bLEAN_LIFETIME,(false|true),([^,]+),(\d+),(false|true),(\d+)",line)
+              if m:
+                  mixed,shape,block,arm,ns=m.groups()
+                  data[mixed+"_"+shape][int(block)][int(arm=="true")].append(int(ns))
+          assert set(data)=={a+"_"+b for a in ("false","true") for b in ("lookup","insert","remove","sparse","dense")}
+          fails=0
+          for key,rows in sorted(data.items()):
+              assert set(rows)==set(range(8))
+              assert all(len(a)==len(b)==2 and min(a+b)>0 for a,b in rows.values())
+              before=median([median(a) for a,b in rows.values()])
+              after=median([median(b) for a,b in rows.values()])
+              delta=median([100*(median(b)/median(a)-1) for a,b in rows.values()])
+              print("GATE",key,"before_ns",before,"after_ns",after,"paired_pct",delta)
+              fails+=delta>0
+          assert fails==0,("positive timing gates",fails)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lean-native-probe
+          path: '*.log'
+          if-no-files-found: warn
