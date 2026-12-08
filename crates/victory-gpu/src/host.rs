@@ -5160,6 +5160,21 @@ impl Host {
         self.settle(WHY_SYNC);
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_map_execute_held(&self,list:&HostList,write:impl FnOnce()){
+        // Hold the GPU until the independent CPU store is complete.
+        // Release the gate even when the fixture panics.
+        let fence:ID3D12Fence=unsafe{self.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)}.unwrap();
+        unsafe{self.queue.Wait(&fence,1)}.unwrap();
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+            assert_ne!(self.execute_own(list),0);
+            write();
+        }));
+        unsafe{fence.Signal(1)}.unwrap();
+        self.settle(WHY_SYNC);
+        if let Err(err)=result{std::panic::resume_unwind(err);}
+    }
+
     pub(crate) fn queue_drained<T>(&self, f: impl FnOnce() -> T) -> T {
         use windows::core::{GUID, HRESULT, Interface};
         const INTEROP: GUID = GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
@@ -5383,7 +5398,7 @@ impl Host {
         let mut pooled = Vec::new();
         let mut piece_uses=false;
         let track_mapped_writers=crate::semantic_pieces::native::maps_active();
-        let mut map_writers=std::collections::BTreeSet::new();
+        let mut map_writers=std::collections::BTreeMap::new();
         // The submission lock and the preceding synchronous settle exclude
         // earlier flights. Closed native-only recordings skip deferred CPU
         // preparation; their empty write/landing proof cannot gain work here.
@@ -5439,7 +5454,9 @@ impl Host {
                 if let Some(writers)=&deferred.piece_writers{
                     for writer in writers.values(){
                         writer.submitted();
-                        if track_mapped_writers{map_writers.insert(writer.identity());}
+                        if track_mapped_writers{
+                            writer.append_ranges(map_writers.entry(writer.identity()).or_insert_with(Vec::new));
+                        }
                     }
                 }
             }
@@ -5453,7 +5470,7 @@ impl Host {
         // separate call after the body so buffer state decay is preserved.
         let mapped_readbacks=crate::semantic_observer::prepare_persistent_map_readbacks(self,&map_writers)
             .unwrap_or_else(||fail(format_args!("persistent native Map readback preparation failed")));
-        let mapped_after=if mapped_readbacks.is_empty(){None}else{
+        let mapped_after=if !mapped_readbacks.iter().any(|r|r.has_copy()){None}else{
             let taken=take_prelude(self).unwrap_or_else(||fail(format_args!("no persistent Map readback list")));
             let result=unsafe{(||->windows::core::Result<()>{
                 taken.list.Reset(&taken.allocator.0,None)?;
@@ -7693,8 +7710,12 @@ impl HostList {
     }
 
     pub(crate) fn keep_piece_writer(&self,writer:crate::semantic_pieces::PieceWriter){
-        self.deferred().piece_writers.get_or_insert_with(Default::default)
-            .entry(writer.identity()).or_insert(writer);
+        use std::collections::btree_map::Entry;
+        let mut deferred=self.deferred();
+        match deferred.piece_writers.get_or_insert_with(Default::default).entry(writer.identity()){
+            Entry::Occupied(mut entry)=>entry.get_mut().merge_ranges(&writer),
+            Entry::Vacant(entry)=>{entry.insert(writer);}
+        }
     }
 
     pub(crate) fn mark_semantic_use(&self) {
