@@ -327,6 +327,7 @@ fn upload_medium(device: &ID3D12Device, bytes: &[u8], width: u64, uploads: &Mesh
 #[cfg(all(test, feature = "diagnostics"))]
 mod tests {
     use super::*;
+    use crate::hwrt::freed::AddressMap;
     use std::time::Instant;
 
     // Original allocation and Map/Unmap path, without candidate telemetry.
