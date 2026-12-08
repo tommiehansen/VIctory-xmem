@@ -21,9 +21,20 @@ jobs:
           cargo test --locked --profile diag -p victory-shader --lib dr15_native_scope_shader_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath scope.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path scope.log -Pattern 'DR15_NATIVE_SCOPE_SHADER_EXACT cases=148 carry=1 neighbors=1 width=1' -Quiet)) { exit 1 }
+      - name: Legacy translated global stores and atomics control
+        env:
+          VICTORY_SEMANTIC_NATIVE: '0'
+          VICTORY_D3D12_DEBUG: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-shader --lib dr15_native_scope_translated_stores_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath scope-legacy.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path scope-legacy.log -Pattern 'DR15_NATIVE_SCOPE_LEGACY_EXACT stores=3 atomics=2' -Quiet)) { exit 1 }
       - name: Actual translated global stores and atomics
+        if: always()
         env:
           VICTORY_SEMANTIC_NATIVE: '1'
+          VICTORY_D3D12_DEBUG: '1'
         shell: pwsh
         run: |
           cargo test --locked --profile diag -p victory-shader --lib dr15_native_scope_translated_stores_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath scope-store.log
@@ -36,3 +47,4 @@ jobs:
           path: |
             scope.log
             scope-store.log
+            scope-legacy.log
