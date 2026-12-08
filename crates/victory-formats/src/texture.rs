@@ -63,7 +63,7 @@ impl Swizzle {
 
     /// log2 of the block size in bytes (0 for linear); `None` for modes
     /// GFX10 does not have.
-    pub(crate) fn block_log2(self) -> Option<u32> {
+    pub fn block_log2(self) -> Option<u32> {
         Some(match self.0 {
             0 => 0,
             1 | 2 => 8,
