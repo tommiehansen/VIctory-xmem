@@ -1584,6 +1584,7 @@ void main(out vertices V v[3],out indices uint3 t[1]) {
     #[ignore = "independent disabled mesh diagnostic performance"]
     fn b9_mesh_disabled_independent() {
         use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_SAMPLE_DESC};
+        use windows::core::Interface;
         let host=crate::host::host().expect("native host");
         let (root,pso)=crate::pipeline::host::b9_mesh_query_fixture();
         assert_eq!(std::env::var("VICTORY_MESH_TIMESTAMPS").as_deref(),Ok("0"));
