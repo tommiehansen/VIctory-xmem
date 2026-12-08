@@ -3428,7 +3428,7 @@ mod prelude_upload_tests {
 
 #[cfg(test)]
 mod gpu_written_tests {
-    use super::{GpuWritten, all_parts_spared, low_bits, part_sent};
+    use super::{GpuWritten, all_parts_spared, all_parts_written, low_bits, part_sent};
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
 
