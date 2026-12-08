@@ -86,6 +86,78 @@ fn build_entries_recorded(
     }
 }
 
+/// Rebuild the exact original probe order, without redundant per-probe bounds checks.
+/// The caller uses the same power-of-two capacity and retains the original fallback.
+fn rebuild_entries_fast(
+    entries: &mut Vec<[u64; 2]>,
+    cap: u32,
+    live: &[(u64, u64)],
+    named: &mut Vec<usize>,
+) {
+    if !cap.is_power_of_two() {
+        return build_entries_into(entries, cap, live, named);
+    }
+    let n = cap as usize;
+    entries.clear();
+    entries.resize(n, [0, 0]);
+    if entries.capacity() > n.max(MIN_CAP as usize).saturating_mul(4)
+        && entries.capacity() > SCRATCH_KEEP_MAX_SLOTS
+    {
+        entries.shrink_to(n.max(MIN_CAP as usize));
+    }
+    named.clear();
+    named.reserve(live.len());
+    let mask = n - 1;
+    let base = entries.as_mut_ptr();
+    for (i, &(key, host)) in live.iter().enumerate() {
+        if key == 0 { continue; }
+        let slot = (hash_u64(key) as usize) & mask;
+        // SAFETY: n is a nonzero power of two and every index is masked;
+        // the allocation remains fixed throughout this loop.
+        unsafe {
+            let first = base.add(slot);
+            if (*first)[0] == 0 {
+                first.write([key, host]);
+                named.push(i);
+                continue;
+            }
+            for step in 1..PROBES {
+                let entry = base.add((slot + step) & mask);
+                if (*entry)[0] == 0 {
+                    entry.write([key, host]);
+                    named.push(i);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fast_rebuild_preserves_all_slots_and_named_order() {
+    let mut entries = Vec::new();
+    let mut named = Vec::new();
+    for n in [0, 1, 63, 64, 65, 4096, 32768] {
+        for mode in 0..5 {
+            let live: Vec<_> = (0..n).map(|i| {
+                let k = match mode {
+                    0 => (i as u64 + 1) * 256,
+                    1 => 256,
+                    2 => if i % 7 == 0 { 0 } else { (i as u64 + 1) * 4096 },
+                    3 => ((n-i) as u64) << 32,
+                    _ => (i as u64).wrapping_mul(0x9e3779b97f4a7c15),
+                };
+                (k, i as u64 * 64)
+            }).collect();
+            let cap = table_cap(live.len());
+            let (want, indices) = table_entries(cap, &live);
+            rebuild_entries_fast(&mut entries, cap, &live, &mut named);
+            assert_eq!(entries, want);
+            assert_eq!(named, indices);
+        }
+    }
+}
+
 /// Allocates and builds a remap table (`cap` slots) plus inserted `live` indices.
 #[allow(dead_code)]
 pub(super) fn table_entries(cap: u32, live: &[(u64, u64)]) -> (Vec<[u64; 2]>, Vec<usize>) {
@@ -302,7 +374,7 @@ impl<P, R> TableCache<P, R> {
                     self.cooldown_edges=edges;
                 }
                 self.slot_cooldown-=1;
-                build_entries_into(&mut self.entries,cap,&self.scratch_live,&mut self.scratch_named);
+                rebuild_entries_fast(&mut self.entries,cap,&self.scratch_live,&mut self.scratch_named);
             } else if len<=SCRATCH_KEEP_MAX_SLOTS {
                 self.cooldown_edges=None;
                 self.scratch_slots.reserve(len);
@@ -310,7 +382,7 @@ impl<P, R> TableCache<P, R> {
                     |slot|self.scratch_slots.push(slot as u32));
             } else {
                 self.scratch_slots=Vec::new();
-                build_entries_into(&mut self.entries,cap,&self.scratch_live,&mut self.scratch_named);
+                rebuild_entries_fast(&mut self.entries,cap,&self.scratch_live,&mut self.scratch_named);
             }
         }
         let live_len = self.scratch_live.len();
