@@ -1,0 +1,45 @@
+name: Batch 4 texture readback qualification
+on:
+  push:
+    branches: ['dev/batch4-710-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib texture_readback_arena_production_exact -- --nocapture --test-threads=1 2>&1 | tee exact.log
+          grep -q 'DR14_TEXTURE_READBACK_PRODUCTION_EXACT readbacks=2 rows=8' exact.log
+          cargo test --locked --release -p victory-gpu --lib texture_readback_arena_exact_offsets -- --ignored --nocapture --test-threads=1 2>&1 | tee timing.log
+          grep -q 'BATCH4_READBACK_RESET_FALLBACK exact' timing.log
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PRC_READBACK_ARENA requests=(\d+) pair=(\d+) baseline_alloc_ns=(\d+) candidate_alloc_ns=(\d+) baseline_map_ns=(\d+) candidate_map_ns=(\d+)',open('timing.log').read())
+          bad=[]
+          for n in ('1','4','32'):
+              pairs=[list(map(int,r[2:])) for r in rows if r[0]==n]
+              assert len(pairs)==32
+              for label,i in [('alloc',0),('map',2)]:
+                  b=statistics.median(p[i] for p in pairs)
+                  c=statistics.median(p[i+1] for p in pairs)
+                  d=statistics.median(100*(p[i+1]/p[i]-1) for p in pairs)
+                  print(f'BATCH4_GATE n={n} {label} baseline_ns={b} candidate_ns={c} pct={d:.6f}',flush=True)
+                  if d>0: bad.append((n,label,d))
+          assert not bad,bad
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch4-710-evidence
+          path: |
+            exact.log
+            timing.log

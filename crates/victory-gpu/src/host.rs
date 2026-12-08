@@ -11118,6 +11118,24 @@ fn texture_readback_arena_exact_offsets() {
     assert_eq!(a.as_raw(),b.as_raw());
     assert_ne!(a.as_raw(),c.as_raw());
     println!("DR14_TEXTURE_READBACK_ARENA_EXACT allocations=2 requests=3 second_offset=512");
+    assert_eq!(texture_readback_offset(1,512,1),None);
+    assert_eq!(texture_readback_offset(u64::MAX,u64::MAX,1),None);
+    assert_eq!(texture_readback_offset(0,512,0),None);
+    let (large, off)=list.texture_readback(host,(4<<20)+512).unwrap();
+    assert_eq!(off,0);
+    assert!(unsafe{large.GetDesc().Width}>=(4<<20)+512);
+    assert_ne!(large.as_raw(),c.as_raw());
+    list.close();
+    host.execute(&[&list]);
+    list.reset();
+    assert!(list.deferred().backs.is_empty());
+    assert!(list.deferred().back_cursor.is_none());
+    let (fresh, off)=list.texture_readback(host,256).unwrap();
+    assert_eq!(off,0);
+    assert_ne!(fresh.as_raw(),a.as_raw());
+    assert_ne!(fresh.as_raw(),c.as_raw());
+    println!("BATCH4_READBACK_RESET_FALLBACK exact");
+
     for requests in [1usize, 4, 32] {
         for pair in 0..32 {
             let mut alloc_ns = [0u128; 2];
