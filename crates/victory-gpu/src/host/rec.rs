@@ -161,15 +161,30 @@ impl Rec {
         Ok(())
     }
 
-    pub(crate) fn submission_list(&self) -> Option<ID3D12CommandList> {
-        self.settle();
+    // None in the outer option denotes an intentionally omitted body.
+    // The inner option preserves the original interface-cast fallback.
+    #[inline]
+    pub(crate) fn submission_body(&self, omit_empty: bool, _legacy: bool)
+        -> (Option<Option<ID3D12CommandList>>, bool)
+    {
+        let state = self.state.load(Relaxed);
+        let empty = state == CLOSED_EMPTY;
+        if omit_empty && empty {
+            return (None, true);
+        }
+        if state & HELD != 0 { self.flush(); }
         #[cfg(test)]
-        if !super::DR18_OMIT_EMPTY.get() {
+        if _legacy {
             use windows::core::Interface;
-            return self.list.cast().ok();
+            return (Some(self.list.cast().ok()), empty);
         }
         let base: &ID3D12CommandList = &self.list;
-        Some(base.clone())
+        (Some(Some(base.clone())), empty)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submission_list(&self) -> Option<ID3D12CommandList> {
+        self.submission_body(false, !super::DR18_OMIT_EMPTY.get()).0.expect("retained body")
     }
 
     /// What is held goes to the list: the indirect execution, then the

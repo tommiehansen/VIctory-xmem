@@ -4846,20 +4846,15 @@ impl Host {
         #[cfg(test)]
         let inline = inline && DR18_OMIT_EMPTY.get();
         if inline && runs.len()==1 {
-            self.submit_inline_single(runs,parts,late)
+            // Keep the singleton frame to two slots and enter the shared
+            // submission directly, without another call boundary.
+            let mut storage=[const{std::mem::MaybeUninit::uninit()};2];
+            self.submit_with_storage(runs,parts,late,&mut storage)
         } else if inline {
             self.submit_inline_batch(runs,parts,late)
         } else {
             self.submit_with_storage(runs,parts,late,&mut [])
         }
-    }
-
-    // A singleton has at most one prelude and one body. No heap allocation.
-    #[inline(never)]
-    fn submit_inline_single<'a>(&'a self,runs:&[&HostList],parts:&[usize],late:bool)
-        -> Option<(std::sync::MutexGuard<'a,u64>,Sent)> {
-        let mut storage=[const{std::mem::MaybeUninit::uninit()};2];
-        self.submit_with_storage(runs,parts,late,&mut storage)
     }
 
     // Keep the 64-slot frame out of the singleton and heap paths.
@@ -4985,7 +4980,14 @@ impl Host {
         let mut pooled = Vec::new();
         let omit_empty = runs.len() > 1 && parts.is_empty();
         #[cfg(test)]
-        let omit_empty = omit_empty && DR18_OMIT_EMPTY.get();
+        let legacy_submit = !DR18_OMIT_EMPTY.get();
+        #[cfg(not(test))]
+        let legacy_submit = false;
+        #[cfg(test)]
+        let legacy_record = DR18_RECORD_LEGACY.get();
+        #[cfg(not(test))]
+        let legacy_record = false;
+        let omit_empty = omit_empty && !legacy_submit && !legacy_record;
         #[cfg(any(test, feature = "diagnostics"))]
         let (mut empty_bodies, mut omitted_bodies) = (0usize, 0usize);
         for (i, list) in runs.iter().enumerate() {
@@ -5003,16 +5005,12 @@ impl Host {
             if let Some(prelude) = list.prelude(self, &uploads, joint_before, &mut pooled) {
                 lists.push(Some(prelude));
             }
-            #[cfg(not(any(test, feature = "diagnostics")))]
-            let empty = omit_empty && list.list.closed_empty();
+            // One state read covers both empty proof and pending work.
+            let (body, _empty) = list.list.submission_body(omit_empty, legacy_submit);
             #[cfg(any(test, feature = "diagnostics"))]
-            let empty = list.list.closed_empty();
-            #[cfg(test)]
-            let empty = !DR18_RECORD_LEGACY.get() && empty;
-            #[cfg(any(test, feature = "diagnostics"))]
-            { empty_bodies += usize::from(empty); }
-            if !omit_empty || !empty {
-                lists.push(list.list.submission_list());
+            { empty_bodies += usize::from(_empty && !legacy_record); }
+            if let Some(body) = body {
+                lists.push(body);
             } else {
                 #[cfg(any(test, feature = "diagnostics"))]
                 { omitted_bodies += 1; }
@@ -5020,7 +5018,7 @@ impl Host {
         }
         // Preserve queue/fence boundary and every prelude for all-empty runs.
         if lists.is_empty() && let Some(first) = runs.first() {
-            lists.push(first.list.submission_list());
+            lists.push(first.list.submission_body(false, legacy_submit).0.expect("retained body"));
             #[cfg(any(test, feature = "diagnostics"))]
             { omitted_bodies = omitted_bodies.saturating_sub(1); }
         }

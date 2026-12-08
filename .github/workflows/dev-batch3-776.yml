@@ -1,7 +1,7 @@
 name: Batch 3 empty command list qualification
 on:
   push:
-    branches: ['dev/batch3-776-20261208']
+    branches: ['dev/batch3-776-fused-submit-20261208']
 permissions:
   contents: read
 jobs:
@@ -35,6 +35,28 @@ jobs:
               if pct>0: bad.append((case,pct))
           assert not bad,bad
           PY
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib batch3_empty_ -- --nocapture --test-threads=1 2>&1 | tee confirm.log
+          test "$(grep -c 'BATCH3_EMPTY_SINGLE .*oracle=exact' confirm.log)" -eq 128
+          test "$(grep -c 'BATCH3_EMPTY_HELD .*oracle=exact' confirm.log)" -eq 4
+          python - <<'PY'
+          import json,re,statistics
+          rows=re.findall(r'BATCH3_EMPTY_SINGLE active=(true|false) block=(\d+) order=(\[[^]]+\]) ns=(\[[^]]+\]) aa=(\[[^]]+\]) oracle=exact',open('confirm.log').read())
+          for active in ('true','false'):
+              vals=[]
+              for kind,block,order,ns,aa in rows:
+                  if kind!=active: continue
+                  order=json.loads(order);ns=json.loads(ns);aa=json.loads(aa)
+                  b=statistics.median(v for o,v in zip(order,ns) if not o)
+                  c=statistics.median(v for o,v in zip(order,ns) if o)
+                  vals.append(100*(c/b-1))
+              assert len(vals)==64
+              pct=statistics.median(vals)
+              print(f'BATCH3_SINGLE_STRICT active={active} pct={pct:.6f}',flush=True)
+              assert pct<=0, (active,pct)
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -42,6 +64,7 @@ jobs:
           path: |
             exact.log
             record.log
+            confirm.log
   independent:
     runs-on: windows-latest
     timeout-minutes: 60

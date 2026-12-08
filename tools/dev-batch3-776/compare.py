@@ -37,7 +37,7 @@ def measure(arm):
 
 measure("baseline");measure("candidate")
 gates={case:[] for case in ("single","active","mixed","empty")}
-for block in range(8):
+for block in range(16):
     arms=["baseline","candidate","candidate","baseline"] if block%2==0 else ["candidate","baseline","baseline","candidate"]
     measured=[]
     for slot,arm in enumerate(arms):
@@ -55,7 +55,7 @@ for block in range(8):
     for slot in range(2):
         print("DR27_EMPTY_AA",json.dumps(dict(block=block,slot=slot,values=measure("baseline"))),flush=True)
 
-assert all(len(p)==16 for p in gates.values())
+assert all(len(p)==32 for p in gates.values())
 medians={case:statistics.median(p) for case,p in gates.items()}
 print("DR28_EMPTY_STRICT_GATES",json.dumps(medians),flush=True)
 assert all(p<=0 for p in medians.values()),medians
