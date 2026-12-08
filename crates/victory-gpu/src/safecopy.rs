@@ -593,9 +593,13 @@ fn inplace_parallel(bytes:&mut[u8],src:usize,dirty:Option<&[u16]>,masks:&mut[u16
             // mask slot per group. wide_each joins before the borrowed
             // journal, snapshot or result mask can be observed or freed.
             let index=at/(64<<10);
-            let selected=dirty.map_or(((1u32<<pages)-1) as u16,
-                |p|unsafe{(p as *const u16).add(index).read()});
-            let mask=unsafe{inplace_group((dst+at) as *mut u8,src+at,selected)};
+            let mask=if let Some(p)=dirty{
+                let selected=unsafe{(p as *const u16).add(index).read()};
+                unsafe{inplace_group((dst+at) as *mut u8,src+at,selected)}
+            }else{
+                let mask=unsafe{victory_event_inplace((dst+at) as *mut u8,(src+at) as *const u8,pages)};
+                (mask>>63==0).then_some(mask as u16)
+            };
             let Some(mask)=mask else{
                 failure.store(true,Ordering::Relaxed);
                 break;
