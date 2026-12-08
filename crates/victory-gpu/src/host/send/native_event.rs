@@ -135,6 +135,7 @@ enum BatchData {
     One(Single),
     Ordered(VecDeque<(u64, Single)>, u64),
     Many(Vec<Single>, Vec<(usize, usize, usize, usize)>),
+    Title(Memory, ID3D12Resource, Vec<(usize,usize)>, u64),
 }
 
 impl Replica {
@@ -286,32 +287,51 @@ fn resolve_ranges(writes: &[Single]) -> Vec<(usize, usize, usize, usize)> {
     map.into_iter().map(|(a, (b, source, offset))| (a, b, source, offset)).collect()
 }
 
-// Only one authoritative dirty range. Preserve the upstream scatter
-// fallback for all other shapes and any failed proof/allocation. This
-// is the same CPU-side source contract as send::take, not a new
-// guest-address read or GPU-owned byte write.
+// Only the authoritative, sorted dirty ranges of one canonical shadow.
+// The actual allocation and original dirty plan transfer into the flight.
+// No per-range Arc/COM clone, extra plan allocation or scatter conversion.
 pub(in crate::host) fn snapshot_shadow(
-    host: &Host, dirty: &[(Arc<Shadow>, Vec<(usize, usize)>)],
+    host: &Host, dirty: &mut [(Arc<Shadow>, Vec<(usize, usize)>)],
 ) -> Option<Batch> {
     if !crate::semantic_title::native_enabled() { return None; }
     let [(shadow, ranges)] = dirty else { return None; };
-    let [(at, end)] = ranges.as_slice() else { return None; };
-    let len = end.checked_sub(*at)?;
-    // Bound a single staged upload to the already qualified direct path.
-    if len == 0 || len > 256 << 10 || !shadow.native_upload_range(*at, *end) {
+    if ranges.is_empty() || ranges.len() > crate::semantic_title::MAX_NATIVE_RANGES {
         return None;
     }
     let began = crate::clock::Instant::now();
-    let mut arena = Arena::new(host, len)?;
-    // SAFETY: identical source and submitting-thread ownership contract
-    // as send::take: the dirty range lies inside the CPU-side mapping,
-    // refreshed before card_before under the submission lock.
-    let bytes = unsafe { std::slice::from_raw_parts(shadow.card_data().add(*at), len) };
-    let capture = arena.capture(bytes)?;
-    let single = Single::new(capture, shadow.buffer.clone(), shadow.width() as usize, &[], *at, false)?;
-    arena.finish();
+    if !shadow.native_upload_ranges(ranges) { return None; }
+    let mut total = 0usize;
+    let mut bytes = 0usize;
+    for &(a,b) in ranges.iter() {
+        let n = b.checked_sub(a)?;
+        bytes = bytes.checked_add(n)?;
+        total = total.checked_add(n.checked_add(15)? & !15)?;
+    }
+    if total == 0 || total > 256 << 10 { return None; }
+    let memory = memory(host, total as u64)?;
+    // SAFETY: exact same refreshed CPU-side source contract as send::take.
+    // The dirty plan is still intact and no GPU copy is recorded until
+    // all data has been copied and the producer cut confirmed again.
+    let mut offset = 0usize;
+    for &(a,b) in ranges.iter() {
+        let n = b-a;
+        unsafe {
+            std::ptr::copy_nonoverlapping(shadow.card_data().add(a),
+                (memory.data as *mut u8).add(offset),n);
+        }
+        offset += (n+15)&!15;
+    }
+    #[cfg(target_arch="x86_64")]
+    unsafe { std::arch::x86_64::_mm_sfence(); }
+    #[cfg(not(target_arch="x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if !crate::semantic_title::confirm_native(shadow.span().0 as usize,ranges) {
+        give_back(memory);
+        return None;
+    }
+    let ranges = std::mem::take(ranges);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Batch(BatchData::One(single)))
+    Some(Batch(BatchData::Title(memory,shadow.buffer.clone(),ranges,bytes as u64)))
 }
 
 impl Batch {
@@ -320,6 +340,7 @@ impl Batch {
             BatchData::One(write) => &write.destination,
             BatchData::Ordered(writes, _) => &writes.front().expect("nonempty ordered batch").1.destination,
             BatchData::Many(writes, _) => &writes[0].destination,
+            BatchData::Title(_,destination,_,_) => destination,
         }
     }
 
@@ -328,6 +349,14 @@ impl Batch {
             BatchData::One(write) => (write.capture.len as u64, 1),
             BatchData::Ordered(writes, bytes) => (*bytes, writes.len() as u64),
             BatchData::Many(_, ranges) => (ranges.iter().map(|(a, b, _, _)| (b - a) as u64).sum(), ranges.len() as u64),
+            BatchData::Title(_,_,ranges,bytes) => (*bytes,ranges.len() as u64),
+        }
+    }
+
+    pub(in crate::host) fn title_ranges(&self) -> Option<&[(usize,usize)]> {
+        match &self.0 {
+            BatchData::Title(_,_,ranges,_) => Some(ranges),
+            _ => None,
         }
     }
 
@@ -337,6 +366,15 @@ impl Batch {
             BatchData::One(write) => unsafe { write.record(list); },
             BatchData::Ordered(writes, _) => {
                 for (_, write) in writes { unsafe { write.record(list); } }
+            }
+            BatchData::Title(memory,destination,ranges,_) => {
+                let mut offset = 0usize;
+                for &(a,b) in ranges {
+                    let n=b-a;
+                    unsafe { list.CopyBufferRegion(destination,a as u64,
+                        &memory.buffer,offset as u64,n as u64); }
+                    offset += (n+15)&!15;
+                }
             }
             BatchData::Many(writes, ranges) => {
                 for &(a, b, i, offset) in ranges {
@@ -357,6 +395,7 @@ impl Batch {
             BatchData::Many(writes, _) => {
                 for write in writes { unsafe { write.finish(); } }
             }
+            BatchData::Title(memory,_,_,_) => give_back(memory),
         }
     }
 }
