@@ -1392,3 +1392,31 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod directory_tests {
+    use super::*;
+    #[test]
+    fn bounded_directory_migrates_without_losing_aliases() {
+        let mut shard=Shard::new();
+        shard.insert((7<<BAND_SHIFT,1u32,true),1u64);
+        let mut bands=Bands::new(7,shard);
+        for b in [8,100,2054] {
+            let k=(b<<BAND_SHIFT,1,true);
+            assert_eq!(bands.insert_value(b,k,b),None);
+            assert_eq!(bands.get(&b).unwrap().map.get(&k),Some(&b));
+        }
+        assert!(matches!(bands,Bands::Direct{..}));
+        let key=(2055<<BAND_SHIFT,2,false);
+        bands.insert_value(2055,key,99);
+        assert!(matches!(bands,Bands::Sparse(_)));
+        assert_eq!(bands.len(),5);
+        assert_eq!(bands.remove_value(2055,&key),Some(99));
+        assert_eq!(bands.len(),4);
+        let mut removed=Vec::new();
+        assert_eq!(bands.invalidate_band(100,&Spans::One((100<<BAND_SHIFT,101<<BAND_SHIFT)),&mut |a,v,_|removed.push((a,*v))),1);
+        assert_eq!(removed,vec![(100<<BAND_SHIFT,100)]);
+        assert_eq!(bands.len(),3);
+        assert!(bands.get(&100).is_none());
+    }
+}
