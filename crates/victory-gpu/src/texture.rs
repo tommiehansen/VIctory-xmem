@@ -109,6 +109,8 @@ struct Last {
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
     levels: Vec<Level>,
+    /// Valid mip floor at the last successful per-level refresh.
+    level_valid: Option<u32>,
 }
 
 enum Levels {
@@ -122,6 +124,8 @@ struct Level {
     hash: Option<Digest>,
     checked: u64,
     blind: bool,
+    /// All bytes of the version represented by `hash` were zero.
+    blank: bool,
 }
 
 pub(crate) fn version_counts() -> [u64; 4] {
@@ -1862,6 +1866,35 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     list.ran(crate::waits::COPIES);
 }
 
+/// Derive visibility only from successfully read or version-validated mips.
+fn level_valid_first(
+    layout: &victory_formats::texture::Layout,
+    first: u32,
+    levels: &[Level],
+    partly_first: u32,
+) -> u32 {
+    let floor = partly_first.max(first);
+    if layout.thick
+        || levels.len() < 2
+        || !levels[0].blank
+        || levels.iter().all(|level| level.blank)
+    {
+        return floor;
+    }
+    let limit = layout.first_tail_mip.min(layout.desc.mips - 1);
+    let mut valid = first;
+    while valid < limit {
+        let Some(level) = levels.get((valid - first) as usize) else {
+            break;
+        };
+        if !level.blank || layout.mips[valid as usize].tail.is_some() {
+            break;
+        }
+        valid += 1;
+    }
+    floor.max(valid)
+}
+
 impl Staging {
     fn refresh_levels(
         &self,
@@ -1904,6 +1937,9 @@ impl Staging {
                 return Levels::Whole;
             };
             *dst = (lo, hi, version, sealed);
+        }
+        if last.levels.len() != self.footprints.len() {
+            last.level_valid = None;
         }
         last.levels.resize(self.footprints.len(), Level::default());
         let mut dirty = 0u32;
@@ -1948,23 +1984,10 @@ impl Staging {
                     bytes += hi - lo;
                     cached = Some((lo, hi));
                 }
-                let hash = digest(&tiled[lo..hi]);
+                // The digest already computes zero status. Never inspect a
+                // different mip's scratch range before it has been read.
+                let (hash, blank) = digest_and_zero(&tiled[lo..hi]);
                 if level.hash != Some(hash) {
-                    // Skip uploading an all-zero sharpest non-tail mip when
-                    // coarser mips already hold data (newly committed zero pages
-                    // waiting for DirectStorage / CPU streaming).
-                    if i == 0
-                        && self.footprints.len() > 1
-                        && self.layout.mips[self.first as usize].tail.is_none()
-                        && all_zero(&tiled[lo..hi])
-                        && parts[1..self.footprints.len()]
-                            .iter()
-                            .any(|&(plo, phi, _, _)| phi > plo && !all_zero(&tiled[plo..phi]))
-                    {
-                        SHARP_MIP_ZERO_CLAMPED.fetch_add(1, Relaxed);
-                        level.hash = None;
-                        continue;
-                    }
                     if same {
                         level.blind = true;
                         VERSION_COUNTS[2].fetch_add(1, Relaxed);
@@ -1976,6 +1999,7 @@ impl Staging {
                     level.hash = Some(hash);
                     dirty |= 1 << i;
                 }
+                level.blank = blank;
                 level.version = if sealed { version } else { 0 };
                 level.checked = frame;
             }
@@ -1984,9 +2008,30 @@ impl Staging {
             crate::watch::note_coming_deferred();
             last.asked = 0;
             last.levels.clear();
+            last.level_valid = None;
             crate::descriptor::host::remapped(start, self.read);
             return Levels::Done(0);
         }
+        if last.levels.iter().any(|level| level.hash.is_none()) {
+            // No partially initialized staging may be exposed by first upload.
+            return Levels::Whole;
+        }
+        let partly = self.partly_first.load(std::sync::atomic::Ordering::Acquire);
+        let valid = level_valid_first(&self.layout, self.first, &last.levels, partly);
+        if valid > partly.max(self.first) {
+            SHARP_MIP_ZERO_CLAMPED.fetch_add(1, Relaxed);
+        }
+        if let Some(previous_valid) = last.level_valid {
+            // Staging contains all mip bytes, but a prior submission may
+            // have left the sharper ones out. Include newly visible mips.
+            if valid < previous_valid {
+                for mip in valid..previous_valid.min(self.first + self.footprints.len() as u32) {
+                    dirty |= 1 << (mip - self.first);
+                }
+            }
+        }
+        last.level_valid = Some(valid);
+        self.valid_first.store(valid, std::sync::atomic::Ordering::Release);
         last.hash = if self.footprints.len() == 1 && parts[0].0 == 0 && parts[0].1 == self.read {
             last.levels[0].hash
         } else {
