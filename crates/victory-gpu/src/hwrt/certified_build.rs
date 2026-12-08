@@ -126,26 +126,84 @@ mod tests {
     }
     #[test]
     fn overwritten_before_observation() {
-        let ops = [op(&[], &[r(0, 100)]), op(&[], &[r(0, 40)]), op(&[], &[r(40, 100)])];
+        let (a, b, c) = ([r(0, 100)], [r(0, 40)], [r(40, 100)]);
+        let ops = [op(&[], &a), op(&[], &b), op(&[], &c)];
         assert_eq!(dead_writes(&ops), [true, false, false]);
     }
     #[test]
     fn read_or_unknown_keeps_old_generation() {
-        let ops = [op(&[], &[r(0, 100)]), op(&[r(20, 30)], &[r(200, 300)]), op(&[], &[r(0, 100)])];
+        let (a, reads, b) = ([r(0, 100)], [r(20, 30)], [r(200, 300)]);
+        let ops = [op(&[], &a), op(&reads, &b), op(&[], &a)];
         assert_eq!(dead_writes(&ops), [false, false, false]);
         let unknown = Operation { complete: false, ..op(&[], &[]) };
         assert_eq!(dead_writes(&[op(&[], &[r(0, 100)]), unknown, op(&[], &[r(0, 100)])]), [false, false, false]);
     }
     #[test]
     fn observable_size_and_partial_overwrite_are_not_dead() {
-        let size = Operation { side_effect_free: false, ..op(&[], &[r(0, 100)]) };
+        let a = [r(0, 100)];
+        let size = Operation { side_effect_free: false, ..op(&[], &a) };
         assert_eq!(dead_writes(&[size, op(&[], &[r(0, 100)])]), [false, false]);
         assert_eq!(dead_writes(&[op(&[], &[r(0, 100)]), op(&[], &[r(0, 99)])]), [false, false]);
     }
     #[test]
     fn dead_reader_does_not_make_previous_live() {
-        let ops = [op(&[], &[r(0, 10)]), op(&[r(0, 10)], &[r(20, 30)]), op(&[], &[r(0, 10), r(20, 30)])];
+        let (a, b, c) = ([r(0, 10)], [r(20, 30)], [r(0, 10), r(20, 30)]);
+        let ops = [op(&[], &a), op(&a, &b), op(&[], &c)];
         assert_eq!(dead_writes(&ops), [true, true, false]);
+    }
+
+    // Independent byte-level interpreter: compare all surviving reads and
+    // external observations, plus final contents, against the unpruned stream.
+    #[test]
+    fn random_streams_match_byte_oracle() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        fn simulate(ops: &[Operation<'_>], dead: &[bool]) -> ([u8; 32], Vec<(usize, Vec<u8>)>) {
+            let mut mem = [0u8; 32];
+            let mut observations = Vec::new();
+            for (i, op) in ops.iter().enumerate() {
+                if dead[i] { continue; }
+                if !op.complete {
+                    observations.push((i, mem.to_vec()));
+                }
+                let reads: Vec<_> = op.reads.iter()
+                    .flat_map(|r| mem[r.lo as usize..r.hi as usize].iter().copied())
+                    .collect();
+                if !op.side_effect_free { observations.push((i, reads.clone())); }
+                let value = reads.iter().fold(i as u8, |a, b| a.wrapping_mul(31).wrapping_add(*b));
+                for r in op.writes {
+                    mem[r.lo as usize..r.hi as usize].fill(value);
+                }
+            }
+            (mem, observations)
+        }
+        let mut eliminated = 0;
+        for _ in 0..8192 {
+            let mut storage = Vec::new();
+            for _ in 0..32 {
+                let mut ranges = |n: usize| {
+                    (0..n).map(|_| {
+                        let lo = next() % 32;
+                        r(lo, lo + 1 + next() % (32 - lo))
+                    }).collect::<Vec<_>>()
+                };
+                let reads = ranges(1);
+                let writes = ranges(2);
+                storage.push((reads, writes, next() % 7 != 0, next() % 5 != 0));
+            }
+            let ops: Vec<_> = storage.iter().map(|(reads, writes, complete, side_effect_free)| Operation {
+                reads, writes, complete: *complete, side_effect_free: *side_effect_free,
+            }).collect();
+            let dead = dead_writes(&ops);
+            eliminated += dead.iter().filter(|&&b| b).count();
+            assert_eq!(simulate(&ops, &dead), simulate(&ops, &vec![false; ops.len()]));
+        }
+        assert!(eliminated > 0);
     }
     #[test]
     fn reuse_requires_every_generation_and_obligation() {
