@@ -1215,7 +1215,7 @@ pub(crate) fn plan_aliases(ranges: &[(u64, u64, u64)]) -> Box<dyn FnOnce() -> bo
                 at += 1;
             }
             let _changing = victory_gpu::title_memory_remapping();
-            ok &= victory_gpu::hwrt::freed_gathered(|| bind::apply(&mut physical, ops));
+            ok &= bind::apply(&mut physical, ops);
         }
         ok
     })
