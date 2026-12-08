@@ -1,9 +1,9 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "cad7816b3b59a0384f4d52e27651b2ad04e09a7a",
-  "candidate": "0ef551b24e1a413edb9437ce14f26f1712b71fe9",
+  "candidate": "fba5a680b2d1ee1c72c10373b56ced7e68a5c779",
   "inputs": {
-    "job/windows.ps1": "aa348dbe94572ba682c4aae8433d33a36453516c",
+    "job/windows.ps1": "738d4e6d22834628be3dbbf87ad7ed0176c0b84c",
     "job/b9-whole-inject.py": "126fae9b352ae0a25edea1954d12fd57d5574af3",
     "job/b9-whole-compare.py": "a50d1cf0e054c3190a4aa27fcf44eb57b2af3219"
   }
