@@ -4956,7 +4956,7 @@ fn legacy_helped(program: &Program) -> Result<HashSet<usize>, ShaderError> {
         }
         for words in [
             vec![0xBF81_0000u32],
-            vec![0xBF06_0100u32,0xBF85_0002,0xBE82_0380,0xBF82_0001,0xBE82_0381,0xBF81_0000],
+            vec![0xBE92_037Eu32,0x7C28_04F2,0x8A12_7E12,0xBF84_0004,0xBE94_0912,0x7E0E_0280,0xBF81_0000,0xBEFE_0312,0xBF81_0000],
         ] {
             let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
             let p = crate::ir::build(&bytes,false,256).unwrap();
