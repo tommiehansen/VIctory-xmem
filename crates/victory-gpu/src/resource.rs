@@ -1185,6 +1185,8 @@ pub(crate) struct HostTexture {
     pub(crate) base: u32,
     /// Tells host copies apart that one texture had one after the other.
     pub(crate) serial: u64,
+    /// Independently committed allocation; never pooled or reserved.
+    pub(crate) independently_committed: bool,
     /// Made in place of one with fewer levels: the slots that show that one
     /// are made again once this one was filled whole.
     pub(crate) grown: std::sync::atomic::AtomicBool,
@@ -2165,7 +2167,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
                 &r.host.castable,
             ),
         };
-        let Some((texture, castable_r9g9b9e5, casts, override_state)) = texture else {
+        let Some((texture, castable_r9g9b9e5, casts, override_state, independently_committed)) = texture else {
             if fit.is_none() {
                 r.host.refused.store(true, Relaxed);
             }
@@ -2187,6 +2189,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
         });
         let mut host = HostTexture::new(texture, state);
+        host.independently_committed = independently_committed;
         host.castable_r9g9b9e5 = castable_r9g9b9e5;
         host.casts = casts;
         host.base = base;
@@ -4276,6 +4279,27 @@ impl HostTexture {
         self.flags
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_committed_copy(
+        desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC,
+        state: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES,
+    ) -> std::sync::Arc<Self> {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().expect("selected D3D12 device");
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask: 1, VisibleNodeMask: 1,
+            ..Default::default()
+        };
+        let mut texture: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut texture).unwrap();
+        }
+        let mut copy = Self::new(texture.unwrap(), state.0 as u32);
+        copy.independently_committed = true;
+        std::sync::Arc::new(copy)
+    }
+
+
     pub(crate) fn is_title_filled(&self) -> bool {
         self.filled
     }
@@ -4326,6 +4350,7 @@ impl HostTexture {
             uploaded: UploadedMips::new(),
             flags,
             gpu_written: crate::texture::GpuWritten::of(&desc),
+            independently_committed: false,
             castable_r9g9b9e5: false,
             casts: Vec::new(),
             piece,
@@ -4516,6 +4541,7 @@ fn host_texture_in(
     bool,
     Vec<u32>,
     Option<u32>,
+    bool,
 )> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -4595,7 +4621,7 @@ fn host_texture_in(
                 d.width, d.height, d.format, d.flags
             )
         });
-        return Some((t, false, Vec::new(), None));
+        return Some((t, false, Vec::new(), None, false));
     }
     if !grow {
         return None;
@@ -4755,7 +4781,7 @@ fn host_texture_in(
             )
         });
     }
-    texture.map(|t| (t, castable_r9g9b9e5, applied_casts, override_state))
+    texture.map(|t| (t, castable_r9g9b9e5, applied_casts, override_state, !reserved && made.is_ok()))
 }
 
 /// A texture's console memory and description; `None` for buffers.
@@ -7724,9 +7750,10 @@ float4 lit() : SV_Target { return 1.0; }
                 flags,
             };
             assert!(can_cast_r9g9b9e5(&desc));
-            let (texture, castable, _casts, override_state) =
+            let (texture, castable, _casts, override_state, independently_committed) =
                 host_texture_in(&desc, 0, std::ptr::null(), false, true, true, &[])
                     .expect("castable R32_UINT texture");
+            assert!(independently_committed);
             assert!(castable, "expected CreateCommittedResource3 castable path for flags={flags}");
             assert_eq!(override_state, Some(0));
             let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
