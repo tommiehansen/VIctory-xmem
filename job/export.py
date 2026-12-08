@@ -3,7 +3,7 @@ root=pathlib.Path(os.environ['RUNNER_TEMP'])/'batch12-barrier-source'
 payload=pathlib.Path(os.environ['CI_ARTIFACT_DIR'])
 root.mkdir()
 env=dict(os.environ,VICTORY_D3D12_WARP='1',VICTORY_WARP='1',VICTORY_D3D12_DEBUG='1',CARGO_INCREMENTAL='0',CARGO_TARGET_DIR=str(root/'target'))
-pin='4c4275f5a394ebf6828d7f4bef02b28d7eabc73f'
+pin='9a2b72cf8fdb679df840bc3f3d23565faeae65d8'
 tree=root/'candidate';tree.mkdir()
 def git(*args):return subprocess.check_output(['git','-C',str(tree),*args],text=True).strip()
 def save(p,s):p.write_text(s,encoding='utf-8',newline='\n')
