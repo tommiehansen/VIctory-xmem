@@ -2,7 +2,7 @@ import os,pathlib,subprocess,json,hashlib,shutil,re
 root=pathlib.Path(os.environ['RUNNER_TEMP'])/'batch16-readback-arena-source'
 payload=pathlib.Path(os.environ['CI_ARTIFACT_DIR'])
 root.mkdir()
-for arm,pin,blob in [('A','f0e71590bf19688f0a4ffbd6355eaf9187b0d843','0441342db2ad486142019396a2feb48030d6be3b'),('B','f0d744391edcea47a8d6c5456c17630eb0e44a43','841d7105ccb2300099329183e5fc653b13aacac4')]:
+for arm,pin,blob in [('A','f0e71590bf19688f0a4ffbd6355eaf9187b0d843','0441342db2ad486142019396a2feb48030d6be3b'),('B','b0a6c74a428e5607bb8526d0b07a56f50f21782c','20ea4b6bfe3454ecfda08ae767024d42a62f25c4')]:
     env=dict(os.environ,CARGO_INCREMENTAL='0',CARGO_TARGET_DIR=str(root/('target-'+arm)),VICTORY_D3D12_WARP='1',VICTORY_WARP='1',VICTORY_D3D12_DEBUG='1')
     tree=root/arm;tree.mkdir()
     def git(*args):return subprocess.check_output(['git','-C',str(tree),*args],text=True).strip()
@@ -33,6 +33,17 @@ for arm,pin,blob in [('A','f0e71590bf19688f0a4ffbd6355eaf9187b0d843','0441342db2
         v,k,n,i,b,bytes_=map(int,(v,k,n,i,b,bytes_))
         size=(256,256,768,2560,8192)[k]
         fit=(65536-size)//((size+511)//512*512)+1
-        assert bytes_==size*n and b==(3+max(0,n-2-fit) if arm=='B' and size<=4096 and n>2 else n)
+        assert bytes_==size*n and b==(3+max(0,n-129) if arm=='B' and size==256 and n>2 else n)
     save(payload/(arm+'.warp.log'),p.stdout)
     save(payload/(arm+'.source.txt'),pin+'\n'+blob+'\n'+hashlib.sha256(dest.read_bytes()).hexdigest()+'\n')
+    if arm=='B':
+        assert git('hash-object','crates/victory-gpu/src/resource.rs')=='fde7113665789658255b0973930772570a63ed65'
+        small='resource::tests::batch16_title_small_texture_readback_exact'
+        assert small+': test' in listed,listed
+        p=subprocess.run([str(dest),small,'--ignored','--exact','--nocapture','--test-threads=1'],cwd=tree,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=300)
+        print(p.stdout,flush=True);p.check_returncode()
+        assert 'test result: ok. 1 passed; 0 failed; 0 ignored;' in p.stdout
+        rows=re.findall(r'BATCH16_TITLE_SMALL_TEXTURE_EXACT variant=(\d+) regions=(\d+) bytes=(\d+)',p.stdout)
+        assert len(rows)==12 and {x[:2] for x in rows}=={(str(v),str(n)) for v in (0,1) for n in (1,2,8,32,128,160)}
+        assert all(int(x[2])==163840 for x in rows)
+        save(payload/'B.small.warp.log',p.stdout)
