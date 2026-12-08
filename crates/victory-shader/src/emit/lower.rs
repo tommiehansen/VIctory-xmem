@@ -3622,6 +3622,8 @@ impl<'a> Lower<'a> {
         }
         self.find_coherent();
         let order = crate::ir::reverse_postorder(&p.blocks);
+        #[cfg(test)]
+        super::counted::note_algorithms(p, &order);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
