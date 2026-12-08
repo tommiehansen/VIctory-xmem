@@ -1,10 +1,11 @@
-name: SGM - streaming immutable mapped capture qualification
+name: SGM - watched dense streaming tail qualification
 on:
   push:
     branches:
-      - 'dev/dr15-deferred-mapped-diff-20261208'
+      - 'dev/dr15-watched-stream-tail-20261208'
 permissions:
   contents: read
+  actions: read
 jobs:
   capture:
     runs-on: windows-latest
@@ -14,6 +15,51 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
+      - name: Check shared Windows dependency cache
+        id: compiler_cache
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python validation/sgm-windows-compiler-cache.py plan
+      - name: Restore compiled dependencies
+        if: steps.compiler_cache.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.restore_path }}
+          run-id: ${{ steps.compiler_cache.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Start verified compiler object cache
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python validation/sgm-windows-compiler-cache.py start
+      - name: Exact watched streaming tail history
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_watched_stream_tail_exact -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-watch-history.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-watch-history.log -Pattern 'DR15_WATCH_STREAM_TAIL_EXACT boundaries=7 faults=2 dense=1' -Quiet)) { exit 1 }
+      - name: Record compiler cache hits
+        id: compiler_snapshot
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python validation/sgm-windows-compiler-cache.py finish
+      - name: Disable compiler wrapper before timing
+        shell: pwsh
+        run: |
+          "RUSTC_WRAPPER=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Publish compiled dependency snapshot
+        if: steps.compiler_snapshot.outputs.publish == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.snapshot_path }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          include-hidden-files: true
       - name: Exact mapped streaming copy and fault recovery
         shell: pwsh
         run: |
@@ -72,6 +118,7 @@ jobs:
               $marker = if ($blocks[$i] -eq '1') { 'enabled=1 asks=48 compared=147456 exact=1' } else { 'enabled=0 asks=0 compared=0 exact=1' }
               if (-not (Select-String -Path $log -Pattern "DR15_WATCHED_HEAP_ACTIVATION $marker" -Quiet)) { exit 1 }
               if ($blocks[$i] -eq '1' -and -not (Select-String -Path $log -Pattern 'DR15_WATCH_FULL_STREAK_HEAP_EXACT asks=48 compared=150994944' -Quiet)) { exit 1 }
+              if ($blocks[$i] -eq '1' -and -not (Select-String -Path $log -Pattern 'DR15_WATCH_STREAM_HEAP_EXACT compared=150994944' -Quiet)) { exit 1 }
             }
           } finally {
             Remove-Item Env:DR15_WATCHED_HEAP -ErrorAction SilentlyContinue
@@ -93,3 +140,4 @@ jobs:
             dr15-*.log
             dr15-*.md
             dr15-watched-warp/
+            windows-output/compiler-cache-report.json

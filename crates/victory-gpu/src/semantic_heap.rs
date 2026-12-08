@@ -725,7 +725,7 @@ impl DedupTicket {
             let masks=if let Some((_,dirty))=watched{
                 crate::safecopy::compare_event_inplace_watched(&mut bytes,self.span.start(),&dirty)?
             }else{
-                crate::safecopy::compare_event_inplace(&mut bytes,self.span.start())?
+                crate::safecopy::compare_event_inplace_mode(&mut bytes,self.span.start(),self.watch_cut.is_some() && self.watch_dense_streak>=2)?
             };
             // Count actual changed pages during run construction. A
             // coalesced upload can bridge clean gaps and overstate density.

@@ -758,6 +758,7 @@ fn dr15_heap_dedup_warp_exact(){
     let inplace_before=crate::safecopy::INPLACE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let deferred_before=crate::semantic_heap::DEFERRED_COMPARE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let dense_asks_before=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
+    let stream_before=crate::safecopy::WATCH_STREAM_COMPARED.load(std::sync::atomic::Ordering::Relaxed);
     let parallel_before=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let serial_before=send::SERIAL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let cached_before=send::CACHED_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
@@ -799,6 +800,9 @@ fn dr15_heap_dedup_warp_exact(){
             if watched{
                 let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-dense_asks_before;
                 assert_eq!(asks,48,"alternating full and half updates retain exact journal selection");
+                let stream=crate::safecopy::WATCH_STREAM_COMPARED.load(std::sync::atomic::Ordering::Relaxed)-stream_before;
+                assert_eq!(stream,compared,"every dense selected byte uses the aligned streamed tail leaf");
+                println!("DR15_WATCH_STREAM_HEAP_EXACT compared={stream}");
                 println!("DR15_WATCH_FULL_STREAK_HEAP_EXACT asks={asks} compared={inplace}");
             }
         }

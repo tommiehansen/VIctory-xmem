@@ -379,6 +379,100 @@ std::arch::global_asm!(
     "mov rax, 0x8000000000000000",
     "vzeroupper",
     "ret",
+    // Dense watched captures already own the old snapshot. Cache the
+    // first mismatching group, then stream the remaining exact page.
+    // 64-byte alignment is checked by the Rust caller; fault exits fence.
+    ".globl victory_event_inplace_stream",
+    ".globl victory_event_inplace_stream_at",
+    ".globl victory_event_inplace_stream_after",
+    ".globl victory_event_inplace_stream_failed",
+    "victory_event_inplace_stream:",
+    "xor r10d, r10d",
+    "xor r11d, r11d",
+    ".Ldr15_ips_page:",
+    "mov eax, 32",
+    ".Ldr15_ips_scan:",
+    "victory_event_inplace_stream_at:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vpxor ymm4, ymm0, ymmword ptr [rcx]",
+    "vpxor ymm5, ymm1, ymmword ptr [rcx + 32]",
+    "vpor ymm4, ymm4, ymm5",
+    "vpxor ymm5, ymm2, ymmword ptr [rcx + 64]",
+    "vpor ymm4, ymm4, ymm5",
+    "vpxor ymm5, ymm3, ymmword ptr [rcx + 96]",
+    "vpor ymm4, ymm4, ymm5",
+    "vptest ymm4, ymm4",
+    "jnz .Ldr15_ips_changed",
+    "add rcx, 128",
+    "add rdx, 128",
+    "dec eax",
+    "jnz .Ldr15_ips_scan",
+    "jmp .Ldr15_ips_next",
+    ".Ldr15_ips_changed:",
+    "bts r10, r11",
+    "vmovdqu ymmword ptr [rcx], ymm0",
+    "vmovdqu ymmword ptr [rcx + 32], ymm1",
+    "vmovdqu ymmword ptr [rcx + 64], ymm2",
+    "vmovdqu ymmword ptr [rcx + 96], ymm3",
+    "add rcx, 128",
+    "add rdx, 128",
+    "dec eax",
+    "jz .Ldr15_ips_next",
+    // The remaining page is already known changed. Peel one 128-byte
+    // group for odd counts, then copy 256 bytes per branch. No read or
+    // write may cross this page or the fault-recovery instruction range.
+    "test eax, 1",
+    "jz .Ldr15_ips_tail_wide",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "add rcx, 128",
+    "add rdx, 128",
+    "dec eax",
+    "jz .Ldr15_ips_next",
+    ".Ldr15_ips_tail_wide:",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovntdq ymmword ptr [rcx], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "vmovdqu ymm0, ymmword ptr [rdx + 128]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 160]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 192]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 224]",
+    "vmovntdq ymmword ptr [rcx + 128], ymm0",
+    "vmovntdq ymmword ptr [rcx + 160], ymm1",
+    "vmovntdq ymmword ptr [rcx + 192], ymm2",
+    "vmovntdq ymmword ptr [rcx + 224], ymm3",
+    "add rcx, 256",
+    "add rdx, 256",
+    "sub eax, 2",
+    "jnz .Ldr15_ips_tail_wide",
+    ".Ldr15_ips_next:",
+    "inc r11",
+    "cmp r11, r8",
+    "jb .Ldr15_ips_page",
+    "victory_event_inplace_stream_after:",
+    "sfence",
+    "mov rax, r10",
+    "vzeroupper",
+    "ret",
+    "victory_event_inplace_stream_failed:",
+    "sfence",
+    "mov rax, 0x8000000000000000",
+    "vzeroupper",
+    "ret",
     ".globl victory_wc_lines",
     ".globl victory_wc_at",
     ".globl victory_wc_after",
@@ -466,6 +560,10 @@ unsafe extern "system" {
     fn victory_event_inplace_at();
     fn victory_event_inplace_after();
     fn victory_event_inplace_failed();
+    fn victory_event_inplace_stream(dst:*mut u8,src:*const u8,pages:usize)->u64;
+    fn victory_event_inplace_stream_at();
+    fn victory_event_inplace_stream_after();
+    fn victory_event_inplace_stream_failed();
     fn victory_wc_lines(dst: *mut u8, src: *const u8, lines: usize) -> u32;
     fn victory_wc_at();
     fn victory_wc_after();
@@ -616,6 +714,25 @@ static INPLACE_PARALLEL_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::At
 
 /// Update only a detached exclusive snapshot; any failure discards it.
 pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
+    compare_event_inplace_mode(bytes,src,false)
+}
+
+#[cfg(test)]
+pub(crate) static WATCH_STREAM_COMPARED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+unsafe fn inplace_leaf(dst:*mut u8,src:*const u8,pages:usize,stream:bool)->u64{
+    if stream && (dst as usize)%64==0{
+        let result=unsafe{victory_event_inplace_stream(dst,src,pages)};
+        #[cfg(test)]
+        if result>>63==0{WATCH_STREAM_COMPARED.fetch_add((pages*4096) as u64,Ordering::Relaxed);}
+        result
+    }else{
+        unsafe{victory_event_inplace(dst,src,pages)}
+    }
+}
+
+pub(crate) fn compare_event_inplace_mode(bytes:&mut[u8],src:usize,stream:bool)->Option<Vec<u16>>{
     if !sparse_event_supported(src,bytes.len()){return None;}
     let len=bytes.len();
     let groups=len.div_ceil(64<<10);
@@ -638,7 +755,7 @@ pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
                 // and mask slots. wide_each joins before either allocation
                 // can be observed or freed. The handler is already installed
                 // and the leaf returns a failure sentinel on any source fault.
-                let mask=unsafe{victory_event_inplace((dst+at) as *mut u8,(src+at) as *const u8,pages)};
+                let mask=unsafe{inplace_leaf((dst+at) as *mut u8,(src+at) as *const u8,pages,stream)};
                 if mask>>63!=0{
                     failure.store(true,Ordering::Relaxed);
                     break;
@@ -652,7 +769,7 @@ pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
     }else{
         for at in (0..len).step_by(64<<10){
             let pages=(len-at).min(64<<10)/4096;
-            let mask=unsafe{victory_event_inplace(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages)};
+            let mask=unsafe{inplace_leaf(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages,stream)};
             if mask>>63!=0{return None;}
             masks.push(mask as u16);
         }
@@ -671,7 +788,8 @@ pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
 pub(crate) fn compare_event_inplace_watched(bytes:&mut[u8],src:usize,dirty:&[u16])->Option<Vec<u16>>{
     if !sparse_event_supported(src,bytes.len()) || bytes.len()%(64<<10)!=0 ||
         dirty.len()!=bytes.len()/(64<<10){return None;}
-    if dirty.iter().all(|&bits|bits==u16::MAX){return compare_event_inplace(bytes,src);}
+    let stream=dirty.iter().map(|m|m.count_ones() as usize).sum::<usize>()*2>=bytes.len()/4096;
+    if dirty.iter().all(|&bits|bits==u16::MAX){return compare_event_inplace_mode(bytes,src,stream);}
     let mut masks=Vec::new();
     masks.try_reserve_exact(dirty.len()).ok()?;
     #[cfg(test)]
@@ -684,7 +802,7 @@ pub(crate) fn compare_event_inplace_watched(bytes:&mut[u8],src:usize,dirty:&[u16
             let pages=(bits>>page).trailing_ones() as usize;
             let at=group*(64<<10)+page*4096;
             // Each run is wholly inside the original detached snapshot.
-            let mask=unsafe{victory_event_inplace(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages)};
+            let mask=unsafe{inplace_leaf(bytes.as_mut_ptr().add(at),(src+at) as *const u8,pages,stream)};
             if mask>>63!=0{return None;}
             changed|=(mask as u16)<<page;
             bits&=!((((1u32<<pages)-1)<<page) as u16);
@@ -702,6 +820,9 @@ pub(crate) fn compare_event_inplace_watched(bytes:&mut[u8],src:usize,dirty:&[u16
 }
 
 pub(crate) fn event_failure(at:usize)->Option<usize> {
+    if (victory_event_inplace_stream_at as *const () as usize..victory_event_inplace_stream_after as *const () as usize).contains(&at){
+        return Some(victory_event_inplace_stream_failed as *const () as usize);
+    }
     if (victory_event_stream_at as *const () as usize..victory_event_stream_after as *const () as usize).contains(&at){
         return Some(victory_event_stream_failed as *const () as usize);
     }
@@ -1065,6 +1186,43 @@ mod tests {
         }
         assert_eq!(compare_event(&mut out,src.0 as usize,&old),Some(vec![0,0]));
         assert_eq!(out,old);
+    }
+
+    #[test]
+    fn dr15_watched_stream_tail_exact(){
+        if !std::is_x86_feature_detected!("avx2"){return;}
+        assert!(on());
+        let n=1<<20;
+        let src=Pages::new(n+4096);
+        let dst=Pages::new(n);
+        let mut protection=0;
+        unsafe{
+            let live=std::slice::from_raw_parts_mut(src.0.add(17),n);
+            let actual=std::slice::from_raw_parts_mut(dst.0,n);
+            for offset in [0,127,128,255,256,2048,4095]{
+                live.fill(0x31);actual.fill(0x31);
+                for page in [0,15,16,127,255]{live[page*4096+offset]=0x92;}
+                let mut reference=actual.to_vec();
+                let expected=compare_event_inplace(&mut reference,live.as_ptr() as usize).unwrap();
+                let before=WATCH_STREAM_COMPARED.load(Ordering::Relaxed);
+                assert_eq!(compare_event_inplace_mode(actual,live.as_ptr() as usize,true),Some(expected));
+                assert_eq!(actual,reference);
+                assert_eq!(WATCH_STREAM_COMPARED.load(Ordering::Relaxed)-before,n as u64);
+            }
+            live.fill(0x77);actual.fill(0x31);
+            let dirty=vec![0xffffu16;n/(64<<10)];
+            assert_eq!(compare_event_inplace_watched(actual,live.as_ptr() as usize,&dirty),Some(dirty.clone()));
+            assert_eq!(actual,live);
+            for offset in [4096,n-4096]{
+                actual.fill(0x31);
+                assert_ne!(VirtualProtect(src.0.add(offset).cast(),4096,PAGE_NOACCESS,&mut protection),0);
+                assert!(compare_event_inplace_mode(actual,live.as_ptr() as usize,true).is_none());
+                assert_ne!(VirtualProtect(src.0.add(offset).cast(),4096,PAGE_READWRITE,&mut protection),0);
+                assert!(compare_event_inplace_mode(actual,live.as_ptr() as usize,true).is_some());
+                assert_eq!(actual,live);
+            }
+        }
+        println!("DR15_WATCH_STREAM_TAIL_EXACT boundaries=7 faults=2 dense=1");
     }
 
     #[test]
