@@ -1,0 +1,53 @@
+name: HWRT dense registry causal research
+on:
+  push:
+    branches:
+      - hwrt/research-dense-registry-f31bd1a5
+permissions:
+  contents: read
+jobs:
+  diagnose:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4997570e04cfcb26dc6a43f3615009a5a039599d
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Exact registry and dense prototype
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "4997570e04cfcb26dc6a43f3615009a5a039599d"
+          rustc --edition=2024 -Awarnings -O tools/hwrt-qualification/dense_registry.rs -o dense.exe
+          ./dense.exe | tee dense.csv
+          python - <<'PY'
+          from collections import defaultdict
+          from statistics import median
+          data=defaultdict(lambda:defaultdict(lambda:[[],[],[]]))
+          digests=defaultdict(set)
+          for line in open("dense.csv"):
+              tag,shape,work,n,b,arm,ns,digest=line.strip().split(",")
+              assert tag=="DENSE" and int(ns)>0
+              key=tuple(map(int,(shape,work,n)))
+              data[key][int(b)][int(arm)].append(int(ns))
+              digests[key].add(digest)
+          assert set(data)=={(s,w,n) for s in range(3) for w in range(5) for n in (1024,12288)}
+          for key,rows in sorted(data.items()):
+              assert set(rows)==set(range(12)) and len(digests[key])==1
+              assert all(all(len(a)==2 for a in arms) for arms in rows.values())
+              delta=[median([100*(median(arms[i])/median(arms[0])-1) for arms in rows.values()]) for i in (1,2)]
+              print("DENSE_DIAGNOSTIC",key,"indexed_vs_flat",delta[0],"dense_vs_flat",delta[1])
+          print("Diagnostic only; no production acceptance.")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dense-research-${{ matrix.os }}
+          path: dense.csv
+          if-no-files-found: warn
