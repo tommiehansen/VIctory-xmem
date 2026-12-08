@@ -49,6 +49,7 @@ jobs:
           cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_native_directory_return_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath scope-return.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path scope-return.log -Pattern 'DR15_NATIVE_DIRECTORY_RETURN_EXACT bytes=3840 replay=1 retired=1 neighbor=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path scope-return.log -Pattern 'DR15_NATIVE_DIRECTORY_LARGE_EXACT bytes=458496 lazy=1 replay=1 prefix=1' -Quiet)) { exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

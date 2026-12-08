@@ -2231,4 +2231,40 @@ fn dr15_native_directory_return_warp_exact(){
     assert_eq!(unsafe{readback_piece(other_address,N)},Some(other));
     with_registry(|r|r.release(other));
     println!("DR15_NATIVE_DIRECTORY_RETURN_EXACT bytes={len} replay=1 retired=1 neighbor=1");
+    drop(view);
+    drop(list);
+
+    // Large destinations follow the same ownership route as the legacy
+    // non-small builder: no implicit CPU return, exact explicit readback.
+    const BIG:usize=512<<10;
+    let mut large=vec![0x21u8;BIG];
+    let large_object=large.as_ptr() as usize;
+    let large_address=unsafe{test_allocate_piece(large_object,&large)}.expect("large native allocation");
+    let offset=65536+256;
+    let bytes=BIG-offset;
+    let at=large_address+offset as u64;
+    let list=host.new_list().unwrap();
+    let ready=memory::ready(&list,&heap,&[at],&[at],&[],Use::Builds{back:true},
+        Some([1,1,1]),true).expect("large scoped destination");
+    assert!(ready.write_scope.is_some());
+    assert!(!list.needs_native_cpu_boundary(),"large GPU-owned write must not schedule an eager return");
+    let view=piece_view(at,bytes).unwrap();
+    assert!(view.gpu_owned);
+    let (upload,into)=host.upload_buffer(bytes as u64).unwrap();
+    unsafe{into.write_bytes(0x61,bytes);}
+    list.keep(&upload);
+    unsafe{list.list.CopyBufferRegion(view.binding.buffer(),view.offset,&upload,0,bytes as u64);}
+    list.close();
+    host.execute(&[&list]);
+    assert!(large.iter().all(|&b|b==0x21));
+    assert_eq!(unsafe{readback_piece(at,bytes)},Some(large_object+offset));
+    assert!(large[..offset].iter().all(|&b|b==0x21));
+    assert!(large[offset..].iter().all(|&b|b==0x61));
+    unsafe{into.write_bytes(0x82,bytes);}
+    host.execute(&[&list]);
+    assert_eq!(unsafe{readback_piece(at,bytes)},Some(large_object+offset));
+    assert!(large[..offset].iter().all(|&b|b==0x21));
+    assert!(large[offset..].iter().all(|&b|b==0x82));
+    with_registry(|r|r.release(large_object));
+    println!("DR15_NATIVE_DIRECTORY_LARGE_EXACT bytes={bytes} lazy=1 replay=1 prefix=1");
 }

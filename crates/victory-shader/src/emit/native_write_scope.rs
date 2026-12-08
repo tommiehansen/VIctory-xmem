@@ -60,23 +60,28 @@ fn row(s:&mut Shader,c:usize,scope:V,at:u32)->[V;4]{
     row_at(s,c,scope,offset)
 }
 
-pub(super) fn in_aperture(s:&mut Shader,c:usize,scope:V,page:V)->V{
-    let [base,end,..]=row(s,c,scope,0);
+pub(super) fn in_aperture(s:&mut Shader,c:usize,scope:V,page:V)->(V,V){
+    let [base,end,count,_]=row(s,c,scope,0);
     let a=s.m.cmp(c,pred::IUGE,page,base);
     let b=s.m.cmp(c,pred::IULT,page,end);
-    s.m.bin(c,Bin::And,a,b)
+    (s.m.bin(c,Bin::And,a,b),count)
 }
 
 // The subtract uses the low word modulo 2^32, and the high-word check
 // proves the borrow/carry independently. Each range is less than 4 GiB.
 // A vector write must fit entirely inside one interval, including its
 // last byte. Empty rows never permit even a one-byte access.
-pub(super) fn allows(s:&mut Shader,c:usize,scope:V,lo:V,hi:V,width:u32)->(V,usize){
+#[cfg(test)]
+fn allows(s:&mut Shader,c:usize,scope:V,lo:V,hi:V,width:u32)->(V,usize){
+    let [_,_,count,_]=row(s,c,scope,0);
+    allows_count(s,c,scope,lo,hi,width,count)
+}
+
+pub(super) fn allows_count(s:&mut Shader,c:usize,scope:V,lo:V,hi:V,width:u32,count:V)->(V,usize){
     assert!(matches!(width,1|2|4|8|12|16));
     let high_mask=s.m.i32(255);
     let hi=s.m.bin(c,Bin::And,hi,high_mask);
     let width=s.m.i32(width);
-    let [_,_,count,_]=row(s,c,scope,0);
     let zero=s.m.i32(0);
     let one=s.m.i32(1);
     let four=s.m.i32(4);

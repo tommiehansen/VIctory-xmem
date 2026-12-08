@@ -1994,18 +1994,19 @@ pub(crate) fn ready(
             if let Some(lease)=lease{list.keep_piece_directory_reader(lease);}
             if let Some(slots)=slots{m.sync_piece_slots(revision,slots);}
         }
-        // Explicit GPU-only BVH destinations use the same writable native
-        // slot as their readers. CPU-visible build results still require
-        // the original readback handoff and are not admitted here.
+        // Explicit BVH destinations use the same writable native slot
+        // as their readers. Preserve the legacy small-buffer CPU-return
+        // boundary and the existing explicit Map/lock readback for large
+        // GPU-owned placements.
         for &at in use_.directory_writes(written){
             if !crate::semantic_observer::piece_overlaps(at,1){continue;}
             let view=crate::semantic_observer::piece_tail(at)?;
             if view.read_only || !m.map(at/PAGE){return None;}
-            // The legacy eager CPU-return path is bounded to small
-            // buffers. Preserve that boundary: a larger or unscoped
-            // native destination still has no proved eager-return ABI.
-            let ret=if use_==(Use::Builds{back:true}){
-                if !scoped_writes || view.version.span.len() as u64>BACK{return None;}
+            // The original m.small path below returns only buffers
+            // whose entire allocation fits BACK. Larger exact destinations
+            // remain GPU-owned and use the explicit native readback ABI.
+            if use_==(Use::Builds{back:true}) && !scoped_writes{return None;}
+            let ret=if use_==(Use::Builds{back:true}) && view.version.span.len() as u64<=BACK{
                 Some(crate::semantic_observer::DirectoryReturn::new(at,&view)?)
             }else{None};
             if scoped_writes && !scoped_ranges.contains(&(at,view.len)){

@@ -5063,7 +5063,7 @@ impl<'a> Lower<'a> {
         // exact declared ranges, not a previous dispatch's page claims.
         let copy=if write_bytes!=0 && super::native_write_scope::enabled(){
             let scope=self.s.root_srv_handle(super::native_write_scope::SLOT);
-            let native=super::native_write_scope::in_aperture(&mut self.s,c,scope,page);
+            let (native,count)=super::native_write_scope::in_aperture(&mut self.s,c,scope,page);
             // A denied live native store must leave a durable diagnostic.
             // Inactive lanes do not enter the scope check.
             let check=match guard{
@@ -5071,7 +5071,7 @@ impl<'a> Lower<'a> {
                 None=>native,
             };
             let at=self.begin_guarded(Some(check));
-            let (allowed,next)=super::native_write_scope::allows(&mut self.s,self.cur,scope,lo,hi,write_bytes);
+            let (allowed,next)=super::native_write_scope::allows_count(&mut self.s,self.cur,scope,lo,hi,write_bytes,count);
             self.cur=next;
             let mapped=self.s.m.cmp(self.cur,pred::NE,copy,zero);
             let allowed=self.s.m.bin(self.cur,Bin::And,allowed,mapped);
