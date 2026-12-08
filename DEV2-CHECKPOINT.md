@@ -43,3 +43,7 @@ Do not submit broken harnesses or rerun unchanged technical failures. Before com
 ## Profiler Batch12 — extreme algorithmic allocation
 Dev [Batch17](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH17-ALGORITHM.md): ALG-D1 GPU-local continuation/query census, ALG-D2 compatible layer-owned fusion (SGM clearance required). Dev2 [Batch13](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-BATCH13-ALGORITHM.md): ALG-S2 immutable fixed-depth walk (eligibility discovery first), ALG-S1 bounded key deduplication, ALG-S3 exact integer windows conditional. All five assigned, earlier batches continue. Stricter gate only for these tasks (latest Lead directive): >=2x full affected path, >=0.50ms net representative mix, aim11x, exact two-data-set physical A/B, AA<=10%, no regressions. Stop if no actual eligible source or gate fails. Dense indexing deferred, generic compaction rejected. No HWRT/SGM duplicate or title FPS claim.
 Batch13 implemented opt-in lowering census e91afd89, public preflight48114466967. See [status](DEV2-BATCH13-STATUS.md) for precise eligibility and gates; shared coordination published.
+
+
+## External ownership gate
+[External audit](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/UPSTREAM-OWNERSHIP-AUDIT-20261208.md). #645→#867, #778→#871: stop duplicates. #663 integrate only against external #870 boundary; no second retirement fix. Scope-check #724/#604/#601/record/mesh/Wave64 before next production edit or job.
