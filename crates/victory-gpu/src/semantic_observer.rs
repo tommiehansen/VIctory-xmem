@@ -483,6 +483,7 @@ unsafe fn readback_piece_inner(address:u64,len:usize,lock:Option<(usize,usize,u8
         let back=host.read_back_buffer(captured as u64)?;
         let list=host.new_list().ok()?;
         view.binding.retain(&list);list.keep(&back);
+        if map{list.mark_map_landing_readback();}
         unsafe{list.list.CopyBufferRegion(&back,0,view.binding.buffer(),view.offset.checked_add(from as u64)?,captured as u64);}
         list.close();
         host.execute(&[&list]);
