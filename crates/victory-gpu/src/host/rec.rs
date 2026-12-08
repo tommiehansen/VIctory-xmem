@@ -11,7 +11,7 @@
 //! its upload followed by the next texture's aliasing).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -28,11 +28,15 @@ unsafe impl Send for Held {}
 pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+const ACCESSED: u8 = 1;
+const HELD: u8 = 2;
+const CLOSED_EMPTY: u8 = 4;
+
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     precise: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
     /// Something is held: barriers, or an indirect execution.
-    any: AtomicBool,
+    state: AtomicU8,
     held: Mutex<Held>,
     /// An indirect execution held back for the next ones to join
     /// (`crate::indirect::merge`).
@@ -44,7 +48,7 @@ impl Rec {
         Self {
             list,
             precise: std::sync::OnceLock::new(),
-            any: AtomicBool::new(false),
+            state: AtomicU8::new(0),
             held: Mutex::new(Held(Vec::new())),
             run: Mutex::new(None),
         }
@@ -54,7 +58,7 @@ impl Rec {
     /// the list for anything else, with the records that joined it by then.
     pub(crate) fn hold(&self, run: crate::indirect::merge::Held) {
         *self.run.lock().unwrap_or_else(|e| e.into_inner()) = Some(run);
-        self.any.store(true, Relaxed);
+        self.state.fetch_or(HELD, Relaxed);
     }
 
     /// One record more for the execution held back, which is recorded with
@@ -72,7 +76,7 @@ impl Rec {
 
     /// What is held is recorded now.
     pub(crate) fn settle(&self) {
-        if self.any.load(Relaxed) {
+        if self.state.load(Relaxed) & HELD != 0 {
             self.flush();
         }
     }
@@ -94,9 +98,7 @@ impl Rec {
                 }
             })
             .as_ref()?;
-        if self.any.load(Relaxed) {
-            self.flush();
-        }
+        self.access();
         Some(list)
     }
 
@@ -116,9 +118,7 @@ impl Rec {
             return;
         }
         // (What was held while it was on goes first.)
-        if self.any.load(Relaxed) {
-            self.flush();
-        }
+        self.access();
         // SAFETY: the caller's.
         unsafe { self.list.ResourceBarrier(barriers) };
         // A resource whose state changes again: what is held goes first, so
@@ -127,11 +127,72 @@ impl Rec {
         // through them (their pointers are borrowed, `ManuallyDrop`).
     }
 
+    // Native access is conservative evidence of possible work.
+    #[inline]
+    fn access(&self) {
+        let state = self.state.load(Relaxed);
+        if state != ACCESSED {
+            if state & HELD != 0 { self.flush(); }
+            self.state.fetch_or(ACCESSED, Relaxed);
+        }
+    }
+
+    pub(crate) fn closed_empty(&self) -> bool {
+        self.state.load(Relaxed) == CLOSED_EMPTY
+    }
+
+    pub(crate) fn close_recording(&self) -> windows::core::Result<()> {
+        let state = self.state.load(Relaxed);
+        if state == ACCESSED { return unsafe { self.list.Close() }; }
+        // Preserve current main's deferred indirect run and barrier ordering.
+        if state & HELD != 0 { self.flush(); }
+        unsafe { self.list.Close()?; }
+        if state == 0 {
+            let _ = self.state.compare_exchange(0, CLOSED_EMPTY, Relaxed, Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(crate) unsafe fn reset_recording(&self, allocator: &ID3D12CommandAllocator) -> windows::core::Result<()> {
+        // Original Reset accessed the list via Deref after forget().
+        self.settle();
+        unsafe { self.list.Reset(allocator, None)?; }
+        self.state.store(0, Relaxed);
+        Ok(())
+    }
+
+    // None in the outer option denotes an intentionally omitted body.
+    // The inner option preserves the original interface-cast fallback.
+    #[inline]
+    pub(crate) fn submission_body(&self, omit_empty: bool, _legacy: bool)
+        -> (Option<Option<ID3D12CommandList>>, bool)
+    {
+        let state = self.state.load(Relaxed);
+        let empty = state == CLOSED_EMPTY;
+        if omit_empty && empty {
+            return (None, true);
+        }
+        if state & HELD != 0 { self.flush(); }
+        #[cfg(test)]
+        if _legacy {
+            use windows::core::Interface;
+            return (Some(self.list.cast().ok()), empty);
+        }
+        let base: &ID3D12CommandList = &self.list;
+        (Some(Some(base.clone())), empty)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn submission_list(&self) -> Option<ID3D12CommandList> {
+        self.submission_body(false, !super::DR18_OMIT_EMPTY.get()).0.expect("retained body")
+    }
+
     /// What is held goes to the list: the indirect execution, then the
     /// barriers in one call.
     fn flush(&self) {
-        self.any.store(false, Relaxed);
+        self.state.fetch_and(!HELD, Relaxed);
         if let Some(run) = self.run.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            self.state.fetch_or(ACCESSED, Relaxed);
             run.record(&self.list);
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -140,6 +201,7 @@ impl Rec {
         }
         // SAFETY: the barriers were asked for on this open list, in order;
         // their resources are alive (`Held`).
+        self.state.fetch_or(ACCESSED, Relaxed);
         unsafe { self.list.ResourceBarrier(&held.0) };
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
@@ -151,15 +213,32 @@ impl std::ops::Deref for Rec {
 
     /// The list, with what is held recorded first.
     fn deref(&self) -> &ID3D12GraphicsCommandList {
-        if self.any.load(Relaxed) {
-            self.flush();
-        }
+        self.access();
         &self.list
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static EMPTY_CENSUS: [std::sync::atomic::AtomicU64;3] =
+    [const { std::sync::atomic::AtomicU64::new(0) };3];
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn empty_census(total: usize, empty: usize, omitted: usize) {
+    for (count, value) in EMPTY_CENSUS.iter().zip([total,empty,omitted]) {
+        count.fetch_add(value as u64, Relaxed);
     }
 }
 
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    {
+        let [total,empty,omitted] = EMPTY_CENSUS.each_ref().map(|n| n.swap(0,Relaxed));
+        if total != 0 {
+            tracing::info!("native bodies/frame: {:.1} total, {:.1} proven empty, {:.1} omitted",
+                total as f64/frames,empty as f64/frames,omitted as f64/frames);
+        }
+    }
     let [asked, made] = [0, 1].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     if asked > 0.0 {
         tracing::info!("barrier calls per frame: {asked:.0} asked for, {made:.0} made of them");
