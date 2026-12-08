@@ -939,10 +939,10 @@ fn dr15_heap_journal_warp_exact(){
         for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
         announce+=start.elapsed().as_nanos();
         let bytes=consume(&expected);wall+=start.elapsed().as_nanos();
-        assert_eq!(bytes,N as u64);uploaded+=bytes;
+        assert_eq!(bytes,if enabled&&watched{(3*len) as u64}else{N as u64});uploaded+=bytes;
     }
     let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-asks_before;
-    if enabled&&watched{assert!(asks>0 && asks<48,"dense cooldown must skip actual kernel asks");}
+    if enabled&&watched{assert_eq!(asks,48,"alternating full and half cuts must retain exact journal selection");}
     else{assert_eq!(asks,0);}
     println!("DR15_JOURNAL_WORKLOAD_EXACT scenario=dense enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
@@ -965,14 +965,31 @@ fn dr15_heap_journal_warp_exact(){
         if !enabled||!watched{assert_eq!(bytes,N as u64);}
         uploaded+=bytes;
     }
-    assert_eq!(recovered>0,enabled&&watched);
+    assert_eq!(recovered,if enabled&&watched{16}else{0});
     let fast_fallbacks=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)-fallback_before;
-    assert_eq!(fast_fallbacks,if enabled{if watched{48}else{144}}else{0});
+    assert_eq!(fast_fallbacks,if enabled&&!watched{144}else{0});
     println!("DR15_JOURNAL_FAST_FALLBACK_EXACT count={fast_fallbacks}");
     println!("DR15_JOURNAL_WORKLOAD_EXACT scenario=recovery enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
     println!("DR15_JOURNAL_GPU_EXACT enabled={} watched={} dense_asks={asks} recovered={recovered} sparse_bytes={sparse}",
         u8::from(enabled),u8::from(watched));
+    // Sustained dense fallback remains mandatory, with exact full
+    // consumer bytes. Run outside the original measured workloads.
+    let before=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
+    for frame in 0..11usize{
+        let value=0xc0+frame as u8;
+        expected.fill(value);
+        unsafe{(base as *mut u8).write_bytes(value,N);}
+        for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
+        assert_eq!(consume(&expected),N as u64);
+    }
+    let fallbacks=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)-before;
+    assert_eq!(fallbacks,if enabled{if watched{24}else{33}}else{0});
+    expected[17]=0x9a;
+    unsafe{((base+17) as *mut u8).write_volatile(0x9a);}
+    for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
+    assert_eq!(consume(&expected),if enabled&&watched{4096}else{N as u64});
+    println!("DR15_JOURNAL_SUSTAINED_EXACT fallbacks={fallbacks} rearmed=1");
 }
 
 /// Paired native replay. Separate processes run the baseline and candidate

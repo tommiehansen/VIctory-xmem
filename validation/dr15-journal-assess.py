@@ -26,9 +26,10 @@ for i,mode in enumerate(m.ORDER):
             kind=f['scenario'];assert kind in ('sparse','dense','recovery') and kind not in rows
             row={k:int(f[k]) for k in ('announced','uploaded','announce_ns','wall_ns')}
             assert row['announced']==16*N and 0<row['announce_ns']<=row['wall_ns']
-            if not enabled or not args.watched or kind=='dense':assert row['uploaded']==16*N
+            if not enabled or not args.watched:assert row['uploaded']==16*N
+            elif kind=='dense':assert row['uploaded']==150994944
             elif kind=='sparse':assert row['uploaded']==147456
-            else:assert 16*3*4096<=row['uploaded']<=16*N
+            else:assert row['uploaded']==16*3*4096
             rows[kind]=[row]
         if 'DR15_JOURNAL_GPU_EXACT enabled=' in line:
             assert marker is None
@@ -36,9 +37,10 @@ for i,mode in enumerate(m.ORDER):
     assert set(rows)=={'sparse','dense','recovery'} and marker is not None
     assert marker['enabled']==str(enabled) and marker['watched']==str(args.watched)
     if enabled and args.watched:
-        assert 0<int(marker['dense_asks'])<48 and int(marker['recovered'])>0 and marker['sparse_bytes']=='147456'
+        assert marker['dense_asks']=='48' and marker['recovered']=='16' and marker['sparse_bytes']=='147456'
     else:
         assert marker['dense_asks']=='0' and marker['recovered']=='0' and marker['sparse_bytes']=='0'
+    assert f'DR15_JOURNAL_SUSTAINED_EXACT fallbacks={24 if args.watched else 33 if enabled else 0} rearmed=1' in text if enabled else 'DR15_JOURNAL_SUSTAINED_EXACT fallbacks=0 rearmed=1' in text
     assert 'test result: ok. 1 passed; 0 failed;' in text
     groups.append(rows)
 lines=['## Journal-only conservative dirty-page capture','', '| Workload | Metric | Baseline | Candidate | Change | Assessment |','|---|---|---:|---:|---:|---|']

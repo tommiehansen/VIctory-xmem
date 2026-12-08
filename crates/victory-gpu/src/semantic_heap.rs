@@ -552,6 +552,7 @@ struct JournalEntry {
     revision:u64,
     cut:u64,
     cooldown:u8,
+    full_streak:u8,
 }
 
 #[cfg(windows)]
@@ -569,6 +570,7 @@ pub(crate) struct JournalCapture {
     runs:Option<Vec<(usize,usize)>>,
     cut:u64,
     cooldown:u8,
+    full_streak:u8,
     unavailable:bool,
 }
 
@@ -577,24 +579,24 @@ impl JournalTicket {
     pub(crate) fn capture(self)->JournalCapture{
         let previous=self.previous;
         if let Some(old)=previous.filter(|e|e.cooldown!=0){
-            return JournalCapture{ticket:self,runs:None,cut:0,cooldown:old.cooldown-1,unavailable:false};
+            return JournalCapture{ticket:self,runs:None,cut:0,cooldown:old.cooldown-1,full_streak:0,unavailable:false};
         }
         let prior=previous.map_or(0,|e|e.cut);
         let Some((cut,masks))=crate::watch::semantic_event_cut(self.span.start(),self.span.end(),prior)else{
-            return JournalCapture{ticket:self,runs:None,cut:0,cooldown:0,unavailable:true};
+            return JournalCapture{ticket:self,runs:None,cut:0,cooldown:0,full_streak:0,unavailable:true};
         };
         // A rearm is a full capture, not evidence of high density.
         if prior==0{
-            return JournalCapture{ticket:self,runs:None,cut,cooldown:0,unavailable:false};
+            return JournalCapture{ticket:self,runs:None,cut,cooldown:0,full_streak:0,unavailable:false};
         }
         let selected=masks.iter().map(|m|m.count_ones() as usize).sum::<usize>();
-        // Copy dirty pages even when their bytes equal the prior version.
-        // Dense or fragmented spans use the original full copy; after
-        // eight such calls, rearm the journal from a fresh full capture.
-        let runs=if selected*2>=self.span.len()/4096{None}else{journal_runs(&masks,self.span.len())};
-        let dense=runs.is_none();
-        JournalCapture{ticket:self,runs:if dense{None}else{runs},cut,
-            cooldown:if dense{8}else{0},unavailable:false}
+        // Full and half-full alternating writes are common. A full
+        // update is not sufficient evidence to bypass the next cut.
+        // Copy exact selected pages, including equal-value stores.
+        // Only consecutive full or fragmented cuts enter the cooldown.
+        let runs=if selected==self.span.len()/4096{None}else{journal_runs(&masks,self.span.len())};
+        let full_streak=if runs.is_none(){previous.map_or(0,|e|e.full_streak).saturating_add(1)}else{0};
+        JournalCapture{ticket:self,runs,cut,cooldown:if full_streak>=2{8}else{0},full_streak,unavailable:false}
     }
 }
 
@@ -1314,7 +1316,7 @@ impl Graphics {
     pub(crate) fn publish_journal(&mut self,capture:JournalCapture,
         arena:Option<crate::host::send::EventStaging>,mut read:impl FnMut(usize,&mut[u8])->bool)
         ->Option<Option<crate::host::send::DeferredEventCopy>>{
-        let JournalCapture{ticket,runs,cut,cooldown,unavailable}=capture;
+        let JournalCapture{ticket,runs,cut,cooldown,full_streak,unavailable}=capture;
         let span=ticket.span;
         if self.poisoned || !self.proof.as_ref().is_some_and(|p|p.epoch==ticket.epoch){return None;}
         if let Some(previous)=ticket.previous{
@@ -1346,7 +1348,7 @@ impl Graphics {
                 self.journal_unavailable.push_back(span);
             }else{
                 if self.journal_cuts.len()>=DEDUP_ENTRIES{self.journal_cuts.pop_front();}
-                self.journal_cuts.push_back(JournalEntry{span,revision:self.revision,cut,cooldown});
+                self.journal_cuts.push_back(JournalEntry{span,revision:self.revision,cut,cooldown,full_streak});
             }
         }
         Some(owed)
@@ -1944,10 +1946,24 @@ mod tests {
         assert!(g.publish_journal(cold,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
         g.take(&proof).unwrap();
         live.fill(0x66);
-        let dense=g.journal_ticket(span).unwrap().capture();
-        assert!(dense.full());assert_eq!(dense.cooldown,8);
-        assert!(g.publish_journal(dense,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+        let first_full=g.journal_ticket(span).unwrap().capture();
+        assert!(first_full.full());assert_eq!(first_full.cooldown,0);
+        assert!(g.publish_journal(first_full,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
         g.take(&proof).unwrap();
+        live[..n/2].fill(0x55);
+        let half=g.journal_ticket(span).unwrap().capture();
+        assert_eq!(half.runs.as_deref(),Some(&[(0,n/2)][..]));
+        assert_eq!(half.full_streak,0);
+        assert!(g.publish_journal(half,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+        assert_eq!(g.take(&proof).unwrap().writes.iter().map(Capture::len).sum::<usize>(),n/2);
+        for value in [0x44,0x33]{
+            live.fill(value);
+            let full=g.journal_ticket(span).unwrap().capture();
+            assert!(full.full());
+            assert_eq!(full.cooldown,if value==0x33{8}else{0});
+            assert!(g.publish_journal(full,None,|at,b|{b.copy_from_slice(&live[at-base..at-base+b.len()]);true}).is_some());
+            g.take(&proof).unwrap();
+        }
         for i in 0..8{
             live[17]=i;
             let fallback=g.journal_ticket(span).unwrap().capture();
@@ -1977,7 +1993,7 @@ mod tests {
         assert_eq!(fallback.take(&proof).unwrap().writes.iter().map(Capture::len).sum::<usize>(),n);
         drop(fallback);
         assert_ne!(unsafe{VirtualFree(untracked as *mut _,0,MEM_RELEASE)},0);
-        println!("DR15_JOURNAL_HISTORY_EXACT same_value=1 late=1 stale=1 cooldown=8 rearmed=1 untracked=1");
+        println!("DR15_JOURNAL_HISTORY_EXACT same_value=1 late=1 stale=1 cooldown=8 rearmed=1 untracked=1 alternating=1");
     }
 
     #[test]

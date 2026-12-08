@@ -44,7 +44,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_journal_only_history_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-journal-history.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Select-String -Path dr15-journal-history.log -Pattern 'DR15_JOURNAL_HISTORY_EXACT same_value=1 late=1 stale=1 cooldown=8 rearmed=1 untracked=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-journal-history.log -Pattern 'DR15_JOURNAL_HISTORY_EXACT same_value=1 late=1 stale=1 cooldown=8 rearmed=1 untracked=1 alternating=1' -Quiet)) { exit 1 }
       - name: Record compiler cache hits
         id: compiler_snapshot
         if: steps.compiler_cache.outputs.enabled == 'true'
