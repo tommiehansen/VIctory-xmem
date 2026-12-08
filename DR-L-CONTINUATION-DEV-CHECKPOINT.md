@@ -10,7 +10,7 @@ Batch 5 final: #779 PASS/published; #599/#732/#655/#659/#762 REJECT. [Frozen com
 | #222 | dev/batch6-222-radv-20261208 | [47986191037](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47986191037) | REJECT final |
 | #582 | dev/batch6-582-remap-20261208 | [47985496697](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47985496697) | PASS — handed off |
 | #581 | dev/batch6-581-watch-20261208 | [47986314800](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47986314800) | CI running |
-| #717 | dev/batch6-717-buffer-20261208 | [47985629025](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47985629025) | CI running |
+| #717 | dev/batch6-717-buffer-20261208 | [47985629025](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47985629025) | REJECT final |
 | #767 | dev/batch6-767-fence-20261208 | [47986125193](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47986125193) | CI running |
 
 ## Batch 6 exact source base f31bd1a5dbca386a3a3bb755f040b56abc4d49ac
@@ -20,4 +20,7 @@ Batch 5 final: #779 PASS/published; #599/#732/#655/#659/#762 REJECT. [Frozen com
 - #581 initial 5a1550d5d3efe5406f070a06a563677a8d0f9f23 run 47985332761; new-main batch map/unmap invalidation added at 3f4f713387afbd6994016a7ef4a4c861504f7b1a run 47986314800. Actual Windows GetWriteWatch cross-reservation + planner, preserve kernel fallback; inspect exact output and paired elapsed, need single-reservation/no-hint/stale/remap controls before any PASS. No GPU applicability.
 - #717 6b261e0afdcc2b10100b7076ff9153fc07bdb3e3. Current readable_inner clone as baseline; skip texture-only work for actual buffer, retain original buffer refresh/writes and diagnostics and CAST_USE for UAV. Actual host buffers, ranged SRV/UAV, null/texture controls, host execute; 192 intended pairs. Check logs, fix fixture only if needed. No HWRT.
 - #767 09ea9f258fc431c81aa91c3d2d82163a4849437a. Reuse existing FenceRef ownership in relay; extend queued waits/signals/ask snapshots/joined signal, lazy immediate no extra owner, notification when no outstanding wake, no late-fence-met resurrection. Current-base separate compiled A/B actual queue/relay fixtures; candidate lifetime tests, 16 process pairs. Inspect correctness, actual median gates, ensure wait/relay lifetime and tail; if GPU-sensitive residual require physical.
-3/6 final, 2 PASS, 1 REJECT, 3 CI. No Bazzite jobs for Batch 6 yet. No retries of rejected candidates.
+4/6 final, 2 PASS, 2 REJECT, 2 CI. No Bazzite jobs for Batch 6 yet. No retries of rejected candidates.
+
+#717 final REJECT: hosted CI technical and exact buffer sentinel/cast-state correctness PASS, all 192 pairs. Paired preparation medians mode0 buffer SRV -76.810%, mode1 buffer UAV -55.551%, mixed -58.173%, null control +6.903%, ranged SRV -36.987%, ranged UAV stores -21.370%, texture SRV -0.803%, texture UAV +0.318%. 6/8 gates pass. No retry/handoff; no physical testing needed after rejection. Note test actual host execution with no shader output, not title game timing.
+#581 initial run 47985332761 completed success; actual native cross-reservation 3→2 kernel calls, pooled ~60.3→54.1µs per 32 calls; additional current-source invalidation and native control tests needed. Qualification head e29441aaa1963e8e5a37916cf13d9b66704877a3 adds actual single reservation/no-hint/remapped/free-reuse tests (96 intended timing pairs x128 native queries). Workflow also retains previous native boundary/planner cases. Inspect latest head run, all controls strict. No gate relaxation.
