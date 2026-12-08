@@ -1,0 +1,18 @@
+name: Adjacent query delivery verification
+on:
+  push:
+    branches: ['pr/batch5-779-query-verify-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - run: cargo test --locked -p victory-gpu --release --lib resolve_queries_rejects_overflowing_offset -- --nocapture --test-threads=1
+      - run: cargo test --locked -p victory-gpu --release --lib batch5_native_query_boundary -- --nocapture --test-threads=1
