@@ -4,7 +4,7 @@
 
 Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md), [Lead](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md). Max 16 KiB per active register. Sole PR publication owner; PR #2 stays stopped. Dev and Dev #2 each own 3 historical unmerged PRs at a time; they qualify separately against live new main using NEW synthetic benchmarks and hand off only qualified candidates. Do not duplicate their tests or start old work independently. Verify exact base/head, source scope, new synthetic benchmark evidence, correctness, activation, fallback and no known regressions; refresh base if needed and requalify material changes. Publish one new upstream PR at a time, never reopen old PRs. Verify actual mergeability. Use upstream conventional-commit title and four required headings. No game benchmarks, force pushes or upstream merges.
 
-Active publication queue: #580 (Dev qualified; PR verification pending).
+Active publication queue: #580, then #381, then #565 (Dev qualified; PR verification pending).
 
 Published #715 → [#799](https://github.com/lobomfz/VIctory-xmem/pull/799), open, non-draft, mergeable confirmed. Fresh main `56f83d7a82ec77c785d439f53d381813538ea9ae`, head `1e3a50f8b81840ec3d1f5ac0c883b7942631563a`, exactly 1 commit / 1 file. Target base and qualified candidate blob identities verified; both CI jobs successful and extended logs inspected (24 paired first-fill wins, 96 unaffected samples, sparse exactness). Publication SHA not itself benchmarked; no material source change. No old PR reopened.
 
@@ -56,3 +56,30 @@ Both tables use separate sample medians, percentage median of paired ratios; no 
 | Singleton | 1.550 | 1.500 | 0.00% | 1 → 1 |
 
 80 exact paired guard samples plus A/A, 63/64 target (non-singleton) wins, singleton median unchanged; no known regressions. Independent query-only old/cached test 512→1 calls, 16 samples exact. Failed native query remains single block; cache bounded by both allocation region and VirtualQuery uncommitted run. No GPU elapsed or FPS claim. Keep independent of #381; PR must verify live base and requalify any material overlapping watch.rs change before publication. No qualification workflow in public PR.
+
+## Dev batch 2 — remaining qualified candidates (2026-12-08)
+
+### #381 — perf(gpu): check clean guard coverage one bitmap word at a time
+- Tested live base `56f83d7a82ec77c785d439f53d381813538ea9ae`. Independent source [2700917](https://github.com/tommiehansen/VIctory-xmem/commit/2700917efb9a32dd7a313b57f0a5b04ab747a923), exactly one commit ahead/zero behind, only watch.rs. Qualification head `8bd17e9d1fc552fd3490618e673ec5733f127db7`, [Windows 47959588791](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47959588791); independent remap confirmation `ba6c691c6acec4f568617ce5a93e8e6752d003c3`, [47960915250](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47960915250). Both completed success. Artifacts batch2-381-evidence and batch2-381-confirm. Qualification changes test-only; production predicate unchanged. No qualification workflows in publication.
+- Actual guard path, 2048 calls per arm, 96 exact ABBA/BAAB arms. Same SeqCst word loads; empty/missing-piece/word boundaries, dirty last block and remapped alias exact. Normal/diagnostics check passed.
+
+| Clean blocks | Before ns/call | After ns/call | Paired delta | Wins |
+|---|---:|---:|---:|---:|
+| 2 | 42.285 | 40.894 | -3.26% | 8/8 |
+| 64 | 72.327 | 41.626 | -42.21% | 8/8 |
+| 256 | 167.078 | 45.654 | -72.49% | 8/8 |
+
+Dirty 2/64/256 paired deltas -0.146%, -2.842%, -9.466%. Remap +0.159%, -0.255%, +0.584%; initial 256-remap positive exceeded A/A median abs 0.452%, so independently confirmed with 64 fresh ABBA/BAAB blocks (32 actual guard calls per arm, plus matched A/A blocks). Confirmed baseline 370965.625 ns, candidate 370932.813 ns, paired median -0.0935%, A/A median abs 0.5590%, 36/64 wins; first/second halves -0.0524%/-0.1036%, ABBA/BAAB -0.2630%/+0.1339%. Exact all arms, no established remap regression. Initial positive disclosed, not erased. Independent from #580 despite shared watch.rs; recheck overlapping changes and requalify material changes if either lands first. CPU-only, no FPS claim.
+
+### #565 — perf(formats): reconstruct BC7 with packed BMI2 indices
+- Tested live base `56f83d7a82ec77c785d439f53d381813538ea9ae`; source [92b0e13](https://github.com/tommiehansen/VIctory-xmem/commit/92b0e1345896a4397e09c1afa5ee805a432849d8), exactly one commit ahead/zero behind, only bcpack.rs and bcpack/bc7_fast.rs. Formatted delivery [3761ef0](https://github.com/tommiehansen/VIctory-xmem/commit/3761ef0cc5532545b02f09bb414ba66aa49e28e6) on dev/batch2-565-delivery-20261208; formatting only, blob matches completed rustfmt audit [47960360640](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47960360640). Timed source 92b0e13, not formatting SHA. Windows/ARM64 [47959896313](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47959896313) head edcab042beacaae5fdb0d6c6698fab83f5f5a6cf (workflow only difference).
+- Attribution mandatory: SovietBearz0r [ReVIctory #55](https://github.com/ReTerryDavis/ReVIctory/pull/55), 09478adbb0557afeee874a2a79c42b79e7805f42; identical GPLv3 LICENSE blob f288702d2fa16d3cdf0035b15a9fcbc552cd88e7 at pinned refs. Preserve original module attribution and XMEM mode 4/5 rotation. Only BC7 packing delta; current scalar lane decoder unchanged, no historical AVX2 lane implementation imported. Opt-in VICTORY_BCPACK_FAST_BC7=1, conservative AVX2/SSE4.1/SSSE3/BMI2 gate, forced scalar precedence, ARM64 fallback. Windows default/packed/scalar dispatch 0/1/0, ARM64 0/0/0, exact bytes and truncated-stream behavior. Windows 55/0/9 and ARM64 52/0/8 pass/fail/ignored in both modes. Physical Ryzen 5 7500F CPU corroborates: 384 exact arms, 96/96 block wins, 12/12 workload gates, 16 unaffected pairs, 3 exact activation modes. Private CI mapping/evidence in private linux-ci worklog; do not expose private runner IDs/links/artifacts in upstream PR.
+
+| Physical CPU | Records | Dictionary mode | Before ms | After ms | Paired delta |
+|---|---:|---|---:|---:|---:|
+| Pack | 72960 | false | 9.561 | 2.086 | -78.17% |
+| Pack | 72960 | true | 7.729 | 1.693 | -78.24% |
+| Decode | 16384 | false | 4.989 | 3.632 | -27.54% |
+| Decode | 16384 | true | 4.998 | 3.647 | -26.58% |
+
+Physical pack range -77.25..-78.79%; decode -22.70..-30.83%. Unaffected BC1 paired +1.11894%, A/A median abs 1.14931%, declared control PASS. Windows 96/96 block wins, pack -79.76..-80.43%, decode -27.77..-29.87%; 72960 pack dictionary true 14.791→2.894 ms, 16384 decode true 9.444→6.818 ms. Windows BC1 +0.097%, A/A 4.322%. All 285 shipped controls, both dictionary modes, history and dictionary-reference exactness, unused-code rejection. CPU benchmarks against new scalar main, not prior SIMD baseline, no GPU/FPS inference. No known established regression, retain opt-in. PR verifies current base, source scope, mergeability and final formatting/build before sequential publication. 
