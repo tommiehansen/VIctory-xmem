@@ -5239,8 +5239,6 @@ impl State {
         let builder = crate::pipeline::is_builder(self.pipeline as This);
         self.flush_builder_barrier(list, builder);
         unsafe { list.list.Dispatch(x, y, z) };
-        #[cfg(feature = "diagnostics")]
-        list.mesh_end(mesh_stamp);
         if builder {
             self.record_builder_dispatch();
         }
@@ -6565,6 +6563,8 @@ impl State {
                 counter.map_or(0, |c| c.1),
             )
         };
+        #[cfg(feature = "diagnostics")]
+        list.mesh_end(mesh_stamp);
         if builder {
             self.record_builder_dispatch();
         }
