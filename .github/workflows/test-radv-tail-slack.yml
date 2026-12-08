@@ -1,0 +1,43 @@
+name: RADV upload tail slack qualification
+on:
+  push:
+    branches: ['ci/817-tail-slack-20261208']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Verify pinned Mesa patches and actual allocation expressions
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git show ba92b37b5b3209a74795bc673ecf83fcae48757c:patches/mesa.patch > evidence/candidate.patch
+          git init upstream
+          git -C upstream fetch --depth=1 https://github.com/lobomfz/VIctory-xmem.git f31bd1a5dbca386a3a3bb755f040b56abc4d49ac
+          git -C upstream show FETCH_HEAD:patches/mesa.patch > evidence/baseline.patch
+          git clone --depth=1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          git -C mesa rev-parse HEAD | tee evidence/mesa-pin.txt
+          grep -Fx fec8830e9c94b1d67f3d8469467d5529fb2978cd evidence/mesa-pin.txt
+          git -C mesa apply --check ../evidence/baseline.patch
+          git -C mesa apply ../evidence/baseline.patch
+          cp mesa/src/amd/vulkan/radv_cmd_buffer.c evidence/baseline.c
+          git -C mesa reset --hard HEAD
+          git -C mesa apply --check ../evidence/candidate.patch
+          git -C mesa apply ../evidence/candidate.patch
+          cp mesa/src/amd/vulkan/radv_cmd_buffer.c evidence/candidate.c
+          python3 tools/test-radv-tail-slack.py evidence/baseline.c evidence/candidate.c
+          cc -O2 -Wall -Wextra -Werror -fsanitize=undefined tail_slack.c -o tail_slack
+          ./tail_slack | tee evidence/result.txt
+          grep -F TAIL_SLACK_PASS evidence/result.txt
+          cp tail_slack.c evidence/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tail-slack-evidence
+          path: evidence/
