@@ -767,6 +767,37 @@ impl Registry {
         true
     }
 
+    #[cfg(windows)]
+    pub(crate) fn mapped_piece_views(&self,wanted:Option<&std::collections::BTreeSet<usize>>)
+        ->Vec<crate::semantic_pieces::native::View>{
+        self.pieces.as_ref().map_or_else(Vec::new,|book|book.mapped_views(self,wanted))
+    }
+
+    // All captures were obtained from stable CPU mappings before the GPU
+    // consumer. Validate every target and reserve capacity before publishing
+    // any generation; overlapping Map aliases retain the same placement.
+    #[cfg(windows)]
+    pub(crate) fn queue_persistent_map_writes(&mut self,
+        writes:Vec<(crate::semantic_pieces::native::View,u64,Span,Vec<u8>,crate::host::send::StagedCapture)>)->bool{
+        for (view,stamp,span,bytes,source) in &writes{
+            if !self.current(view.version) || !view.binding.mapped_stamp_current(*stamp) ||
+                self.native_cpu_copy_targets(*span).as_deref()!=Some(&[(view.version,*span)][..]) ||
+                bytes.len()!=span.len() || source.len()!=span.len(){return false;}
+        }
+        let Some(bytes)=writes.iter().try_fold(0usize,|sum,(_,_,span,_,_)|sum.checked_add(span.len()))else{return false;};
+        if !self.pieces.as_mut().is_some_and(|book|book.reserve_fill_batch(bytes,writes.len())){return false;}
+        for (view,_,span,bytes,source) in writes{
+            let key=(view.version.span.start(),view.version.lifetime);
+            let old=self.allocations[&key].version;
+            let next=Version{generation:self.next(),..old};
+            assert!(self.pieces.as_mut().expect("preflighted map writes")
+                .queue_fill_captured(old,next,span,source),"preflighted persistent Map publication");
+            self.allocations.get_mut(&key).expect("live map write").version=next;
+            view.binding.mapped_published(span,&bytes);
+        }
+        true
+    }
+
     // Capture every intersection of a multi-Piece title fill before
     // publishing any generation. The caller holds stable_mapping and
     // the registry lock; an unreadable later span cannot partially commit.
