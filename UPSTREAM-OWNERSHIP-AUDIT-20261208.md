@@ -30,3 +30,6 @@ User directive: avoid any duplicate implementation of another contributor's open
 
 ## Gate for ALL new work
 Before coding or queueing, fetch all open upstream PRs (paginate), inspect competing author-specific commits and changed symbols, record exact head and scope disposition: duplicate -> stop and link external PR; shared area -> coordinate and prove disjoint; distinct -> continue. Repeat before publication. No claim that unopened work or unannounced branches are visible. All existing correctness/performance gates and current user qualification directives remain; no gate waiver. Do not force-push, close external PRs or silently combine rejected external alternatives. Lead may reallocate freed capacity to disjoint work; PR #1 accepts only qualified handoffs.
+
+## Incremental refresh — main 7859d827
+#810 merged; 185 open, 31 ours/154 external. New [#882](https://github.com/lobomfz/VIctory-xmem/pull/882) @delacor, head55387795: prompt icons, GFx and input, modifies DirectStorage zlib post-processing to preserve payload length. Distinct from Dev's scheduler single-scan scope; preserve title write/postprocessing semantics if integrating. No duplicate icon/input/decompression patch. Current scheduler candidate rejected independently.
