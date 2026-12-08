@@ -62,6 +62,11 @@ pub(super) fn scalar(vb:&[u8],count:usize,stride:usize,bias:[f32;3],scale:[f32;3
 #[inline]
 pub(super) fn auto(vb:&[u8],count:usize,stride:usize,bias:[f32;3],scale:[f32;3],swizzle:u32,stage:&mut Vec<u8>)->([f32;3],[u64;5]) {
     decode(vb,count,stride,bias,scale,swizzle,stage)
+        .map(|result| {
+            #[cfg(all(test, feature = "diagnostics"))]
+            super::quant24_bench::SIMD_JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            result
+        })
         .unwrap_or_else(||scalar(vb,count,stride,bias,scale,swizzle,stage))
 }
 
