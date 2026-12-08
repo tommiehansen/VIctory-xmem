@@ -717,6 +717,40 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 #[cfg(test)]
 pub(crate) static SEMANTIC_EVENT_ASKS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
+// A non-resetting availability probe is only a negative admission hint.
+// A successful answer is never a dirty-page or mapping proof; every
+// optimized event still uses the original exact semantic_event_cut.
+pub(crate) fn semantic_watch_available(start:usize,end:usize)->bool{
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    if start%PAGE!=0 || end.checked_sub(start).is_none_or(|len|len<PAGE){return false;}
+    let mut found=[0usize;PARTS];
+    let mut count=found.len();
+    let mut granularity=0u32;
+    unsafe{GetWriteWatch(0,start as *const _,PAGE,found.as_mut_ptr().cast(),&mut count,&mut granularity)==0}
+        && granularity as usize==KERNEL_PAGE
+}
+
+#[cfg(test)]
+#[test]
+fn dr15_semantic_watch_availability_exact(){
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,GetWriteWatch,MEM_RESERVE,MEM_COMMIT,MEM_RELEASE,PAGE_READWRITE};
+    let flags=MEM_RESERVE|MEM_COMMIT;
+    let watched=unsafe{VirtualAlloc(std::ptr::null(),PAGE,flags|0x20_0000,PAGE_READWRITE)} as usize;
+    let untracked=unsafe{VirtualAlloc(std::ptr::null(),PAGE,flags,PAGE_READWRITE)} as usize;
+    assert_ne!(watched,0);assert_ne!(untracked,0);
+    unsafe{(watched as *mut u8).write_volatile(0x5a);}
+    assert!(semantic_watch_available(watched,watched+PAGE));
+    assert!(!semantic_watch_available(untracked,untracked+PAGE));
+    assert!(!semantic_watch_available(watched+1,watched+PAGE));
+    assert!(!semantic_watch_available(watched,watched+1));
+    let mut found=[0usize;PARTS];let mut count=found.len();let mut granularity=0u32;
+    assert_eq!(unsafe{GetWriteWatch(1,watched as *const _,PAGE,found.as_mut_ptr().cast(),&mut count,&mut granularity)},0);
+    assert_eq!(count,1);assert_eq!(found[0],watched);
+    assert_ne!(unsafe{VirtualFree(watched as *mut _,0,MEM_RELEASE)},0);
+    assert_ne!(unsafe{VirtualFree(untracked as *mut _,0,MEM_RELEASE)},0);
+    println!("DR15_WATCH_AVAILABILITY_EXACT nonreset=1 untracked=1 boundaries=1");
+}
+
 /// Fresh exact 4 KiB dirty masks for an immutable event snapshot.
 /// Share the existing reset authority and page journal; another refresh
 /// may have reset the kernel's bits since the snapshot. Its journal

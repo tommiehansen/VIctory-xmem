@@ -40,7 +40,9 @@ for i,mode in enumerate(m.ORDER):
         assert marker['dense_asks']=='48' and marker['recovered']=='16' and marker['sparse_bytes']=='147456'
     else:
         assert marker['dense_asks']=='0' and marker['recovered']=='0' and marker['sparse_bytes']=='0'
-    assert f'DR15_JOURNAL_SUSTAINED_EXACT fallbacks={24 if args.watched else 33 if enabled else 0} rearmed=1' in text if enabled else 'DR15_JOURNAL_SUSTAINED_EXACT fallbacks=0 rearmed=1' in text
+    assert text.count(f'DR15_JOURNAL_ADMISSION_EXACT effective={2 if enabled and args.watched else 0}')==1
+    assert text.count('DR15_JOURNAL_FAST_FALLBACK_EXACT count=0')==1
+    assert f'DR15_JOURNAL_SUSTAINED_EXACT fallbacks={24 if enabled and args.watched else 0} rearmed=1' in text
     assert 'test result: ok. 1 passed; 0 failed;' in text
     groups.append(rows)
 lines=['## Journal-only conservative dirty-page capture','', '| Workload | Metric | Baseline | Candidate | Change | Assessment |','|---|---|---:|---:|---:|---|']

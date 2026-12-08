@@ -883,6 +883,9 @@ fn dr15_heap_journal_warp_exact(){
     events::hooked();events::graphics_hooked();
     events::reserved(base,N,0,0x27,0);events::graphics_cards_own(&[]);
     let replica=unsafe{admit(Span::new(base,N).unwrap(),host.uav_buffer(N as u64).unwrap(),false,false)}.unwrap();
+    let effective=events::test_heap_mode();
+    assert_eq!(effective,if enabled&&watched{2}else{0});
+    println!("DR15_JOURNAL_ADMISSION_EXACT effective={effective}");
     let back=host.read_back_buffer(N as u64).unwrap();
     let list=host.new_list().unwrap();
     let consume=|expected:&[u8]|{
@@ -902,6 +905,7 @@ fn dr15_heap_journal_warp_exact(){
     assert_eq!(consume(&expected),N as u64);
     for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
     assert_eq!(consume(&expected),N as u64);
+    let all_asks_before=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
     let sparse_before=crate::semantic_heap::JOURNAL_CAPTURED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let fallback_before=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
     let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
@@ -967,7 +971,9 @@ fn dr15_heap_journal_warp_exact(){
     }
     assert_eq!(recovered,if enabled&&watched{16}else{0});
     let fast_fallbacks=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)-fallback_before;
-    assert_eq!(fast_fallbacks,if enabled&&!watched{144}else{0});
+    assert_eq!(fast_fallbacks,0);
+    let all_asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-all_asks_before;
+    assert_eq!(all_asks,if enabled&&watched{144}else{0});
     println!("DR15_JOURNAL_FAST_FALLBACK_EXACT count={fast_fallbacks}");
     println!("DR15_JOURNAL_WORKLOAD_EXACT scenario=recovery enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
@@ -984,7 +990,7 @@ fn dr15_heap_journal_warp_exact(){
         assert_eq!(consume(&expected),N as u64);
     }
     let fallbacks=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)-before;
-    assert_eq!(fallbacks,if enabled{if watched{24}else{33}}else{0});
+    assert_eq!(fallbacks,if enabled&&watched{24}else{0});
     expected[17]=0x9a;
     unsafe{((base+17) as *mut u8).write_volatile(0x9a);}
     for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}

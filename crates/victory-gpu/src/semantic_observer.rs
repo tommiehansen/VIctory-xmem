@@ -1411,6 +1411,30 @@ pub fn freed(at: usize, len: usize) {
 // The graphics detours use the same registry. Diagnostic installation is
 // independent of enabling a replica; no legacy synchronization is bypassed.
 static GRAPHICS_ACTIVE: AtomicBool = AtomicBool::new(false);
+// Select the whole-proof fallback at admission, not on every callback.
+// The effective mode is only a hint; stale modes cannot authorize a cut.
+#[cfg(windows)]
+static GRAPHICS_HEAP_MODE:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(0);
+#[cfg(windows)]
+fn requested_heap_mode()->u8{
+    static MODE:OnceLock<u8>=OnceLock::new();
+    *MODE.get_or_init(||{
+        if std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1"){1}
+        else if std::env::var("VICTORY_HEAP_JOURNAL").as_deref()==Ok("1"){2}
+        else{0}
+    })
+}
+#[cfg(windows)]
+fn publish_heap_mode(span:Span){
+    let mode=match requested_heap_mode(){
+        2 if !crate::watch::semantic_watch_available(span.start(),span.end())=>0,
+        mode=>mode,
+    };
+    GRAPHICS_HEAP_MODE.store(mode,Ordering::Release);
+}
+#[cfg(all(windows,test))]
+pub(crate) fn test_heap_mode()->u8{GRAPHICS_HEAP_MODE.load(Ordering::Acquire)}
+
 #[cfg(all(windows,feature="diagnostics"))]
 static GRAPHICS_AUDIT_ACTIVE:AtomicBool=AtomicBool::new(false);
 #[cfg(windows)]
@@ -1425,6 +1449,10 @@ pub fn graphics_hooked() {
         with_registry(|r|r.graphics.enable_audit());
         #[cfg(all(windows,feature="diagnostics"))]
         GRAPHICS_AUDIT_ACTIVE.store(true,Ordering::Release);
+    }
+    #[cfg(windows)]
+    if !GRAPHICS_ACTIVE.load(Ordering::Acquire){
+        GRAPHICS_HEAP_MODE.store(u8::from(requested_heap_mode()==1),Ordering::Release);
     }
     GRAPHICS_ACTIVE.store(true,Ordering::Release);
 }
@@ -1621,12 +1649,7 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
         {
             // Opt-in larp-amd #248 candidate. Small events retain the
             // original path without consulting the snapshot registry.
-            static MODE:std::sync::OnceLock<u8>=std::sync::OnceLock::new();
-            let mode=if len>=1<<20{*MODE.get_or_init(||{
-                if std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1"){1}
-                else if std::env::var("VICTORY_HEAP_JOURNAL").as_deref()==Ok("1"){2}
-                else{0}
-            })}else{0};
+            let mode=if len>=1<<20{GRAPHICS_HEAP_MODE.load(Ordering::Acquire)}else{0};
             // A separate default-off conservative journal candidate.
             // Forced byte dedup retains its original path and gates.
             let bypass=mode==2 && JOURNAL_BYPASS.with(|h|
@@ -1753,6 +1776,7 @@ pub(crate) fn begin_graphics(span:Span,gpu_initialized:bool,diagnostic:bool,
         if crate::inplace::shown_bytes(span.start(),span.len()).is_some(){return None;}
         let mut result=None;
         with_registry(|r| {result=r.graphics.begin_staged(span,gpu_initialized,diagnostic,arena,read_exact);});
+        if result.is_some(){publish_heap_mode(span);}
         result
     }).flatten()
 }
@@ -1764,6 +1788,7 @@ pub(crate) fn begin_graphics_full(span:Span,arena:Option<crate::host::send::Even
         if crate::inplace::shown_bytes(span.start(),span.len()).is_some() || crate::inplace::semantic_aliased(span.start(),span.len()){return None;}
         let mut result=None;
         with_registry(|r|result=r.graphics.begin_staged_full(span,arena,read_exact));
+        if result.is_some(){publish_heap_mode(span);}
         result
     }).flatten()
 }
