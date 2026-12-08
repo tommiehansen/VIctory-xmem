@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "0d8af23e295e7aaf59da27fbe5530c8d8dcd0a27",
+  "inputs": {
+    "job/export.py": "bb9fa2e87b84d8932823edbdfccc3a7d5a531b60",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch12-enhanced-copy-barrier-legality"
+}
