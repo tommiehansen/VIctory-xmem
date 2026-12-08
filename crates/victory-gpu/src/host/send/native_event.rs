@@ -326,6 +326,7 @@ pub(in crate::host) fn snapshot_shadow(
     #[cfg(not(target_arch="x86_64"))]
     std::sync::atomic::fence(Ordering::SeqCst);
     if !crate::semantic_title::confirm_native(shadow.span().0 as usize,ranges) {
+        STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
         give_back(memory);
         return None;
     }
