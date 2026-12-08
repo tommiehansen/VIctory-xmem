@@ -4004,6 +4004,26 @@ mod parts_tests {
 mod tests {
     use super::*;
 
+    // verbatim upstream recursive traversal with the same injected kernel boundary
+    fn batch6_original_ask_run(
+        pieces: &[(usize, usize)],
+        asked: &mut Vec<(usize, usize)>,
+        written: &mut Vec<(usize, u16)>,
+        query: &mut impl FnMut(usize, usize) -> Option<Vec<(usize, u16)>>,
+    ) {
+        if pieces.len() < 2 { return; }
+        let first = pieces[0].0;
+        let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+        if let Some(pages) = query(first, last) {
+            written.extend(pages);
+            asked.push((first, last));
+            return;
+        }
+        let (a, b) = pieces.split_at(pieces.len() / 2);
+        batch6_original_ask_run(a, asked, written, query);
+        batch6_original_ask_run(b, asked, written, query);
+    }
+
     fn reservation_fixture(use_hints: bool) -> (Vec<(usize, usize)>, Vec<(usize, u16)>, usize) {
         let hints = BTreeMap::from([(0, 16), (16, 32), (32, 48), (48, 64)]);
         let pieces: Vec<_> = (0..64).step_by(2).map(|p| (p, p + 1)).collect();
@@ -4018,7 +4038,11 @@ mod tests {
         let mut hint = |pieces: &[(usize, usize)]| {
             if use_hints { watch_reservation_cut(pieces, &hints) } else { None }
         };
-        ask_run_with(&pieces, &mut asked, &mut written, &mut query, &mut hint);
+        if use_hints {
+            ask_run_with(&pieces, &mut asked, &mut written, &mut query, &mut hint);
+        } else {
+            batch6_original_ask_run(&pieces, &mut asked, &mut written, &mut query);
+        }
         (asked, written, queries)
     }
 
@@ -4088,7 +4112,11 @@ mod tests {
                         let mut query=|f,l|{queries+=1;kernel_written(f,l)};
                         let mut hint=|pieces:&[(usize,usize)]|if legacy{None}else{known_watch_cut(pieces)};
                         let began=std::time::Instant::now();
-                        ask_run_with(&pieces,&mut asked,&mut written,&mut query,&mut hint);
+                        if legacy {
+                            batch6_original_ask_run(&pieces,&mut asked,&mut written,&mut query);
+                        } else {
+                            ask_run_with(&pieces,&mut asked,&mut written,&mut query,&mut hint);
+                        }
                         elapsed+=began.elapsed().as_nanos();
                         assert_eq!(asked,[(first,first+7)]);assert_eq!(written,expected);assert_eq!(queries,1);
                     }
@@ -4148,7 +4176,11 @@ mod tests {
                         if arm == 1 { known_watch_cut(pieces) } else { None }
                     };
                     let started = std::time::Instant::now();
-                    ask_run_with(&pieces, &mut asked, &mut written, &mut query, &mut hint);
+                    if arm == 0 {
+                        batch6_original_ask_run(&pieces,&mut asked,&mut written,&mut query);
+                    } else {
+                        ask_run_with(&pieces,&mut asked,&mut written,&mut query,&mut hint);
+                    }
                     elapsed += started.elapsed().as_nanos();
                     assert_eq!(asked, [(first, first + 2), (first + 4, first + 6)]);
                     assert_eq!(written, expected);
