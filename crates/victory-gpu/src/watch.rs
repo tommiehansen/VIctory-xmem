@@ -2042,6 +2042,7 @@ pub fn title_memory_allocated(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    crate::semantic_title::invalidated(at, len);
     crate::descriptor::host::remapped(at, len);
     let g = guards(Site::Allocated);
     let blocks: Vec<usize> = g
@@ -3550,6 +3551,9 @@ pub fn title_memory_remapping() -> Remapping {
     // For the title's own threads ([`came_back`]).
     install();
     let changing = MAPPING.lock().unwrap_or_else(|e| e.into_inner());
+    // Until physical alias coverage is qualified, any mapping transaction
+    // revokes the diagnostic structural certificate. No new mapping lock.
+    crate::semantic_title::invalidated(0, 0);
     CHANGING.set((true, false));
     Remapping(changing)
 }
@@ -3565,6 +3569,7 @@ pub fn title_memory_remapping() -> Remapping {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::semantic_title::invalidated(at, len);
     crate::texback::remapped(at, len);
     open(
         &mut title_memory_changed(at, len),
@@ -3580,6 +3585,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::semantic_title::invalidated(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -3748,6 +3754,7 @@ pub fn title_memory_mapped_batch(runs: &[(usize, usize, usize, u64, bool)]) {
 }
 
 pub fn title_memory_freed(at: usize, len: usize) {
+    crate::semantic_title::invalidated(at, len);
     if len != 0 {
         crate::descriptor::host::remapped(at, len);
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
