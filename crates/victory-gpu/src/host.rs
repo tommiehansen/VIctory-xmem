@@ -5153,6 +5153,13 @@ impl Host {
         self.settle(WHY_SYNC);
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_map_execute_late_then(&self,first:&HostList,second:&HostList){
+        assert_ne!(self.execute_own(first),0);
+        assert_ne!(self.execute_own(second),0);
+        self.settle(WHY_SYNC);
+    }
+
     pub(crate) fn queue_drained<T>(&self, f: impl FnOnce() -> T) -> T {
         use windows::core::{GUID, HRESULT, Interface};
         const INTEROP: GUID = GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
@@ -5252,9 +5259,19 @@ impl Host {
                 directory|=d.piece_directory_reader.is_some();
                 if let Some(leases)=&d.piece_leases{ids.extend(leases.keys().copied());}
             }
-            if (directory || !ids.is_empty()) &&
-                !crate::semantic_observer::flush_persistent_maps(self,if directory{None}else{Some(&ids)}){
-                fail(format_args!("persistent native Map write lacks a current ownership proof"));
+            if directory || !ids.is_empty(){
+                let wanted=if directory{None}else{Some(&ids)};
+                // An earlier GPU flight may land into the CPU scopes that
+                // preparation is about to inspect. Wait only for overlapping
+                // ranges, with neither the registry nor a Map mutex held.
+                if late && !line().written.is_empty(){
+                    let ranges=crate::semantic_observer::persistent_map_read_ranges(wanted)
+                        .unwrap_or_else(||fail(format_args!("persistent native Map scope lookup failed")));
+                    relay_wait(WHY_READ,|line|ranges.iter().all(|&(from,to)|!touches(&line.written,from,to)));
+                }
+                if !crate::semantic_observer::flush_persistent_maps(self,wanted){
+                    fail(format_args!("persistent native Map write lacks a current ownership proof"));
+                }
             }
         }
         ahead.part(split::FLIGHTS);
