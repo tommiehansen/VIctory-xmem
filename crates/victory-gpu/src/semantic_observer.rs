@@ -1551,6 +1551,69 @@ pub(crate) mod dedup_profile{
     }
 }
 
+// Thread-local hints can only select the original full-copy path. They
+// are not journal proofs, cannot authorize a sparse copy, and do not
+// survive admission epoch changes. A full capture invalidates old cuts.
+#[cfg(windows)]
+struct JournalBypass {
+    epoch:u64,
+    entries:[(usize,usize,u8);8],
+    next:usize,
+}
+#[cfg(windows)]
+impl JournalBypass {
+    const fn new()->Self{Self{epoch:0,entries:[(0,0,0);8],next:0}}
+    fn reset_epoch(&mut self,epoch:u64){
+        if self.epoch!=epoch{
+            *self=Self::new();
+            self.epoch=epoch;
+        }
+    }
+    fn skip(&mut self,epoch:u64,at:usize,len:usize)->bool{
+        self.reset_epoch(epoch);
+        if epoch==0{return false;}
+        if let Some(entry)=self.entries.iter_mut().find(|e|e.0==at && e.1==len && e.2!=0){
+            if entry.2!=u8::MAX{entry.2-=1;}
+            return true;
+        }
+        false
+    }
+    fn remember(&mut self,epoch:u64,at:usize,len:usize,count:u8){
+        self.reset_epoch(epoch);
+        if epoch==0 || count==0{return;}
+        if let Some(entry)=self.entries.iter_mut().find(|e|e.0==at && e.1==len){
+            entry.2=count;
+        }else{
+            self.entries[self.next]=(at,len,count);
+            self.next=(self.next+1)%self.entries.len();
+        }
+    }
+}
+#[cfg(windows)]
+thread_local!{
+    static JOURNAL_BYPASS:std::cell::RefCell<JournalBypass>=const{std::cell::RefCell::new(JournalBypass::new())};
+}
+#[cfg(all(windows,test))]
+pub(crate) static JOURNAL_FAST_FALLBACKS:AtomicU64=AtomicU64::new(0);
+
+#[cfg(all(windows,test))]
+#[test]
+fn dr15_journal_bypass_hint_exact(){
+    let mut hints=JournalBypass::new();
+    hints.remember(1,0x10000,1<<20,8);
+    assert!(!hints.skip(1,0x20000,1<<20));
+    for _ in 0..8{assert!(hints.skip(1,0x10000,1<<20));}
+    assert!(!hints.skip(1,0x10000,1<<20));
+    hints.remember(1,0x10000,1<<20,u8::MAX);
+    for _ in 0..32{assert!(hints.skip(1,0x10000,1<<20));}
+    assert!(!hints.skip(2,0x10000,1<<20));
+    for i in 0..9{hints.remember(2,0x10000+i*(1<<20),1<<20,8);}
+    assert!(!hints.skip(2,0x10000,1<<20));
+    assert!(hints.skip(2,0x10000+8*(1<<20),1<<20));
+    assert!(!hints.skip(0,0x10000+8*(1<<20),1<<20));
+    println!("DR15_JOURNAL_BYPASS_EXACT cooldown=8 sticky=1 epoch=1 bounded=8");
+}
+
 pub fn graphics_written(at:usize,len:usize,_event:u8) {
     if !graphics_on() { return; }
     if let Some(span)=Span::new(at,len) {
@@ -1566,10 +1629,16 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
             })}else{0};
             // A separate default-off conservative journal candidate.
             // Forced byte dedup retains its original path and gates.
-            if mode==2{
+            let bypass=mode==2 && JOURNAL_BYPASS.with(|h|
+                h.borrow_mut().skip(GRAPHICS_EPOCH.load(Ordering::Acquire),at,len));
+            #[cfg(test)]
+            if bypass{JOURNAL_FAST_FALLBACKS.fetch_add(1,Ordering::Relaxed);}
+            if mode==2 && !bypass{
                     let ticket=REGISTRY.get().and_then(|registry|
                         registry.lock().unwrap_or_else(|e|e.into_inner()).graphics.journal_ticket(span));
                     if let Some(capture)=ticket.map(|ticket|ticket.capture()){
+                        let hint=capture.bypass_hint();
+                        let hint_epoch=GRAPHICS_EPOCH.load(Ordering::Acquire);
                         let arena=if capture.full() && len>4<<20{
                             crate::host::host().and_then(|host|crate::host::send::EventStaging::reserve_dedicated(host,len))
                         }else{None};
@@ -1578,6 +1647,9 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
                         if let Some(owed)=result{
                             if let Some(copy)=owed{
                                 if !copy.finish(){with_registry(|r|r.graphics.invalidate(span));}
+                            }
+                            if hint!=0 && GRAPHICS_EPOCH.load(Ordering::Acquire)==hint_epoch{
+                                JOURNAL_BYPASS.with(|h|h.borrow_mut().remember(hint_epoch,at,len,hint));
                             }
                             return;
                         }

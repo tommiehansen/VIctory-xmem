@@ -591,8 +591,8 @@ impl JournalTicket {
         // Copy dirty pages even when their bytes equal the prior version.
         // Dense or fragmented spans use the original full copy; after
         // eight such calls, rearm the journal from a fresh full capture.
-        let runs=journal_runs(&masks,self.span.len());
-        let dense=selected*2>=self.span.len()/4096 || runs.is_none();
+        let runs=if selected*2>=self.span.len()/4096{None}else{journal_runs(&masks,self.span.len())};
+        let dense=runs.is_none();
         JournalCapture{ticket:self,runs:if dense{None}else{runs},cut,
             cooldown:if dense{8}else{0},unavailable:false}
     }
@@ -601,6 +601,10 @@ impl JournalTicket {
 #[cfg(windows)]
 impl JournalCapture {
     pub(crate) fn full(&self)->bool{self.runs.is_none()}
+    // Only a conservative full-copy hint. Never authorizes skipping bytes.
+    pub(crate) fn bypass_hint(&self)->u8{
+        if self.unavailable{u8::MAX}else{self.cooldown}
+    }
 }
 
 // Never bridge a clean gap with newly read live bytes. A later write

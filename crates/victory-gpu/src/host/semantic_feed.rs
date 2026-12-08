@@ -903,6 +903,7 @@ fn dr15_heap_journal_warp_exact(){
     for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
     assert_eq!(consume(&expected),N as u64);
     let sparse_before=crate::semantic_heap::JOURNAL_CAPTURED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
+    let fallback_before=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
     let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
     for frame in 0..16usize{
         let start=std::time::Instant::now();
@@ -965,6 +966,9 @@ fn dr15_heap_journal_warp_exact(){
         uploaded+=bytes;
     }
     assert_eq!(recovered>0,enabled&&watched);
+    let fast_fallbacks=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)-fallback_before;
+    assert_eq!(fast_fallbacks,if enabled{if watched{48}else{144}}else{0});
+    println!("DR15_JOURNAL_FAST_FALLBACK_EXACT count={fast_fallbacks}");
     println!("DR15_JOURNAL_WORKLOAD_EXACT scenario=recovery enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
     println!("DR15_JOURNAL_GPU_EXACT enabled={} watched={} dense_asks={asks} recovered={recovered} sparse_bytes={sparse}",
