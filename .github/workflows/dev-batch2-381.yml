@@ -1,0 +1,29 @@
+name: Batch 2 native clean guard qualification
+on:
+  push:
+    branches: ['dev/batch2-381-20261208']
+permissions:
+  contents: read
+jobs:
+  guard:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - run: cargo test --locked --release -p victory-gpu --lib clean_range_word_scan_matches_set_bit_count -- --nocapture
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib clean_guard_production_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee guard.log
+          test "$(grep -c 'CLEAN_GUARD_PAIRED .*oracle=exact' guard.log)" -eq 96
+          cargo test --locked --release -p victory-gpu --lib batch2_guard_dirty_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee dirty.log
+          test "$(grep -c 'BATCH2_GUARD_DIRTY .*oracle=exact' dirty.log)" -eq 96
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch2-381-evidence
+          path: |
+            guard.log
+            dirty.log

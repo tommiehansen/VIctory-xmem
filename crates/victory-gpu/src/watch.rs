@@ -4763,6 +4763,49 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "native paired dirty and remapped guard timing"]
+    fn batch2_guard_dirty_paired() {
+        use std::{hint::black_box,time::Instant};
+        for blocks in [2usize,64,256] {
+            let size=blocks*BLOCK;
+            let (section,view,other)=two_views(size);
+            let all=(0..blocks).map(|i|(view+i*BLOCK)/PAGE).collect::<Vec<_>>();
+            assert_eq!(guard(view,view+size),Some(all.clone()));
+            for mode in ["dirty","remap"] {
+                let run=|baseline:bool| {
+                    CLEAN_SCAN_BASELINE.set(baseline);
+                    let mut ns=0u128;
+                    for i in 0..32 {
+                        if mode=="dirty" {
+                            unsafe { ((other+(blocks-1)*BLOCK+8) as *mut u8).write(i as u8); }
+                        } else {
+                            title_memory_remapped(other,size);
+                            crate::inplace::title_memory_view(other,size,section,0);
+                        }
+                        CLEAN_SCAN_CALLS.set(0);
+                        let start=Instant::now();
+                        let got=black_box(guard(view,view+size));
+                        ns+=start.elapsed().as_nanos();
+                        assert_eq!(CLEAN_SCAN_CALLS.get(),1);
+                        if mode=="dirty" { assert_eq!(got,Some(vec![all[blocks-1]])); }
+                        else { assert_eq!(got,Some(all.clone())); }
+                        assert_eq!(guard(view,view+size),Some(Vec::new()));
+                    }
+                    ns as f64/32.0
+                };
+                let _=(run(true),run(false));
+                for pair in 0..16 {
+                    let (a,b)=if pair%2==0 {(run(true),run(false))} else {let b=run(false);(run(true),b)};
+                    let (aa1,aa2)=(run(true),run(true));
+                    println!("BATCH2_GUARD_DIRTY blocks={blocks} mode={mode} pair={pair} baseline_ns={a:.2} candidate_ns={b:.2} aa1_ns={aa1:.2} aa2_ns={aa2:.2} oracle=exact");
+                }
+            }
+            CLEAN_SCAN_BASELINE.set(false);
+            drop_views(section,&[view,other],size);
+        }
+    }
+
     /// A view of guarded pages is mapped anew: it is writable, so the
     /// guarded view checks its pages again (and guards the new view).
     #[test]
