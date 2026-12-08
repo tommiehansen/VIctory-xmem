@@ -42,6 +42,8 @@ const RTV_RING: u32 = 1024;
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
+    // lazily created: legacy-only sessions do not allocate another queue.
+    semantic_copy: OnceLock<Option<SemanticCopy>>,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
@@ -402,7 +404,10 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let h=host();
+    crate::pool::room(h.and_then(|h| h.video_memory()));
+    if let Some(h)=h {crate::semantic_observer::maintain_pieces(h);}
+    crate::memory::maintain_piece_directory();
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -686,7 +691,9 @@ struct CardClock {
     state: Mutex<(
         u64,
         Option<(crate::clock::Instant, u64)>,
-        Option<(ID3D12Fence, u64)>,
+        // A synchronous native consumer's completion is observed by the
+        // submitting thread, not by a second fence waiter.
+        Option<u64>,
     )>,
     sent: std::sync::Condvar,
 }
@@ -705,19 +712,16 @@ fn card_clock_watch(clock: &'static CardClock) {
     };
     let mut seen = 0;
     loop {
-        let (target, fence, value) = {
+        let target = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.0 == seen {
+            while state.0 == seen || state.2.is_some() {
                 state = clock.sent.wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            let (fence, value) = state
-                .2
-                .as_ref()
-                .map_or((&clock.fence, state.0), |(fence, value)| (fence, *value));
-            (state.0, fence.clone(), value)
+            state.0
         };
         unsafe {
-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok()
+            if clock.fence.GetCompletedValue() < target
+                && clock.fence.SetEventOnCompletion(target, event).is_ok()
             {
                 WaitForSingleObject(event, INFINITE);
             }
@@ -1058,6 +1062,7 @@ fn create() -> windows::core::Result<Host> {
         Ok(Host {
             device,
             queue,
+            semantic_copy: OnceLock::new(),
             fence,
             submitted: Mutex::new(0),
             event,
@@ -2008,7 +2013,7 @@ fn joined<T>(lists: Vec<T>, cuts: &[usize], joints: Vec<T>) -> Vec<T> {
 type Note = (String, Option<(u64, u64)>);
 
 type States =
-    std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+    std::collections::HashMap<usize, (u32, u32, std::sync::Arc<crate::resource::HostTexture>, bool)>;
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -2796,6 +2801,37 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 =
 /// have their own.
 static CARD_LISTS: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
+// Adapted from iceboerg00/larp-amd 52b27468, host.rs copy_send/behind_copies
+// (GPL-3.0-or-later). VIctory has one direct queue and one persistent mutable
+// replica; its previous consumer must precede the next overwrite.
+struct SemanticCopy {
+    queue: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    lists: Mutex<Vec<Prelude>>,
+}
+impl SemanticCopy {
+    fn new(device:&ID3D12Device)->Option<Self> {
+        unsafe {
+            Some(Self {
+                queue:device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type:D3D12_COMMAND_LIST_TYPE_COPY,..Default::default()
+                }).ok()?,
+                fence:device.CreateFence(0,D3D12_FENCE_FLAG_NONE).ok()?,
+                lists:Mutex::new(Vec::new()),
+            })
+        }
+    }
+    fn list(&self,device:&ID3D12Device)->Option<Prelude> {
+        if let Some(list)=self.lists.lock().unwrap_or_else(|e|e.into_inner()).pop(){return Some(list);}
+        unsafe {
+            let allocator:ID3D12CommandAllocator=device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY).ok()?;
+            let list:ID3D12GraphicsCommandList=device.CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_COPY,&allocator,None).ok()?;
+            list.Close().ok()?;
+            Some((allocator,list))
+        }
+    }
+}
+
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
     /// The copies whose card side was brought up to date, alive until the
@@ -2805,6 +2841,14 @@ struct CardPlan {
     list: Prelude,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// Immutable event uploads and their persistent destination; owned until
+    /// the same consumer fence as the normal shadow sends completes.
+    events: Option<send::EventUpload>,
+    piece_uploads:Vec<crate::semantic_pieces::native::PieceUpload>,
+    // Native copy-only prelude recorded for the consumer's own queue call.
+    inline: bool,
+    copy_queue: bool,
+    extra_copy: Option<Prelude>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2836,11 +2880,29 @@ enum Step {
     Placed(place::Placed),
 }
 
+// Native deferred writes keep the original placement and system mapping
+// alive/proved until completion. Never dereference a synthetic address.
+struct NativeValueWrite {
+    address:u64,
+    view:crate::semantic_pieces::native::View,
+    ticket:crate::texback::RawWrite,
+    what:crate::queue::Written,
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    /// This list can consume the persistent semantic replica. Independent
+    /// internal host work must not advance its title event version.
+    semantic_uses:bool,
+    // Lazily allocated only for direct native piece bindings.
+    piece_leases:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::native::Binding>>>,
+    piece_directory_reader:Option<std::sync::Arc<crate::semantic_pieces::DirectoryReader>>,
+    piece_writers:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::PieceWriter>>>,
+    native_cpu_copies:Vec<(ID3D12Resource,crate::texback::RawWrite)>,
+    native_values:Vec<NativeValueWrite>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -2861,6 +2923,8 @@ struct Deferred {
     >,
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
+    #[cfg(feature = "diagnostics")]
+    semantic_audit_reads: std::collections::BTreeSet<(usize,usize)>,
     refreshed: std::collections::HashSet<
         (usize, usize, usize),
         std::hash::BuildHasherDefault<AddressHash>,
@@ -2924,6 +2988,18 @@ struct Deferred {
 }
 
 impl Deferred {
+    // Exactly the work performed or inspected by the second submit scan.
+    // Keep every nonempty obligation on the original ordered path.
+    fn no_submit_effects(&self)->bool{
+        self.placed_writes.is_empty() && self.page_writes.is_empty()
+            && self.writes.is_empty() && self.backs.is_empty()
+            && self.after_gpu.is_empty() && self.texture_backs.is_empty()
+            && self.native_cpu_copies.is_empty() && self.native_values.is_empty()
+            && self.piece_directory_reader.is_none() && self.piece_leases.is_none()
+            && self.piece_writers.is_none() && self.copied_into.is_empty()
+            && self.bvh_writes.is_empty()
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -2941,6 +3017,18 @@ impl Deferred {
     }
 
     fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        #[cfg(feature = "diagnostics")]
+        if crate::semantic_observer::graphics_on() && !shadow.fed() && self.semantic_audit_reads.len()<4096 {
+            self.semantic_audit_reads.insert((address,len));
+        }
+        if shadow.fed() {
+            self.semantic_uses=true;
+            if !semantic_feed::diagnostic() {
+                semantic_feed::read_proof(address,len,false);
+                self.hold_placed(shadow.clone());
+                return;
+            }
+        }
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if !self.refreshed.insert(key) {
             return;
@@ -3207,6 +3295,7 @@ fn placed_landed(finished: u64) {
 /// What [`Host::submit`] hands back for a submission it sent and did not
 /// wait for.
 struct Sent {
+    semantic:bool,
     /// Its number among the submissions started.
     number: u64,
     card: Option<CardPlan>,
@@ -3265,6 +3354,7 @@ struct Sent {
 /// shaders (as on the console, where the card reads title memory when it
 /// runs, not when the list is submitted).
 struct Flight {
+    semantic:bool,
     number: u64,
     /// The value signalled on the host's fence behind it.
     fence: u64,
@@ -3646,6 +3736,8 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
                 (at, at + rows.saturating_sub(1) * pitch + row)
             }),
         );
+        written.extend(deferred.native_cpu_copies.iter().map(|(_,ticket)|ticket.range()));
+        written.extend(deferred.native_values.iter().map(|w|w.ticket.range()));
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
@@ -4056,7 +4148,8 @@ pub(crate) mod rec;
 mod rtbench;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod rtstamps;
-mod send;
+pub(crate) mod send;
+pub(crate) mod semantic_feed;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
@@ -4175,6 +4268,28 @@ fn read_backs(list: &HostList) {
         observe();
     }
     crate::texback::land(std::mem::take(&mut deferred.texture_backs));
+    for (buffer,ticket) in &deferred.native_cpu_copies{
+        // A replaced allocation is not the destination recorded by this
+        // list. Its new bytes must not be overwritten by the old readback.
+        if !ticket.valid(){continue;}
+        let (at,end)=ticket.range();let len=end-at;
+        let mut data=std::ptr::null_mut();
+        unsafe{buffer.Map(0,None,Some(&mut data)).unwrap_or_else(|e|fail(format_args!("native CPU copy map: {e}")));}
+        if data.is_null(){fail(format_args!("native CPU copy has no mapping"));}
+        let plan=crate::semantic_observer::prepare_native_cpu_copy(host().expect("native copy host"),at,len,data as usize);
+        let copied=crate::watch::stable_mapping(||ticket.with_live(||{
+            if !crate::texture::committed(at as *const u8,len) || crate::inplace::semantic_aliased(at,len){
+                return false;
+            }
+            plan.is_some_and(|plan|crate::semantic_observer::land_native_cpu_copy(plan,data as usize))
+        }));
+        unsafe{buffer.Unmap(0,None);}
+        match copied{
+            Some(Some(true))|Some(None)=>{},
+            None if !ticket.valid()=>{},
+            _=>fail(format_args!("native CPU copy ownership or mapping proof changed")),
+        }
+    }
     for (buffer, at, [row, rows, pitch]) in &deferred.backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -4209,6 +4324,34 @@ fn read_backs(list: &HostList) {
                 }
                 buffer.Unmap(0, None);
             }
+        }
+    }
+    // Preserve the existing ordering: readbacks first, then values at
+    // the completed command boundary. Native values publish an exact
+    // CPU write and queued Piece update together.
+    let mut value_arena=None;
+    for write in &deferred.native_values {
+        if !write.ticket.valid(){continue;}
+        let (at,end)=write.ticket.range();
+        let len=end-at;
+        let Some(current)=crate::semantic_observer::piece_view(write.address,len)else{continue;};
+        if !current.same_view(&write.view) || current.version.lifetime!=write.view.version.lifetime{
+            continue;
+        }
+        let raw=write.what.value_at(at).to_le_bytes();
+        let bytes=&raw[..len];
+        let plan=crate::semantic_observer::prepare_native_piece_value(
+            host().expect("native deferred value host"),write.address,&write.view,bytes,&mut value_arena);
+        let landed=crate::watch::stable_mapping(||write.ticket.with_live(||{
+            if !crate::texture::committed(at as *const u8,len) || crate::inplace::semantic_aliased(at,len){
+                return false;
+            }
+            plan.is_some_and(|p|crate::semantic_observer::land_native_cpu_copy(p,bytes.as_ptr() as usize))
+        }));
+        match landed{
+            Some(Some(true))|Some(None)=>{},
+            None if !write.ticket.valid()=>{},
+            _=>fail(format_args!("native deferred value lost its exact placement or mapping")),
         }
     }
 }
@@ -4406,9 +4549,7 @@ impl Host {
     /// The card's clock ([`CARD_CLOCK_US`]), made at the first send.
     fn card_clock(&self) -> Option<&'static CardClock> {
         static CLOCK: OnceLock<Option<CardClock>> = OnceLock::new();
-        static WATCH: std::sync::Once = std::sync::Once::new();
-        let clock = CLOCK
-            .get_or_init(|| {
+        CLOCK.get_or_init(|| {
                 // SAFETY: a plain fence on our device.
                 let fence = unsafe {
                     self.device
@@ -4421,25 +4562,42 @@ impl Host {
                     sent: std::sync::Condvar::new(),
                 })
             })
-            .as_ref()?;
+            .as_ref()
+    }
+
+    // Only the legacy/asynchronous clock needs its own waiter. Native
+    // synchronous consumers publish completion on their existing thread.
+    fn start_card_clock_watch(clock: &'static CardClock) {
+        static WATCH: std::sync::Once = std::sync::Once::new();
         WATCH.call_once(|| {
+            #[cfg(test)]
+            DR15_CLOCK_WATCH_STARTS.fetch_add(1, Ordering::Relaxed);
             if let Err(e) = std::thread::Builder::new().name("victory-card-clock".into()).spawn(move || card_clock_watch(clock)) {
                 tracing::warn!(error = %e, "no thread for the card's clock: the frame line's idle times stay 0");
             }
         });
-        Some(clock)
     }
 
     /// Lists of ours just went to the queue: the clock's signal goes
     /// behind them, and an idle stretch of the card, if one was under way,
     /// ends here ([`CARD_CLOCK_US`]).
-    fn card_sent(&self) {
+    fn card_sent(&self, consumer_fence:Option<u64>) {
         let Some(clock) = self.card_clock() else {
             return;
         };
+        if consumer_fence.is_none() {
+            Self::start_card_clock_watch(clock);
+        }
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.0 += 1;
-        {
+        if let Some(value)=consumer_fence {
+            // The synchronous consumer already signalled this fence after
+            // all body/prelude work and will wait for it itself.
+            state.2=Some(value);
+            #[cfg(test)]
+            DR15_SHARED_CLOCK.fetch_add(1,Ordering::Relaxed);
+        }else{
+            state.2=None;
             let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         }
         if let Some((since, worked_then)) = state.1.take() {
@@ -4447,7 +4605,18 @@ impl Host {
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
         }
         drop(state);
-        clock.sent.notify_one();
+        if consumer_fence.is_none(){clock.sent.notify_one();}
+    }
+
+    /// The synchronous caller observed the actual consumer fence. The
+    /// watcher does not also register an event for this submission.
+    /// The submission lock serializes clock publication with later sends.
+    fn card_clock_landed(&self, value:u64) {
+        let Some(clock)=self.card_clock() else{return;};
+        let mut state=clock.state.lock().unwrap_or_else(|e|e.into_inner());
+        if state.2==Some(value) && state.1.is_none(){
+            state.1=Some((crate::clock::Instant::now(),worked()));
+        }
     }
 
     /// Before a submission's lists run, for copies in the card's memory
@@ -4455,16 +4624,137 @@ impl Host {
     /// the last submission goes to their card side (a list of ours, run
     /// now; the submission's lists follow it on the queue). `None` if there
     /// is nothing to do.
+    #[cfg(test)]
     fn card_before(&self) -> Option<CardPlan> {
+        self.card_before_events(semantic_feed::prepare(self), false)
+    }
+
+    #[cfg(test)]
+    fn card_before_events(&self,events:Option<send::EventUpload>,allow_inline:bool)->Option<CardPlan>{
+        self.card_before_events_after(events,allow_inline,None,false)
+    }
+
+    /// The caller holds the submission lock. Native copy-only events can
+    /// use the reference copy lane; mixed legacy/scatter plans stay direct.
+    fn card_before_events_after(&self, events: Option<send::EventUpload>, allow_inline: bool, prior:Option<u64>,synchronous:bool) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
-        let dirty = crate::shadow::card_dirty();
+        let dirty=if allow_inline {
+            crate::shadow::card_dirty_native()
+        }else{
+            crate::shadow::card_dirty()
+        };
         gathering.end();
-        if dirty.is_empty() {
+        let piece_uploads=if prior.is_some(){crate::semantic_observer::take_piece_uploads()}else{Vec::new()};
+        if dirty.is_empty() && events.is_none() && piece_uploads.is_empty() {
             return None;
         }
+        // A semantic replica must never also be a discovery-backed shadow.
+        if let Some(events) = &events {
+            if dirty.iter().any(|(shadow, _)| shadow.buffer == *events.destination()) {
+                fail(format_args!("semantic replica also has legacy dirty sends"));
+            }
+        }
+        // The copy lane has its own allocator pool and GPU-GPU fence edges.
+        #[cfg(test)]
+        let prior=prior.filter(|_|DR15_COPY_QUEUE.get());
+        // Synchronous submissions have already settled preceding flights.
+        // Use the direct queue's implicit buffer decay boundary: no extra
+        // COPY queue fence edges or explicit inline transition. Asynchronous
+        // large updates retain the COPY lane; small updates stay inline.
+        let direct=if allow_inline && dirty.is_empty() && piece_uploads.is_empty(){
+            events.as_ref().filter(|u|u.copy_only()).map(send::EventUpload::counts)
+        }else{None};
+        let separate=direct.is_some_and(|(bytes,runs)|event_separate(synchronous,bytes,runs));
+        let direct_inline=!separate && direct.is_some_and(|(bytes,_)|event_inline(synchronous,bytes));
+        let mut extra_copy=None;
+        let mut prepared_own=None;
+        let mut own_attempted=false;
+        if !direct_inline && !separate && (!piece_uploads.is_empty() || events.is_some()) && events.as_ref().is_none_or(send::EventUpload::copy_only) {
+            if let Some(prior)=prior {
+                if let Some(lane)=self.semantic_copy.get_or_init(||SemanticCopy::new(&self.device)).as_ref(){
+                    let upload=events.as_ref();
+                    if let Some(sync)=lane.list(&self.device) {
+                        // The reference batches disjoint small sends with
+                        // HeapFeed. Restrict XMEM to immutable packed raw
+                        // DEFAULT-buffer copies; never move scatter work
+                        // or an unproven shared destination to the COPY lane.
+                        if send::raw_lane_eligible(&dirty) {
+                            own_attempted=true;
+                            prepared_own=send::take_raw(self,&dirty);
+                        }
+                        let batched_legacy=prepared_own.as_ref().is_some_and(send::Own::copy_only);
+                        let required=prior.checked_add(1).unwrap_or_else(||fail(format_args!("semantic copy fence exhausted")));
+                        let sent=unsafe{(||->windows::core::Result<()> {
+                            sync.0.Reset()?;
+                            sync.1.Reset(&sync.0,None)?;
+                            if upload.is_some_and(|u|!u.record(self,&sync.1)){fail(format_args!("semantic copy proof invalid"));}
+                            for piece in &piece_uploads{
+                                if !piece.submitted(required){fail(format_args!("piece producer fence invalid"));}
+                            }
+                            crate::semantic_pieces::native::PieceUpload::record_batch(&piece_uploads,&sync.1);
+                            if batched_legacy {
+                                prepared_own.as_ref().expect("raw packed upload").record(self,&sync.1,&dirty);
+                            }
+                            sync.1.Close()?;
+                            let completed=self.fence.GetCompletedValue();
+                            if completed==u64::MAX{fail(format_args!("device removed before semantic copy"));}
+                            // no CPU wait: the last direct consumer protects this mutable replica.
+                            if completed<prior {lane.queue.Wait(&self.fence,prior)?;}
+                            lane.queue.ExecuteCommandLists(&[Some(sync.1.cast()?)]);
+                            lane.queue.Signal(&lane.fence,required)?;
+                            // larp-amd behind_copies (GPL-3.0-or-later):
+                            // the consumer needs an edge only if the copy
+                            // has not already completed. Preserve the fence
+                            // lifetime and reject a removed device.
+                            let copy_completed=lane.fence.GetCompletedValue();
+                            if copy_completed==u64::MAX{fail(format_args!("device removed after semantic copy"));}
+                            if copy_completed<required {
+                                self.queue.Wait(&lane.fence,required)?;
+                            }
+                            Ok(())
+                        })()};
+                        if let Err(e)=sent{fail(format_args!("semantic copy queue submission failed: {e}"));}
+                        if let Some(upload)=upload{
+                            let (bytes,ranges)=upload.counts();
+                            crate::shadow::CARD_STATS[0].fetch_add(bytes,Ordering::Relaxed);
+                            crate::shadow::CARD_STATS[1].fetch_add(ranges,Ordering::Relaxed);
+                            #[cfg(test)]
+                            DR15_COPY_UPLOADS.fetch_add(1,Ordering::Relaxed);
+                        }
+                        #[cfg(test)]
+                        DR15_PIECE_COPY_UPLOADS.fetch_add(piece_uploads.len() as u64,Ordering::Relaxed);
+                        if dirty.is_empty() || batched_legacy {
+                            for (shadow,ranges) in &dirty {
+                                let bytes:u64=ranges.iter().map(|&(a,b)|(b-a) as u64).sum();
+                                crate::shadow::CARD_STATS[0].fetch_add(bytes,Ordering::Relaxed);
+                                crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64,Ordering::Relaxed);
+                                #[cfg(feature="diagnostics")]
+                                traffic::moved(traffic::UP,shadow.span(),ranges.iter().copied());
+                            }
+                            #[cfg(test)]
+                            if batched_legacy {DR15_MIXED_COPY_BATCHES.fetch_add(1,Ordering::Relaxed);}
+                            return Some(CardPlan{
+                                _synced:dirty.into_iter().map(|(shadow,_)|shadow).collect(),
+                                list:sync,sends:prepared_own.map(send::Own::memory),events,piece_uploads,
+                                inline:false,copy_queue:true,extra_copy:None,
+                            });
+                        }
+                        // The direct queue already waits for the semantic
+                        // copy. Record unrelated legacy copies on it, without
+                        // recording the semantic bytes a second time.
+                        extra_copy=Some(sync);
+                    }
+                }
+            }
+        }
+        // Only a copy-only semantic destination may share the consumer call.
+        // Legacy scatter and mixed shadow sends retain their decay boundary.
+        let inline=direct.is_some() && !separate;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = send::take(self, &dirty);
+        let own = if dirty.is_empty() { None }
+            else if own_attempted {prepared_own}
+            else {send::take(self,&dirty)};
         taking.end();
         let kept = CARD_LISTS.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let Some(sync) = kept.or_else(|| self.make_prelude()) else {
@@ -4481,6 +4771,23 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
+                if let Some(events) = events.as_ref().filter(|_|extra_copy.is_none()) {
+                    if !events.record(self,list) {
+                        fail(format_args!("semantic event upload refused before consumer submission"));
+                    }
+                    if inline {
+                        // Buffers decay only between ExecuteCommandLists calls.
+                        // Restore the consumer's original COMMON entry contract.
+                        list.ResourceBarrier(&[transition(events.destination(),
+                            D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON)]);
+                    }
+                    let (bytes,ranges)=events.counts();
+                    crate::shadow::CARD_STATS[0].fetch_add(bytes,Ordering::Relaxed);
+                    crate::shadow::CARD_STATS[1].fetch_add(ranges,Ordering::Relaxed);
+                }
+                if extra_copy.is_none(){
+                    crate::semantic_pieces::native::PieceUpload::record_batch(&piece_uploads,list);
+                }
                 if let Some(own) = &own {
                     own.record(self, list, &dirty);
                 }
@@ -4506,6 +4813,16 @@ impl Host {
                     traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                 }
                 list.Close()?;
+                if inline { return Ok(()); }
+                #[cfg(all(test,feature="diagnostics"))]
+                if stamps::replay_on(){
+                    let (ahead,behind)=stamps::lists(stamps::take().expect("upload stamp")).unwrap();
+                    let lists=[Some(ahead),Some(list.cast()?),Some(behind)];
+                    let began=std::time::Instant::now();
+                    self.queue.ExecuteCommandLists(&lists);
+                    stamps::replay_queue(began.elapsed().as_nanos() as u64,true);
+                }else{self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);}
+                #[cfg(not(all(test,feature="diagnostics")))]
                 self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                 EXECUTES[0].fetch_add(1, Ordering::Relaxed);
                 Ok(())
@@ -4520,18 +4837,39 @@ impl Host {
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             list: sync,
             sends: own.map(send::Own::memory),
+            events,
+            piece_uploads,
+            inline,
+            copy_queue:false,
+            extra_copy,
         })
     }
 
     /// The plan's submission has run: its list is free for the next plan.
-    fn card_done(&self, plan: CardPlan) {
+    fn card_done(&self, plan: CardPlan,required:u64,completed:u64) {
+        if !plan.piece_uploads.is_empty(){
+            if !crate::semantic_heap::fence_complete(required,completed){fail(format_args!("piece upload retired before consumer fence"));}
+            for piece in plan.piece_uploads{unsafe{piece.finished();}}
+        }
+        if let Some(events) = plan.events {
+            if !crate::semantic_heap::fence_complete(required,completed) {
+                fail(format_args!("semantic staging retirement without a completed consumer fence"));
+            }
+            // SAFETY: card_done is called only after this flight's consumer
+            // fence finished, just as for the normal send pool below.
+            unsafe { events.finished() };
+        }
         if let Some(memory) = plan.sends {
             send::give_back(memory);
         }
-        CARD_LISTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(plan.list);
+        let pool=if plan.copy_queue {
+            &self.semantic_copy.get().and_then(Option::as_ref).expect("copy lane").lists
+        }else{&CARD_LISTS};
+        pool.lock().unwrap_or_else(|e|e.into_inner()).push(plan.list);
+        if let Some(copy)=plan.extra_copy {
+            self.semantic_copy.get().and_then(Option::as_ref).expect("copy lane")
+                .lists.lock().unwrap_or_else(|e|e.into_inner()).push(copy);
+        }
     }
 
     /// On the thread that lands flights ([`relay_worker`]): `items` are the first
@@ -4577,13 +4915,18 @@ impl Host {
         for item in items {
             telling = match item {
                 Late::Run(mut flight) => {
+                    let semantic=flight.semantic || flight.card.as_ref().is_some_and(|p|p.events.is_some());
+                    let completed=if semantic {unsafe {self.fence.GetCompletedValue()}}else{0};
+                    if semantic && !crate::semantic_heap::fence_complete(flight.fence,completed) {
+                        fail(format_args!("semantic flight cannot land before its actual fence"));
+                    }
                     last = flight.number;
                     placed_landed(last);
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
                     if let Some(card) = flight.card {
-                        self.card_done(card);
+                        self.card_done(card,flight.fence,completed);
                     }
                     for detached in &mut flight.lists {
                         detached.release_tables();
@@ -4716,6 +5059,7 @@ impl Host {
             join_ranges(written, sent.texture_back_ranges.iter().copied());
             *flying += order.len();
             items.push(Late::Run(Flight {
+                semantic:sent.semantic,
                 number: sent.number,
                 fence: *submitted,
                 lists,
@@ -4769,6 +5113,7 @@ impl Host {
             join_ranges(written, sent.texture_back_ranges.iter().copied());
             *flying += 1;
             items.push(Late::Run(Flight {
+                semantic:sent.semantic,
                 number,
                 fence: *submitted,
                 lists: Vec::new(),
@@ -4823,6 +5168,8 @@ impl Host {
     /// then sees title memory, fences and bottom-of-pipe values as the
     /// flights left them. `why` one of the `WHY_` places. Nothing happens if
     /// nothing flies. The caller may hold the submission lock.
+    pub(crate) fn settle_native_cpu_boundary(&self){self.settle(WHY_SYNC);}
+
     fn settle(&self, why: usize) {
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
     }
@@ -4906,11 +5253,31 @@ impl Host {
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let settled = std::time::Duration::ZERO;
         // One write-watch asking for everything the submission refreshes:
-        // per copy, the span of its refreshed ranges.
-        {
+        // per copy, the span of its refreshed ranges. An exclusively native
+        // semantic consumer with no legacy CPU preparation needs neither a
+        // global write-watch asking nor an empty refresh-front pass.
+        let mut recorded_semantic=false;
+        // Closed native-only recordings cannot acquire deferred publication
+        // work in their prelude. Reuse this scan for the empty-effects case.
+        let mut native_idle_effects=!late;
+        #[cfg(test)]
+        {native_idle_effects &= DR15_REUSE_IDLE_PROOF.get();}
+        let skip_empty_prep={
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            let mut native=false;
+            let mut legacy=false;
             for list in runs {
-                for step in &list.deferred().copies {
+                let d=list.deferred();
+                recorded_semantic |= d.semantic_uses;
+                let marked=d.semantic_uses || d.piece_leases.is_some() || d.piece_directory_reader.is_some();
+                native |= marked;
+                legacy |= !d.copies.is_empty() || !d.copied_into.is_empty() || !d.bvh_writes.is_empty();
+                #[cfg(feature="diagnostics")]
+                {legacy |= !d.semantic_audit_reads.is_empty();}
+                if native_idle_effects{
+                    native_idle_effects=marked && !legacy && d.no_submit_effects();
+                }
+                for step in &d.copies {
                     if let Step::Refresh(shadow, address, len) = step
                         && shadow.asked_ahead()
                     {
@@ -4924,15 +5291,32 @@ impl Host {
             let ranges: Vec<(usize, usize)> = spans.into_values().collect();
             SPLIT[split::FIND].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+            let skip=native && !legacy;
+            if skip {
+                debug_assert!(ranges.is_empty());
+                // Preserve the boundary: no previous asking may stand.
+                crate::watch::ask_once_end();
+                #[cfg(test)]
+                DR15_EMPTY_PREP_SKIPPED.fetch_add(1,Ordering::Relaxed);
+            }else{
+                crate::watch::ask_once(&ranges);
+            }
             split.part(split::ASK);
-        }
+            skip
+        };
         // What flights in the air may write.
-        let air = line().written.clone();
+        // Only deferred CPU work uses the airborne write ranges.
+        // A proven native-only submission never reads them.
+        let air = if skip_empty_prep {Vec::new()} else {line().written.clone()};
         #[cfg(feature = "diagnostics")]
         let feed_steps = spans::milestone();
         stage.next("submit: refreshes");
-        batch.refresh_front(runs);
+        if skip_empty_prep {
+            // No Step or late placed view can supply a refresh.
+            batch.front=true;
+        }else{
+            batch.refresh_front(runs);
+        }
         stage.next("submit: the lists' steps");
         let merge_joints = late
             && one_execute()
@@ -4944,8 +5328,23 @@ impl Host {
         let mut prev_part = 0usize;
         let mut merged_joints = 0usize;
         let mut pooled = Vec::new();
+        let mut piece_uses=false;
+        // The submission lock and the preceding synchronous settle exclude
+        // earlier flights. Closed native-only recordings skip deferred CPU
+        // preparation; their empty write/landing proof cannot gain work here.
+        let mut native_no_placed=skip_empty_prep && !late;
+        let mut native_no_landing=native_no_placed;
+        let reuse_idle_proof=skip_empty_prep && native_idle_effects;
+        #[cfg(test)]
+        if reuse_idle_proof {DR15_IDLE_EFFECTS_SKIPPED.set(runs.len());}
         for (i, list) in runs.iter().enumerate() {
-            let uploads = list.run_deferred(&mut batch, &air);
+            let uploads=if skip_empty_prep {
+                // No CPU steps or audit reads. Avoid empty instrumentation,
+                // list locking and deferred texture refresh bookkeeping.
+                #[cfg(test)]
+                DR15_EMPTY_DEFERRED_SKIPPED.fetch_add(1,Ordering::Relaxed);
+                Vec::new()
+            }else{list.run_deferred(&mut batch,&air)};
             let joint_before = if merge_joints && part_idx < parts.len() && parts[part_idx] == i {
                 let jb = JointBefore::between(&runs[prev_part..i], &runs[i..]);
                 prev_part = i;
@@ -4956,22 +5355,75 @@ impl Host {
                 None
             };
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude(self, &uploads, joint_before, &mut pooled) {
+            if let Some(prelude) = list.prelude(self, &uploads, joint_before, &mut pooled, skip_empty_prep) {
                 lists.push(Some(prelude));
             }
+            if !reuse_idle_proof {
+                let deferred = list.deferred();
+                if native_no_placed{
+                    native_no_placed=deferred.placed_writes.is_empty() && deferred.page_writes.is_empty();
+                }
+                if native_no_landing{
+                    native_no_landing=deferred.writes.is_empty() && deferred.backs.is_empty()
+                        && deferred.after_gpu.is_empty() && deferred.texture_backs.is_empty()
+                        && deferred.native_cpu_copies.is_empty() && deferred.native_values.is_empty();
+                }
+                if let Some(reader)=&deferred.piece_directory_reader {
+                    piece_uses=true;
+                    let required=(*submitted).checked_add(1).unwrap_or_else(||fail(format_args!("piece directory fence exhausted")));
+                    if !reader.submitted(required){fail(format_args!("invalid piece directory fence"));}
+                }
+                if let Some(leases)=&deferred.piece_leases {
+                    piece_uses=true;
+                    let required=(*submitted).checked_add(1)
+                        .unwrap_or_else(||fail(format_args!("piece submission fence exhausted")));
+                    for binding in leases.values() {
+                        if !binding.submitted(required) {fail(format_args!("invalid piece submission fence"));}
+                    }
+                }
+                if let Some(writers)=&deferred.piece_writers{
+                    for writer in writers.values(){writer.submitted();}
+                }
+            }
             lists.push(list.list.cast().ok());
+            if let Some(after)=list.direct_readback_after(self,&mut pooled){
+                lists.push(Some(after));
+            }
         }
-        batch.fill();
+        if !skip_empty_prep {batch.fill();}
         stage.next("submit: the last refreshes");
-        batch.flush();
-        crate::watch::ask_once_end();
+        if !skip_empty_prep {
+            batch.flush();
+            crate::watch::ask_once_end();
+        }
         split.part(split::STEPS);
         #[cfg(feature = "diagnostics")]
         let feed_finish = spans::milestone();
         stage.next("submit: copies in the card's memory");
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists.
-        let card = self.card_before();
+        #[cfg(feature = "diagnostics")]
+        crate::semantic_observer::audit_submission_boundary();
+        // Only a consumer of the semantic resource advances its original
+        // title boundary. In particular, unrelated synchronous host work
+        // must not drain later events ahead of a queued title submission.
+        // A closed recording's positive semantic marker is sticky until
+        // reset. Reuse it for the native-only path; unmarked or deferred
+        // paths still check after preparation, which may discover a view.
+        let semantic=semantic_feed::admitted() && ((skip_empty_prep && recorded_semantic)
+            || runs.iter().any(|list|list.deferred().semantic_uses));
+        // A single native-only body with no part boundary can consume its
+        // copy prelude in the same queue call; no extra fence or list lifetime.
+        let allow_inline = skip_empty_prep && lists.len()==1 && parts.is_empty();
+        let card=self.card_before_events_after(if semantic {semantic_feed::prepare(self)}else{None},allow_inline,Some(*submitted),!late);
+        if let Some(plan)=card.as_ref().filter(|p|p.inline) {
+            let upload=plan.list.1.cast::<ID3D12CommandList>()
+                .unwrap_or_else(|e|fail(format_args!("semantic inline prelude cast failed: {e}")));
+            lists.insert(0,Some(upload));
+            firsts.iter_mut().for_each(|first|*first+=1);
+            #[cfg(test)]
+            DR15_INLINE_UPLOADS.fetch_add(1,Ordering::Relaxed);
+        }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -4991,16 +5443,30 @@ impl Host {
         stage.next("submit: sending");
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
+        let mut stamp_front=0;
+        #[cfg(all(test,feature="diagnostics"))]
+        if stamps::replay_on() && card.as_ref().is_some_and(|p|p.inline) {
+            let (ahead,behind)=stamps::lists(stamps::take().expect("inline upload stamp")).unwrap();
+            lists.insert(0,Some(ahead));
+            lists.insert(2,Some(behind));
+            firsts.iter_mut().for_each(|first|*first+=2);
+            stamp_front=3;
+        }
+        #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
         #[cfg(feature = "diagnostics")]
         if let Some((ahead, behind)) = stamp.and_then(stamps::lists) {
-            lists.insert(0, Some(ahead));
+            lists.insert(stamp_front, Some(ahead));
             lists.push(Some(behind));
             firsts.iter_mut().for_each(|first| *first += 1);
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
-        let mut texture_back_ranges = placed_sent(this_submission, runs);
+        let mut texture_back_ranges = if native_no_placed {
+            Vec::new()
+        }else{
+            placed_sent(this_submission, runs)
+        };
         let bvh_card_ranges = bvh_writes_of(runs);
         // Before the lists go: pages they write on the card must have no
         // copy there that the write would land in.
@@ -5017,6 +5483,7 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             // SAFETY: closed lists; the fence is ours.
+            if semantic {semantic_feed::validate_consumer();}
             let signalled = unsafe {
                 image_fence::sending(*submitted);
                 if merge_joints {
@@ -5068,7 +5535,7 @@ impl Host {
             spans::sent();
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
-            self.card_sent();
+            self.card_sent(None);
             preludes_sent(pooled, *submitted, unsafe {
                 self.fence.GetCompletedValue()
             });
@@ -5080,12 +5547,10 @@ impl Host {
             }
             split.part(split::SEND);
             for list in runs {
-                texture_back_ranges.extend(
-                    list.deferred()
-                        .texture_backs
-                        .iter()
-                        .map(crate::texback::Back::range),
-                );
+                let deferred=list.deferred();
+                texture_back_ranges.extend(deferred.texture_backs.iter().map(crate::texback::Back::range));
+                texture_back_ranges.extend(deferred.native_cpu_copies.iter().map(|(_,ticket)|ticket.range()));
+                texture_back_ranges.extend(deferred.native_values.iter().map(|w|w.ticket.range()));
             }
             let writes = runs
                 .iter()
@@ -5099,6 +5564,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
             let sent = Sent {
+                semantic:semantic || piece_uses || card.as_ref().is_some_and(|p|!p.piece_uploads.is_empty()),
                 number: this_submission,
                 card,
                 texture_back_ranges,
@@ -5110,16 +5576,49 @@ impl Host {
         submitting(2, runs.len());
         *submitted += 1;
         let sent_at = crate::clock::Instant::now();
+        if semantic {semantic_feed::validate_consumer();}
+        let shared_clock=skip_empty_prep && (semantic || piece_uses);
+        // Reject the blocking-wait candidate as a production default:
+        // CI47811647041 regressed completion intervals and tails.
+        // Retain it only in the isolated same-native-route diagnostic.
+        #[cfg(not(test))]
+        let blocking_fence=false;
+        #[cfg(test)]
+        let blocking_fence=shared_clock && DR15_BLOCKING_FENCE.get();
+        // Arm the real completion event before dispatch on the native-only
+        // synchronous path. The target is reserved by the submission lock;
+        // it cannot complete before its Signal. This avoids registering a
+        // kernel wake after the queue has already begun the consumer.
+        // Keep all registration time inside the existing measured interval.
+        let early_event=shared_clock && !blocking_fence;
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
+            if early_event{
+                if let Err(e)=self.fence.SetEventOnCompletion(*submitted,self.event){
+                    fail(format_args!("native completion event registration failed ({e})"));
+                }
+                #[cfg(test)]
+                DR15_EARLY_EVENTS.fetch_add(1,Ordering::Relaxed);
+            }
             image_fence::sending(*submitted);
+            #[cfg(all(test,feature="diagnostics"))]
+            let queue_start=stamps::replay_on().then(std::time::Instant::now);
             self.queue.ExecuteCommandLists(&lists);
             EXECUTES[0].fetch_add(1, Ordering::Relaxed);
-            self.card_sent();
-            let waited = self
-                .queue
-                .Signal(&self.fence, *submitted)
-                .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+            #[cfg(all(test,feature="diagnostics"))]
+            if let Some(start)=queue_start {stamps::replay_queue(start.elapsed().as_nanos() as u64,false);}
+            if !shared_clock {self.card_sent(None);}
+            #[cfg(all(test,feature="diagnostics"))]
+            let signal_start=stamps::replay_on().then(std::time::Instant::now);
+            let signalled=self.queue.Signal(&self.fence,*submitted);
+            let clock_value=signalled.as_ref().ok().map(|_|*submitted);
+            let waited=signalled.and_then(|()|{
+                if blocking_fence || early_event {Ok(())}
+                else {self.fence.SetEventOnCompletion(*submitted,self.event)}
+            });
+            #[cfg(all(test,feature="diagnostics"))]
+            if let Some(start)=signal_start {stamps::replay_signal(start.elapsed().as_nanos() as u64);}
+            if shared_clock {self.card_sent(clock_value);}
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             match waited {
@@ -5127,7 +5626,19 @@ impl Host {
                     working(false);
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
-                    WaitForSingleObject(self.event, INFINITE);
+                    #[cfg(all(test,feature="diagnostics"))]
+                    let wait_start=stamps::replay_on().then(std::time::Instant::now);
+                    if blocking_fence{
+                        if let Err(e)=self.fence.SetEventOnCompletion(*submitted,HANDLE::default()){
+                            fail(format_args!("native blocking fence wait failed ({e})"));
+                        }
+                        #[cfg(test)]
+                        DR15_BLOCKING_WAITS.fetch_add(1,Ordering::Relaxed);
+                    }else{
+                        WaitForSingleObject(self.event, INFINITE);
+                    }
+                    #[cfg(all(test,feature="diagnostics"))]
+                    if let Some(start)=wait_start{stamps::replay_wait(start.elapsed().as_nanos() as u64);}
                     stood(sent_at);
                     working(true);
                 }
@@ -5135,10 +5646,18 @@ impl Host {
             }
         }
         let _ = &firsts;
-        preludes_sent(pooled, *submitted, unsafe {
-            self.fence.GetCompletedValue()
-        });
-        placed_landed(this_submission);
+        let completed=unsafe {self.fence.GetCompletedValue()};
+        if (semantic || piece_uses || card.as_ref().is_some_and(|p|p.events.is_some() || !p.piece_uploads.is_empty()))
+            && !crate::semantic_heap::fence_complete(*submitted,completed) {
+            fail(format_args!("semantic synchronous submission fence did not complete"));
+        }
+        if shared_clock && crate::semantic_heap::fence_complete(*submitted,completed){
+            self.card_clock_landed(*submitted);
+        }
+        preludes_sent(pooled,*submitted,completed);
+        if !native_no_placed {
+            placed_landed(this_submission);
+        }
         FINISHED.store(this_submission, Ordering::Release);
         if crate::framegen::direct() {
             crate::framegen::landed(this_submission, std::time::Instant::now());
@@ -5191,23 +5710,28 @@ impl Host {
         submitting(3, runs.len());
         stage.next("submit: telling the title");
         if let Some(card) = card {
-            self.card_done(card);
+            self.card_done(card,*submitted,completed);
         }
         // Nothing of this submission goes back to the title: no value
         // written when it is done. The wait for such a one is only for
         // order and for what the card still holds.
         #[cfg(feature = "diagnostics")]
-        if runs.iter().all(|l| l.deferred().writes.is_empty()) {
+        if native_no_landing || runs.iter().all(|l| {
+            let d=l.deferred();
+            d.writes.is_empty() && d.native_values.is_empty()
+        }) {
             use crate::copystat::{C, add};
             add(C::NothingBack, 1);
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
-        for list in runs {
-            // Read backs first: a value written at the bottom of the pipe
-            // may be what tells the title that they are there.
-            read_backs(list);
-            for &(at, what, bytes) in &list.deferred().writes {
-                what.write(at as *mut u8, bytes);
+        if !native_no_landing {
+            for list in runs {
+                // Read backs first: a value written at the bottom of the pipe
+                // may be what tells the title that they are there.
+                read_backs(list);
+                for &(at, what, bytes) in &list.deferred().writes {
+                    what.write(at as *mut u8, bytes);
+                }
             }
         }
         self.log_messages();
@@ -5514,11 +6038,26 @@ impl HostList {
         let found = coming.wait();
         let mut deferred = self.deferred();
         let at = at.min(deferred.copies.len());
-        let (placed, copies): (Vec<_>, Vec<_>) = found
+        let (placed, mut copies): (Vec<_>, Vec<_>) = found
             .into_iter()
             .partition(|(shadow, ..)| shadow.in_place());
         for (shadow, ..) in placed {
             deferred.hold_placed(shadow);
+        }
+        // Heap view discovery runs beside list recording and otherwise
+        // bypasses Deferred::refresh. A fed view still consumes the original
+        // title event revision, even if it is the only semantic use.
+        if semantic_feed::admitted() {
+            copies.retain(|(shadow,from,to)| {
+                if !shadow.fed() {return true;}
+                deferred.semantic_uses=true;
+                let len=to.checked_sub(*from)
+                    .unwrap_or_else(||fail(format_args!("invalid semantic aside range")));
+                if semantic_feed::diagnostic() {return true;}
+                semantic_feed::read_proof(*from as usize,len as usize,false);
+                deferred.hold_placed(shadow.clone());
+                false
+            });
         }
         deferred.copies.splice(
             at..at,
@@ -5813,11 +6352,13 @@ impl HostList {
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                v.insert((wanted,wanted,copy,crate::semantic_copyback::write_state(wanted)));
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                let state=o.get_mut();
+                state.3|=crate::semantic_copyback::write_state(wanted);
+                let before=std::mem::replace(&mut state.1,wanted);
                 if before != wanted {
                     self.changed_something();
                 }
@@ -5846,17 +6387,19 @@ impl HostList {
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy.clone()));
+                v.insert((wanted,wanted,copy.clone(),crate::semantic_copyback::write_state(wanted)));
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                let state=o.get_mut();
+                state.3|=crate::semantic_copyback::write_state(wanted);
+                let before=std::mem::replace(&mut state.1,wanted);
                 (before != wanted).then_some(before)
             }
         };
@@ -6123,6 +6666,38 @@ impl HostList {
         }
     }
 
+    // The title can ask for a direct mapping after the producer closed.
+    // Use the existing per-list state book at actual submission, not a
+    // recording-time pointer snapshot. The postlude stays inside that
+    // body's partition and restores its exact final resource states.
+    fn direct_readback_after(&self,host:&Host,pooled:&mut Vec<Pooled>)->Option<ID3D12CommandList>{
+        if !crate::semantic_copyback::direct_active(){return None;}
+        let states=self.states.lock().unwrap_or_else(|e|e.into_inner());
+        let mut work=states.values().filter_map(|(_,last,copy,wrote)|{
+            if !*wrote{return None;}
+            Some((*last,copy,copy.direct_readback.get()?.as_ref()?))
+        }).peekable();
+        work.peek()?;
+        let taken=take_prelude(host).unwrap_or_else(||fail(format_args!("no direct readback postlude")));
+        let result=unsafe{(||->windows::core::Result<()>{
+            taken.list.Reset(&taken.allocator.0,None)?;
+            for (last,copy,readback) in work{
+                if last!=0x800{
+                    taken.list.ResourceBarrier(&[transition(&copy.texture,D3D12_RESOURCE_STATES(last as i32),D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                readback.record(&taken.list,&copy.texture);
+                if last!=0x800{
+                    taken.list.ResourceBarrier(&[transition(&copy.texture,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATES(last as i32))]);
+                }
+            }
+            taken.list.Close()
+        })()};
+        if let Err(e)=result{fail(format_args!("direct readback postlude failed: {e}"));}
+        let out=taken.list.cast().unwrap_or_else(|e|fail(format_args!("direct readback list cast failed: {e}")));
+        pooled.push(taken);
+        Some(out)
+    }
+
     /// At submission: the list that moves each texture this list uses from
     /// its real state to the one the list starts with; the textures' real
     /// states become those the list ends with. For depth textures with a
@@ -6136,6 +6711,7 @@ impl HostList {
         uploads: &[(crate::texture::PreludeUpload, (bool, u32))],
         joint_before: Option<JointBefore>,
         pooled: &mut Vec<Pooled>,
+        native_only: bool,
     ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
@@ -6145,6 +6721,13 @@ impl HostList {
         // sides are then as this list leaves them.
         let mut syncs = Vec::new();
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        // Buffer-only native recordings have no texture state to publish,
+        // no twin to synchronize and no arena to upload. Preserve every
+        // state publication on mixed or texture-consuming recordings.
+        if native_only && joint_before.is_none() && states.is_empty() && twins.is_empty()
+            && uploads.is_empty() && !self.arena_uses.load(Ordering::Acquire) {
+            return None;
+        }
         for u in twins.values() {
             let real = u.twin.behind.load(Ordering::Relaxed);
             let mut behind = [real & 1 != 0, real & 2 != 0];
@@ -6221,7 +6804,11 @@ impl HostList {
                 copying.insert(key, COPY_DEST);
             }
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+        let track_direct=crate::semantic_observer::pieces_open();
+        barriers.extend(states.iter().filter_map(|(key, (first,last,copy,wrote))| {
+            if track_direct && *wrote && !copy.direct_written.load(Ordering::Relaxed){
+                copy.direct_written.store(true,Ordering::Release);
+            }
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
@@ -6350,9 +6937,13 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.piece_leases.is_none()
+                && deferred.piece_directory_reader.is_none()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
+                && deferred.native_cpu_copies.is_empty()
+                && deferred.native_values.is_empty()
                 && deferred.texture_backs.is_empty())
             {
                 return false;
@@ -6422,6 +7013,9 @@ impl HostList {
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
+        if len!=0 && (semantic_feed::overlaps(src as u64,len as u64) || semantic_feed::overlaps(dst as u64,len as u64)) {
+            fail(format_args!("semantic buffer copy cannot fall back to title memory"));
+        }
         let mut deferred = self.deferred();
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
@@ -6444,6 +7038,7 @@ impl HostList {
     /// Copies `len` bytes of title memory at `src` into the list's upload
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
+        if len!=0 && semantic_feed::overlaps(src as u64,len as u64){fail(format_args!("semantic source cannot be filled from a potentially later title version"));}
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len));
@@ -6593,6 +7188,31 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
+    pub(crate) fn defer_native_cpu_copy(&self,buffer:ID3D12Resource,dst:usize,len:usize){
+        let ticket=crate::texback::RawWrite::new(dst,len)
+            .unwrap_or_else(||fail(format_args!("native CPU copy has no exact destination mapping")));
+        self.deferred().native_cpu_copies.push((buffer,ticket));
+    }
+
+    pub(crate) fn needs_native_cpu_boundary(&self)->bool{
+        let d=self.deferred();
+        !d.native_cpu_copies.is_empty() || !d.native_values.is_empty()
+    }
+
+    pub(crate) fn defer_native_piece_value(&self,address:u64,lifetime:u64,what:crate::queue::Written,bytes:usize)->bool{
+        if !matches!(bytes,4|8){return false;}
+        let Some(view)=crate::semantic_observer::piece_view(address,bytes)else{return false;};
+        if view.read_only || view.version.lifetime!=lifetime{return false;}
+        let Some(ticket)=crate::texback::RawWrite::new(view.system,bytes)else{return false;};
+        if !ticket.valid() || !crate::semantic_observer::piece_view(address,bytes).is_some_and(|current|
+            current.same_view(&view) && current.version.lifetime==lifetime && current.system==view.system){
+            return false;
+        }
+        view.binding.retain(self);
+        self.deferred().native_values.push(NativeValueWrite{address,view,ticket,what});
+        true
+    }
+
     pub(crate) fn defer_read_back(
         &self,
         buffer: ID3D12Resource,
@@ -6943,8 +7563,33 @@ impl HostList {
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
-            self.deferred().kept.push(object);
+            let mut d=self.deferred();
+            if semantic_feed::is_resource(&object) {d.semantic_uses=true;}
+            d.kept.push(object);
         }
+    }
+
+    pub(crate) fn has_piece_directory_reader(&self)->bool{self.deferred().piece_directory_reader.is_some()}
+
+    pub(crate) fn keep_piece_directory_reader(&self,reader:std::sync::Arc<crate::semantic_pieces::DirectoryReader>){
+        let mut d=self.deferred();
+        if d.piece_directory_reader.is_none(){d.piece_directory_reader=Some(reader);}
+    }
+
+    pub(crate) fn keep_piece(&self,piece:&std::sync::Arc<crate::semantic_pieces::Piece>,buffer:&ID3D12Resource) {
+        let mut d=self.deferred();
+        d.piece_leases.get_or_insert_with(Default::default)
+            .entry(std::sync::Arc::as_ptr(piece) as usize)
+            .or_insert_with(||crate::semantic_pieces::native::Binding::new(piece,buffer));
+    }
+
+    pub(crate) fn keep_piece_writer(&self,writer:crate::semantic_pieces::PieceWriter){
+        self.deferred().piece_writers.get_or_insert_with(Default::default)
+            .entry(writer.identity()).or_insert(writer);
+    }
+
+    pub(crate) fn mark_semantic_use(&self) {
+        self.deferred().semantic_uses=true;
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -7046,6 +7691,11 @@ impl HostList {
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted and records its upload on the prelude if changed, keeping
     /// both staging and host texture alive until the list is reset.
+    #[cfg(test)]
+    pub(crate) fn dr15_has_texture_step(&self)->bool {
+        self.deferred().copies.iter().any(|s|matches!(s,Step::Texture(_)))
+    }
+
     pub(crate) fn defer_texture(&self, upload: crate::texture::PreludeUpload) {
         self.deferred().copies.push(Step::Texture(upload));
     }
@@ -7215,6 +7865,10 @@ impl HostList {
             us += started.elapsed();
             bytes += copied as u64;
         }
+        #[cfg(feature = "diagnostics")]
+        if crate::semantic_observer::graphics_on() {
+            for &(at,len) in &d.semantic_audit_reads {crate::semantic_observer::graphics_audit_read(at,len);}
+        }
         drop(d);
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
@@ -7249,6 +7903,80 @@ impl HostList {
         }
         uploads
     }
+}
+
+fn event_inline(synchronous:bool,bytes:u64)->bool{bytes!=0 && (synchronous || bytes<=16<<10)}
+
+// Synchronous exact copy-only uploads use the original implicit buffer
+// decay boundary. Matched queue controls favor this ordering in total
+// elapsed time as well as post-preparation completion intervals.
+// Asynchronous uploads retain the original inline/COPY lane policy.
+fn event_separate(synchronous:bool,bytes:u64,runs:u64)->bool{
+    #[cfg(test)]
+    if let Some(separate)=DR15_SEPARATE_UPLOAD.get(){return separate;}
+    synchronous && bytes!=0 && runs!=0
+}
+
+#[cfg(test)]
+#[test]
+fn dr15_small_event_queue_cutoff(){
+    assert!(!event_inline(false,0));
+    assert!(!event_inline(true,0));
+    assert!(event_inline(false,64));
+    assert!(event_inline(false,1024));
+    assert!(event_inline(false,16<<10));
+    assert!(!event_inline(false,(16<<10)+1));
+    assert!(!event_inline(false,128<<10));
+    assert!(event_inline(true,128<<10));
+    assert!(event_inline(true,64<<20));
+    assert!(event_separate(true,64,1));
+    assert!(!event_separate(false,64,1));
+    assert!(event_separate(true,65,1));
+    assert!(event_separate(true,64,2));
+    assert!(event_separate(true,128<<10,1));
+    assert!(event_separate(true,64<<20,16));
+    assert!(!event_separate(true,0,1));
+    assert!(!event_separate(true,64,0));
+    assert!(!event_separate(false,128<<10,1));
+}
+
+#[cfg(test)]
+thread_local! {
+    static DR15_REUSE_IDLE_PROOF:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
+    static DR15_IDLE_EFFECTS_SKIPPED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+#[cfg(test)]
+static DR15_EMPTY_PREP_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_INLINE_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_SHARED_CLOCK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_EARLY_EVENTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_BLOCKING_WAITS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+std::thread_local!{
+    static DR15_BLOCKING_FENCE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+}
+#[cfg(test)]
+static DR15_CLOCK_WATCH_STARTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_MIXED_COPY_BATCHES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+thread_local! { static DR15_SEPARATE_UPLOAD:std::cell::Cell<Option<bool>>=const{std::cell::Cell::new(None)}; }
+#[cfg(test)]
+thread_local! { static DR15_COPY_QUEUE:std::cell::Cell<bool>=const{std::cell::Cell::new(true)}; }
+#[cfg(test)]
+static DR15_COPY_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub(crate) static DR15_PIECE_COPY_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static DR15_EMPTY_DEFERRED_SKIPPED:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(crate) fn dr15_take_empty_skips()->(u64,u64) {
+    (DR15_EMPTY_PREP_SKIPPED.swap(0,Ordering::Relaxed),DR15_EMPTY_DEFERRED_SKIPPED.swap(0,Ordering::Relaxed))
 }
 
 /// The numbers of [`HostList::epoch`].
@@ -8101,6 +8829,12 @@ pub(crate) fn read_there(src: *const u8, dst: &mut [u8]) -> usize {
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    // Generic CPU copies do not carry a semantic event revision or a
+    // completed GPU-to-CPU handoff. Never bypass that contract indirectly.
+    if len!=0 && semantic_feed::admitted() {
+        semantic_feed::reject_legacy_overlap(src as u64,len as u64);
+        semantic_feed::reject_legacy_overlap(dst as u64,len as u64);
+    }
     let _cost = crate::texture::cost(1);
     #[cfg(feature = "diagnostics")]
     let _cpu = crate::texture::read_profile(src as usize, len);
@@ -10261,6 +10995,51 @@ impl Host {
                 None
             }
         }
+    }
+
+    /// Mandy/Larp's persistent CPU-visible VRAM path, limited to read-only
+    /// immutable pieces. GPU_UPLOAD resources remain GENERIC_READ, never
+    /// UAV/COPY_DEST. A driver without support gets no mapped placement.
+    pub(crate) fn mapped_piece_buffer(&self,size:u64)->Option<(ID3D12Resource,*mut u8)> {
+        static SUPPORTED:OnceLock<bool>=OnceLock::new();
+        if !*SUPPORTED.get_or_init(||{
+            let mut options=D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+            let supported=unsafe{self.device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),size_of_val(&options) as u32).is_ok()};
+            supported && options.GPUUploadHeapSupported.as_bool()
+        }){return None;}
+        if !self.piece_budget_allows(size){return None;}
+        let heap=D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_GPU_UPLOAD,..Default::default()};
+        let desc=D3D12_RESOURCE_DESC{Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width:size,Height:1,DepthOrArraySize:1,MipLevels:1,
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,Flags:D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()};
+        let mut buffer:Option<ID3D12Resource>=None;
+        let mut data=std::ptr::null_mut();
+        unsafe{
+            self.device.CreateCommittedResource(&heap,not_resident(),&desc,
+                D3D12_RESOURCE_STATE_GENERIC_READ,None,&mut buffer).ok()?;
+            let buffer=buffer?;
+            resident(&buffer).ok()?;
+            let no_read=D3D12_RANGE{Begin:0,End:0};
+            buffer.Map(0,Some(&no_read),Some(&mut data)).ok()?;
+            if data.is_null(){return None;}
+            MADE[4].fetch_add(1,Ordering::Relaxed);
+            MADE[5].fetch_add(size,Ordering::Relaxed);
+            Some((buffer,data.cast()))
+        }
+    }
+
+    /// Fail closed on absent or zero local-memory budget. Shared memory
+    /// usage is not a substitute for a local residency budget.
+    pub(crate) fn piece_budget_allows(&self,size:u64)->bool {
+        self.video_memory().is_some_and(|[budget,used,..]|
+            budget!=0 && used.checked_add(size).is_some_and(|next|next<budget/100*90))
+    }
+
+    pub(crate) fn completed_piece_fence(&self)->u64 {
+        unsafe{self.fence.GetCompletedValue()}
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
