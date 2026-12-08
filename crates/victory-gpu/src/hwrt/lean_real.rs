@@ -245,6 +245,11 @@ type Flat = HashSet<u64, DirectHashBuilder>;
 const LEARN: usize = 256;
 const MAX_SAMPLE_PAGES: usize = 16;
 
+#[inline(never)]
+fn dense_retain(set: &mut Flat, lo:u64, width:u64) {
+    set.retain(|v| v.wrapping_sub(lo) >= width);
+}
+
 enum Layout {
     Learning(Flat),
     Flat(Flat),
@@ -348,7 +353,7 @@ impl LeanReal {
                 if width <= (before as u64 / 4).max(16) {
                     for key in lo..hi { set.remove(&key); }
                 } else {
-                    set.retain(|v| v.wrapping_sub(lo) >= width);
+                    dense_retain(set,lo,width);
                 }
                 before - set.len()
             }
