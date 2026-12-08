@@ -24,3 +24,5 @@ Main f31bd1a5 unchanged. 32 owned upstream PRs open: 29 Ready, 3 dependency-bloc
 
 ## Lead decision — bounded SGM core
 [APPROVED independent bounded extraction and qualification](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/SGM-BOUNDED-CORE-LEAD-DECISION.md). Fresh current main; exact scoped native/typed32 core only, exclude rejected speculative features with proven legacy fallback and explicit dependency/gate mapping. Preserve original combined failures. PR #1 authorized for Draft only after applicable exact source-specific qualification; no publication of currently unqualified combined branch, no Ready/merge. User acceptance of prior 81ns deviation is specific, not a general waiver. SGM continues existing singleton export/physical test; no duplicate jobs.
+
+**Latest Lead decision:** [New main 12b7860f — mandatory overlap and requalification review](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/LEAD-MAIN-ADVANCE-12B7860F.md). Existing gates unchanged; no old-baseline promotion, no duplicate upstream work. 
