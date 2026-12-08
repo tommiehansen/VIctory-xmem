@@ -2163,3 +2163,72 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+
+// A single guest program for both host widths. Each lane writes its own
+// dword after EXEC reconverges; inactive lanes retain their original value.
+#[test]
+#[ignore = "explicit native divergent wave64 census"]
+fn b12_wave64_divergent_or() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let physical = std::env::var("DEV2_WAVE_AMD").as_deref() == Ok("1");
+    let mut total = 0usize;
+    for (skip, name) in [(0xBF88_0000u32, "s_cbranch_execz"), (0xBF84_0000, "s_cbranch_scc0")] {
+        let mut native = program(skip);
+        let mut words: Vec<u32> = native.code.chunks_exact(4)
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+        let branch = words.iter().position(|&w| w == (skip | 23)).unwrap();
+        words[branch] = skip | 21;
+        let store = words.iter().position(|&w| w == (0x38 << 26 | 0x1C << 18)).unwrap();
+        assert_eq!(words[store+1], 0x8002_0000);
+        words.drain(store..store+2);
+        // s6: group id; v2: byte offset for the unique output lane.
+        words.splice(3..3, [0x7E04_0206, 0x3404_0488, 0x3406_0082, 0x4A04_0503]);
+        let end = words.len()-1;
+        words.splice(end..end, [0xE070_1000, 0x8002_0002]);
+        native.io = StageIo::Cs(ComputeIo { rsrc2: (6 << 1) | (1 << 7), threads: [64,1,1] });
+        native.code = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("native IR");
+        let b = (0..p.blocks.len()).find(|&b| p.blocks[b].insts.last().is_some_and(|i| i.name() == name)).unwrap();
+        let native64 = on_64_lanes(&native, &p);
+        let (width, split32) = lowered_sized(&native, &p, &HashSet::from([b]), 32, false).expect("exact split lowering");
+        assert_eq!(width, Some(32));
+        println!("B12_WAVE_LOWERED {name} native64={} split32={}", native64.dxil.len(), split32.dxil.len());
+        if !physical { continue; }
+        let host = Host::new(false).expect("physical adapter");
+        let adapter = host.adapter_name().expect("adapter name");
+        assert!(adapter.contains("9060"), "{adapter}");
+        println!("B12_WAVE_ADAPTER {adapter}");
+        let shaders = [split32, native64];
+        let pipelines: Vec<_> = shaders.iter().map(|s| host.compute_pipeline(s).expect("required host pipeline")).collect();
+        for below in [0u32,1,8,16,24,31,32,33,40,48,56,63,64] {
+            let expected = if below >= 63 { u32::MAX } else { (1u32 << below.div_ceil(2)) - 1 };
+            for groups in [8u32,256] {
+                for block in 0..8 {
+                    let order = if block%2==0 {[0usize,1,1,0]} else {[1usize,0,0,1]};
+                    for (position,arm) in order.into_iter().enumerate() {
+                        let s=&shaders[arm];
+                        let (root,pso)=&pipelines[arm];
+                        let mut ud=vec![0;s.user_data_dwords().max(1) as usize];
+                        for u in &s.user_data {
+                            if let (RootType::Constants,0,0)=(u.root,u.slot,u.dword) { ud[u.index as usize]=below; }
+                        }
+                        println!("B12_WAVE_SAMPLE {name} below={below} groups={groups} block={block} position={position} arm={arm}");
+                        let out=host.dispatch(root,pso,&Dispatch {
+                            roots:vec![(0,Root::Constants(ud))], views:&[View::RawUav(groups*64)],
+                            samplers:&[], groups:[groups,1,1],
+                        }).expect("required physical dispatch");
+                        for (i,&word) in out[0].iter().take((groups*64) as usize).enumerate() {
+                            let lane=(i%64) as u32;
+                            assert_eq!(word,if lane<below {expected} else {lane},"{name} below={below} group={} lane={lane} arm={arm}",i/64);
+                            total+=1;
+                        }
+                        assert_eq!(out[0].len(),(groups*64) as usize);
+                        println!("B12_WAVE_EXACT {name} below={below} groups={groups} block={block} position={position} arm={arm}");
+                    }
+                }
+            }
+        }
+    }
+    println!("B12_WAVE_COMPLETE physical={physical} exact_words={total}");
+}
