@@ -956,6 +956,7 @@ fn dr15_submission_replay_exact() {
         let _=crate::shadow::card_stats();
         for v in &send::STATS {v.store(0,Ordering::Relaxed);}
         send::STAGED_BYTES.store(0,Ordering::Relaxed);
+        send::SINGLE_STAGED_UPLOADS.store(0,Ordering::Relaxed);
         super::SUBMISSION_US[0].store(0,Ordering::Relaxed);
         super::SUBMISSION_US[1].store(0,Ordering::Relaxed);
         super::DR15_EMPTY_PREP_SKIPPED.store(0,Ordering::Relaxed);
@@ -1045,6 +1046,10 @@ fn dr15_submission_replay_exact() {
         if semantic && frame>=WARM && bytes>0{
             policy_counts[if inline{0}else if lane{1}else{2}]+=1;
         }
+        if frame>=WARM && kind==1{
+            assert_eq!(send::SINGLE_STAGED_UPLOADS.swap(0,Ordering::Relaxed),u64::from(semantic),
+                "every measured sparse event must take the exact singleton route");
+        }
         if semantic && frame==3 {
             assert_eq!((bytes,runs,raw_bytes,raw_runs,scatter_words),(2048,32,2048,32,0));
         }
@@ -1127,6 +1132,7 @@ fn dr15_submission_replay_exact() {
             "strict replay must execute the synchronous direct decay policy");
     }
     println!("DR15_REPLAY_POLICY mode={mode} inline={} copy_lane={} separate={}",policy_counts[0],policy_counts[1],policy_counts[2]);
+    println!("DR15_SINGLE_STAGED_EXACT mode={mode} sparse_frames={}",frames/4);
     println!("DR15_REPLAY_EXACT mode={mode} frames={frames} warmup={WARM} bytes={n}");
 }
 

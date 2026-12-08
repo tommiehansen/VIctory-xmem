@@ -1185,7 +1185,11 @@ enum EventData {
     // Larp-style ordered native copies: the detached event records are
     // already the copy plan. Do not allocate a second set of range records.
     Ordered(Vec<crate::semantic_heap::Capture>,u64,u64),
+    Single(StagedCapture,usize),
 }
+
+#[cfg(test)]
+pub(super) static SINGLE_STAGED_UPLOADS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
 pub(super) struct EventUpload {
     data: EventData,
@@ -1234,6 +1238,30 @@ impl EventUpload {
             }
         }
         let proof=captured.proof;
+        // A single already mapped immutable interval needs no ordered
+        // walk, fusion state, overlay or retained capture vector. Preserve
+        // the complete production bounds and ownership proof.
+        if let [w]=captured.writes.as_slice(){
+            if let Some(staged)=w.staged(){
+                let at=w.offset;
+                let len=staged.len;
+                let end=at.checked_add(len)?;
+                if len==0 || end>proof.span.len()
+                    || (w.initial_full && (at!=0 || len!=proof.span.len()))
+                    || (!w.initial_full && crate::semantic_ranges::intersection(&proof.excluded,at,end).is_some())
+                    || staged.offset.checked_add(len).is_none_or(|n|n as u64>staged.memory.size){return None;}
+                let source=captured.writes.pop()?.into_staged()?;
+                STATS[0].fetch_add(len as u64,Ordering::Relaxed);
+                STATS[1].fetch_add(1,Ordering::Relaxed);
+                STATS[3].fetch_add(began.elapsed().as_micros() as u64,Ordering::Relaxed);
+                #[cfg(test)]
+                {
+                    STAGED_BYTES.fetch_add(len as u64,Ordering::Relaxed);
+                    SINGLE_STAGED_UPLOADS.fetch_add(1,Ordering::Relaxed);
+                }
+                return Some(Self{data:EventData::Single(source,at),dest,excluded:Vec::new(),proof:Some(proof)});
+            }
+        }
         // The registry has clipped every capture against its immutable
         // exclusions. Recheck exact bounds and disjointness in one pass;
         // preserve announcement order on any overlap by using the overlay.
@@ -1333,7 +1361,7 @@ impl EventUpload {
 
     // These plans end in COPY_DEST, with no compute scatter or UAV writes.
     pub(super) fn copy_only(&self) -> bool {
-        matches!(&self.data, EventData::Ordered(..) | EventData::Mapped(..))
+        matches!(&self.data, EventData::Ordered(..) | EventData::Mapped(..) | EventData::Single(..))
             || matches!(&self.data,EventData::Packed(_,copy,_) if copy.pairs.1==0)
     }
 
@@ -1344,6 +1372,7 @@ impl EventUpload {
             EventData::Packed(_,_,counts)=>*counts,
             EventData::Mapped(mapped)=>(mapped.bytes,mapped.runs.len() as u64),
             EventData::Ordered(_,bytes,runs)=>(*bytes,*runs),
+            EventData::Single(s,_) => (s.len as u64,1),
         }
     }
 
@@ -1359,6 +1388,10 @@ impl EventUpload {
                 true
             }
             EventData::Mapped(mapped)=>{unsafe {mapped.record(list,&self.dest);} true}
+            EventData::Single(s,at)=>{
+                unsafe{list.CopyBufferRegion(&self.dest,*at as u64,&s.memory.buffer,s.offset as u64,s.len as u64);}
+                true
+            }
             EventData::Ordered(writes,..)=>{
                 for (s,at,len) in ordered_copy_runs(writes) {
                     // SAFETY: joined ranges are contiguous in the same
@@ -1377,6 +1410,9 @@ impl EventUpload {
             EventData::Direct(batch)=>unsafe{batch.finished()},
             EventData::Packed(memory,_,_)=>give_back(memory),
             EventData::Mapped(mapped)=>unsafe{mapped.finished()},
+            EventData::Single(s,_)=>{
+                if let Ok(memory)=std::sync::Arc::try_unwrap(s.memory){give_back(memory);}
+            }
             EventData::Ordered(writes,..)=>{
                 for w in writes {
                     let s=w.into_staged().expect("validated mapped piece");

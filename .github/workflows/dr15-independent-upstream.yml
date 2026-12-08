@@ -1,10 +1,10 @@
-name: SGM - source-independent upstream replay comparator
+name: SGM - single staged native capture qualification
 on:
   push:
     branches:
-      - 'dev/dr15-independent-release-comparator-20261208'
+      - 'dev/dr15-single-staged-capture-20261208'
 concurrency:
-  group: sgm-source-independent-replay-${{ github.ref }}
+  group: sgm-single-staged-replay-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if ((git rev-parse 'd1416efbb16102d1ad25e2d7a2b38ae10648a642^').Trim() -ne 'f31bd1a5dbca386a3a3bb755f040b56abc4d49ac') { exit 1 }
           $candidatePaths = @(git diff --name-only f6695acb1ec93c8af5d255490880a2eab084e637 HEAD)
-          if (($candidatePaths -join ',') -ne '.github/workflows/dr15-independent-upstream.yml,validation/sgm-windows-compiler-cache.py') { exit 1 }
+          if (($candidatePaths -join ',') -ne '.github/workflows/dr15-independent-upstream.yml,crates/victory-gpu/src/host/semantic_feed.rs,crates/victory-gpu/src/host/send.rs,validation/sgm-windows-compiler-cache.py') { exit 1 }
           $paths = @(git diff --name-only 'd1416efbb16102d1ad25e2d7a2b38ae10648a642^' 'd1416efbb16102d1ad25e2d7a2b38ae10648a642')
           if (($paths -join ',') -ne 'crates/victory-gpu/src/host.rs,crates/victory-gpu/src/shadow.rs') { exit 1 }
           git worktree add --detach "$env:RUNNER_TEMP/dr15-baseline" d1416efbb16102d1ad25e2d7a2b38ae10648a642
@@ -115,6 +115,7 @@ jobs:
             }
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
+            if ($blocks[$i] -eq 'semantic' -and -not (Select-String -Path $log -Pattern 'DR15_SINGLE_STAGED_EXACT mode=semantic sparse_frames=256' -Quiet)) { exit 1 }
             $env:DR15_REPLAY_MODE = 'baseline'
             & "$out/0.exe" host::dr15_independent_upstream_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath "dr15-control-$i.log"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
