@@ -2187,7 +2187,7 @@ mod tests {
         ] {
             let make=|baseline:bool| {
                 TEST_ROOT_BLOB_BASELINE.set(baseline);
-                let result=HostPipeline::new(&shaders,Some(state));
+                let result=HostPipeline::new(&shaders,Some(state),false);
                 TEST_ROOT_BLOB_BASELINE.set(false);
                 result.expect("actual graphics PSO")
             };
@@ -2278,7 +2278,7 @@ void main() {
         let shaders = [shader];
         let make = |baseline:bool| {
             TEST_ROOT_BLOB_BASELINE.set(baseline);
-            let result = HostPipeline::new(&shaders,None).expect("actual sampler pipeline");
+            let result = HostPipeline::new(&shaders,None,false).expect("actual sampler pipeline");
             TEST_ROOT_BLOB_BASELINE.set(false);
             result
         };

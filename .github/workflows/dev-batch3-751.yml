@@ -7,6 +7,8 @@ permissions:
 jobs:
   host:
     runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
