@@ -46,7 +46,7 @@ pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
 #[cfg(test)]
-pub(super) static DEV2_STAGED_TEXTURE_SOURCE: AtomicU64 = AtomicU64::new(0);
+pub(super) static DEV2_STAGED_TEXTURE_SOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether aligned non-overlapping placed buffer copies up to 4 MiB use a
 /// compute copy shader instead of `CopyBufferRegion` (`VICTORY_PLACE_COMPUTE_COPY=0`
