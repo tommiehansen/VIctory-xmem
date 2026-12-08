@@ -30,3 +30,20 @@ Lead assigned #858 conflict repair. New exact base12b7860f, production 90b4e483a
 
 ## Dev2 current-main delivery checkpoint
 User reiterates all assigned conflicts must be resolved. Live main 12b7860f unchanged. Only #858 assigned to Dev2 by Lead; Dev2-owned #849 and #831 individually confirmed mergeable. Production pin 90b4e483a64cd683b3fd75444a6688d912113d6a on current main; test-only native fixture b9042e3e224907a9e313b50becdd6aeadba7dba9. Current WARP and physical RX9060 XT correctness each PASS 844 direct/uniform/indirect render/replay, 240 independently translated cases, three unsupported refusal controls. Current Windows producer [48158985224](https://github.com/tommiehansen/VIctory-xmem/actions/runs/48158985224); physical evidence and runtime provenance in [Dev2 handoff](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/PR-CURRENT-MAIN-858-HANDOFF.md). Physical Bazzite actual RX9060 XT/RADV Mesa26.3.1, 17.142s workload. No GPU performance claim. Final independent CPU selector [48161240623](https://github.com/tommiehansen/VIctory-xmem/actions/runs/48161240623) still running. Once final gate passes, PR #1 should prioritize the exact replacement pin, verify live main, perform authorized replacement/supersession procedure and confirm actual GitHub mergeability; no force push, no old-history merge. Do not duplicate developer work or promote before final gate.
+
+## FINAL current-main qualification — PASS / ready for PR #1 replacement
+Live main 12b7860fdc93180db8d6e084815f3744bb2b7e57; exact shipping commit 90b4e483a64cd683b3fd75444a6688d912113d6a (one commit ahead, zero behind; eight scoped files), separate test fixture b9042e3e. WARP and physical RX9060 XT each 1084/1084 exact +3/3 refusals; independent [CPU controls 48161240623](https://github.com/tommiehansen/VIctory-xmem/actions/runs/48161240623) SUCCESS, B9_WHOLE_STRICT_PASS True, all 72/72 paired wins; max |A/A median| 3.01%, cache 77.05%. Actual production selector timings (ns/op pooled medians; paired deltas):
+
+| Samples / path | Before | After | Paired time delta |
+|---|---:|---:|---:|
+| 1x no mask | 2.106775 | 1.119975 | -48.38% |
+| 1x cached whole | 2.634750 | 1.704388 | -35.30% |
+| 1x reclassify | 4.539488 | 2.758413 | -39.19% |
+| 4x no mask | 2.155925 | 1.195250 | -44.90% |
+| 4x cached whole | 2.651288 | 1.729100 | -34.82% |
+| 4x reclassify | 4.551913 | 2.760300 | -38.80% |
+| 8x no mask | 2.094075 | 1.148900 | -45.55% |
+| 8x cached whole | 2.640650 | 1.704138 | -35.53% |
+| 8x reclassify | 4.546300 | 2.751450 | -39.51% |
+
+**Dev2 qualification complete. PR #1: immediately deliver replacement of conflicting #858 using exact fresh pin above; verify live main, scoped source, actual GitHub mergeability and old-to-new mapping, preserve historical ref. User reiterates resolve all conflicts. No force-push, old-history merge or duplicate active publication. No GPU performance or title FPS claim; CPU timing on hosted Windows is not RX9060 XT timing. Physical correctness on Ryzen 5 7500F / RX9060 XT 16GB / 32GB DDR5-6400 / Bazzite / patched Mesa26.3.1 current vkd3d.**
