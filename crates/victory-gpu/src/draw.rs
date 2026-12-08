@@ -547,11 +547,45 @@ enum Arg {
     Constants = 5,
 }
 
+// Attach preparation proof to the current driver publication cache.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct RootPrepared { epoch:u64, heap:usize, address:u64, access:u8 }
+impl RootPrepared {
+    fn covers(&self,epoch:u64,heap:usize,address:u64,access:u8)->bool {
+        self.epoch==epoch && self.heap==heap && self.address==address
+            && (self.access==access || (self.access==3 && access==2))
+    }
+}
+#[cfg(test)]
+#[test]
+fn pr_root_table_empty_proof() {
+    let p=RootPrepared{epoch:1,heap:5,address:16,access:3};
+    assert!(p.covers(1,5,16,2));
+    assert!(p.covers(1,5,16,3));
+    for (epoch,heap,address,access) in [(2,5,16,3),(1,6,16,3),(1,5,17,3),(1,5,16,1),(1,5,16,4)] {
+        assert!(!p.covers(epoch,heap,address,access));
+    }
+    assert!(!RootPrepared{access:2,..p}.covers(1,5,16,3));
+}
+#[cfg(test)]
+thread_local! {
+    static PR_ROOT_TABLE_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PR_ROOT_TABLE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PR_ROOT_UAV_READY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn root_table_reuse() -> bool {
+    #[cfg(test)]
+    if PR_ROOT_TABLE_BASELINE.get() { return false; }
+    !cfg!(feature = "diagnostics")
+}
+
 #[derive(Default)]
 struct Had {
     kind: u8,
     value: u64,
     words: Vec<u32>,
+    root_prepared: Option<RootPrepared>,
 }
 
 /// What was last sent to the host command list for each bind point (graphics /
@@ -565,6 +599,16 @@ struct Sent {
 }
 
 impl Sent {
+    fn root_prepared(&self,list:&HostList,compute:bool,param:u32,heap:usize,address:u64,access:u8)->bool {
+        self.had[usize::from(compute)].get(param as usize).is_some_and(|h|
+            h.kind==Arg::Table as u8 && h.root_prepared.is_some_and(|p|p.covers(list.epoch(),heap,address,access)))
+    }
+    fn root_publish(&mut self,list:&HostList,compute:bool,param:u32,heap:usize,address:u64,access:u8) {
+        self.at(compute,param).root_prepared=Some(RootPrepared{epoch:list.epoch(),heap,address,access});
+    }
+    fn clear_root_proofs(&mut self) {
+        for h in self.had.iter_mut().flatten() {h.root_prepared=None;}
+    }
     fn begin(&mut self, compute: bool) {
         self.had[usize::from(compute)].iter_mut().for_each(|h| h.kind = 0);
     }
@@ -587,6 +631,7 @@ impl Sent {
     /// unless the host list already has it bound there.
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
         let had = self.at(compute, param);
+        had.root_prepared=None;
         if (had.kind, had.value) == (kind as u8, value) {
             return;
         }
@@ -726,7 +771,7 @@ pub(crate) struct State {
     /// copy the address would find by then (`shadow.rs` `tails`).
     root_srv_slots: std::collections::HashMap<(usize, u64), RootSlot>,
     /// Root UAVs bound as one-view tables in this list, likewise.
-    root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot>,
+    root_uav_slots: std::collections::HashMap<(usize,u64),(u32,Option<std::sync::Arc<crate::shadow::Shadow>>,RootUavProof)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     scanned: std::collections::HashMap<
@@ -799,6 +844,7 @@ impl State {
         self.reflection_miss = None;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
+        self.sent.clear_root_proofs();
         self.tables_gone = true;
     }
 }
@@ -834,6 +880,41 @@ pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
+/// Readiness of the exact retained UAV slot, independently of its current
+/// root parameter. Root changes still rebind the driver descriptor.
+#[derive(Default)]
+struct RootUavProof {
+    epoch: u64,
+    access: u8,
+}
+
+impl RootUavProof {
+    fn prepared(&self, epoch: u64, writes: bool) -> bool {
+        self.access >= 1 + u8::from(writes) && self.epoch == epoch
+    }
+
+    fn publish(&mut self, epoch: u64, writes: bool) {
+        self.epoch = epoch;
+        self.access = 1 + u8::from(writes);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pr_root_uav_slot_proof() {
+    let mut p = RootUavProof::default();
+    assert!(!p.prepared(0,false));
+    p.publish(1,false);
+    assert!(p.prepared(1,false));
+    assert!(!p.prepared(1,true));
+    p.publish(1,true);
+    assert!(p.prepared(1,true));
+    assert!(p.prepared(1,false));
+    assert!(!p.prepared(2,false));
+    p.publish(2,false);
+    assert!(!p.prepared(2,true));
+}
+
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
 /// Buffer views of the heap whose slot showed another host buffer than
@@ -1557,6 +1638,7 @@ impl State {
     /// ([`crate::indirect::merge`]).
     fn rebound(&mut self, what: usize, changed: bool) {
         self.rebinds[what] += u64::from(changed);
+        if changed {self.sent.clear_root_proofs();}
     }
 
     /// A host compute library bound its own pipeline, root signature and heaps.
@@ -3335,6 +3417,35 @@ impl State {
     /// must be dropped.
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer.
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_init(&mut self, heap: usize, candidate: bool) {
+        self.heaps = [heap,0];
+        PR_ROOT_TABLE_BASELINE.set(!candidate);
+        PR_ROOT_TABLE_CALLS.set(0);
+        PR_ROOT_UAV_READY_CALLS.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_bind(&mut self, list: &HostList, src: Option<u64>, dst: Option<u64>,
+        srv: u32, uav: u32, change: bool) -> bool {
+        if change {
+            self.set_view(false,0,src.unwrap_or(0));
+            self.set_view(false,1,dst.unwrap_or(0));
+        }
+        self.root_srv_table(list,src,srv,false,false) && self.root_uav(list,dst,uav,false,true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_calls() -> usize {
+        PR_ROOT_TABLE_CALLS.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_root_graphics_finish(&mut self) {
+        PR_ROOT_TABLE_BASELINE.set(false);
+        self.tables_done();
+    }
+
     fn root_uav(
         &mut self,
         list: &HostList,
@@ -3343,6 +3454,10 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> bool {
+        let builder=crate::pipeline::is_builder(self.pipeline as This);
+        let reuse=root_table_reuse() && !builder;
+        let (heap_key,address_key,access)=(self.heaps[0],address.unwrap_or(0),2+u8::from(writes));
+        if reuse && self.sent.root_prepared(list,compute,param,heap_key,address_key,access) {return true;}
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let find = |a: u64| {
             let s = crate::shadow::find(a, 1)?;
@@ -3354,7 +3469,6 @@ impl State {
             }
             Some(s)
         };
-        let builder = crate::pipeline::is_builder(self.pipeline as This);
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -3364,9 +3478,12 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
+        let (index, shadow, proof) = match self.root_uav_slots.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                let (index,shadow,proof)=e.into_mut();
+                (*index,if !reuse || !proof.prepared(list.epoch(),writes) {address.zip(shadow.clone())} else {None},proof)
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
                     return false;
@@ -3387,12 +3504,13 @@ impl State {
                 if shadow.is_none() {
                     host.null_raw_uav_at(index);
                 }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
+                let slot=e.insert((index,shadow.as_ref().map(|(_,s)|s.clone()),RootUavProof::default()));
+                (index,shadow,&mut slot.2)
             }
         };
         if let Some((a, s)) = &shadow {
+            #[cfg(test)]
+            PR_ROOT_UAV_READY_CALLS.set(PR_ROOT_UAV_READY_CALLS.get()+1);
             if builder && s.in_place() && s.is_window() {
                 let len = list.defer_bvh(s, *a, true, writes, || bvh_lengths(*a, s));
                 if writes {
@@ -3423,11 +3541,16 @@ impl State {
                 }
             }
         }
+        if reuse && !proof.prepared(list.epoch(),writes) {proof.publish(list.epoch(),writes);}
+        if !reuse {*proof=RootUavProof::default();}
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
             self.sent.set(list, compute, param, Arg::Table, handle.ptr);
         }
+        #[cfg(test)]
+        PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
+        if reuse {self.sent.root_publish(list,compute,param,heap_key,address_key,access);}
         true
     }
 
@@ -3444,6 +3567,10 @@ impl State {
         compute: bool,
         biased: bool,
     ) -> bool {
+        let builder=crate::pipeline::is_builder(self.pipeline as This);
+        let reuse=root_table_reuse() && !builder;
+        let (heap_key,address_key,access)=(self.heaps[0],address.unwrap_or(0),if biased {4} else {1});
+        if reuse && self.sent.root_prepared(list,compute,param,heap_key,address_key,access) {return true;}
         let heap = match self.heaps[0] {
             0 => None,
             h => Some(crate::descriptor::heap(h as This)),
@@ -3499,7 +3626,6 @@ impl State {
         // buffer is brought up to date. The first 1 MiB only left what lay
         // past it stale (most mesh vertex streams reach further).
         if let Some((a, s)) = &shadow {
-            let builder = crate::pipeline::is_builder(self.pipeline as This);
             if builder && s.in_place() && s.is_window() {
                 let len = list.defer_bvh(s, *a, true, false, || bvh_lengths(*a, s));
                 if let Some(range) = builder_hazard_range(*a, len, true) {
@@ -3520,6 +3646,9 @@ impl State {
         unsafe {
             self.sent.set(list, compute, param, Arg::Table, handle.ptr);
         }
+        #[cfg(test)]
+        PR_ROOT_TABLE_CALLS.set(PR_ROOT_TABLE_CALLS.get()+1);
+        if reuse {self.sent.root_publish(list,compute,param,heap_key,address_key,access);}
         true
     }
 
@@ -7867,4 +7996,239 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual root SRV table preparation and fenced GPU readback"]
+fn pr_root_table_publication_paired() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let heap=crate::descriptor::canon_heap(1024).expect("view heap");
+    let mirrored=heap.host().expect("host heap");
+    let buffers=[crate::resource::test_buffer(65536),crate::resource::test_buffer(65536)];
+    let words=[0x12345678u32,0xdeadbeefu32];
+    let addresses=buffers.map(|b|crate::resource::buffer_bytes(b).unwrap().0 as u64);
+    for (a,w) in addresses.into_iter().zip(words) {
+        unsafe{(a as *mut u32).write(w);}
+    }
+    const HLSL:&str=r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0), RootConstants(num32BitConstants=1,b0)"
+ByteAddressBuffer input:register(t0);
+RWByteAddressBuffer output:register(u0);
+cbuffer C:register(b0){uint at;}
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main(){output.Store(at*4,input.Load(0));}
+"#;
+    let (root,pso)=unsafe{
+        let mut code:Option<ID3DBlob>=None;
+        D3DCompile(HLSL.as_ptr().cast(),HLSL.len(),s!("pr_root_table"),None,None,
+            s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+        let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+            ..Default::default()
+        }).unwrap();
+        (root,pso)
+    };
+    let (output,out)=host.shared_buffer(4096).expect("GPU readback");
+    for case in ["warm","mixed","mutation","epoch","null"] {
+        let run=|candidate:bool|{
+            PR_ROOT_TABLE_BASELINE.set(!candidate);
+            PR_ROOT_TABLE_CALLS.set(0);
+            let mut state=State::default();
+            state.heaps=[std::ptr::from_ref(heap) as usize,0];
+            let list=host.new_list().unwrap();
+            unsafe{
+                std::ptr::write_bytes(out,0xa5,4096);
+                list.list.SetDescriptorHeaps(&[Some(mirrored.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
+            }
+            let mut ns=0u128;
+            let mut expected=Vec::new();
+            for i in 0..256usize {
+                let side=match case{"mixed"=>(i/16)%2,"mutation"=>i%2,_=>0};
+                let address=(case!="null").then_some(addresses[side]);
+                if i==0 || case=="mutation" || case=="mixed"&&i%16==0 {
+                    state.set_view(true,0,address.unwrap_or(0));
+                }
+                if case=="epoch"&&i%16==0 {list.changed_something();}
+                let began=std::time::Instant::now();
+                assert!(state.root_srv_table(&list,address,0,true,false));
+                ns+=began.elapsed().as_nanos();
+                unsafe{
+                    list.list.SetComputeRoot32BitConstant(2,i as u32,0);
+                    list.list.Dispatch(1,1,1);
+                }
+                expected.push(if case=="null"{0}else{words[side]});
+            }
+            let calls=PR_ROOT_TABLE_CALLS.get();
+            let wanted=if candidate&&!cfg!(feature="diagnostics"){
+                match case{"warm"|"null"=>1,"mixed"|"epoch"=>16,_=>256}
+            }else{256};
+            assert_eq!(calls,wanted,"{case}");
+            list.close();host.execute(&[&list]);
+            assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u32>(),256)},expected.as_slice(),"{case}");
+            assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+            state.tables_done();
+            (ns,calls)
+        };
+        run(false);run(true);
+        for pair in 0..24 {
+            let (b,c)=if pair%2==0{(run(false),run(true))}
+                else{let c=run(true);(run(false),c)};
+            println!("PR_ROOT_TABLE case={case} pair={pair} baseline_ns={} candidate_ns={} base_calls={} candidate_calls={}",b.0,c.0,b.1,c.1);
+        }
+    }
+    PR_ROOT_TABLE_BASELINE.set(false);
+    for b in buffers {
+        crate::object::slot::<extern "system" fn(This)->u32>(b,0x10)(b);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual root UAV table preparation and fenced GPU readback"]
+fn pr_root_uav_publication_paired() {
+    use windows::Win32::Graphics::Direct3D::{ID3DBlob,Fxc::D3DCompile};
+    use windows::core::s;
+    let _turn=crate::indirect::tests::warp_turn();
+    let host=crate::host::host().expect("WARP host");
+    let heap=crate::descriptor::canon_heap(1024).expect("view heap");
+    let mirrored=heap.host().expect("host heap");
+    let buffers=[crate::resource::test_buffer(65536),crate::resource::test_buffer(65536)];
+    let words=[0x12345678u32,0xdeadbeefu32];
+    let addresses=buffers.map(|b|crate::resource::buffer_bytes(b).unwrap().0 as u64);
+    for (a,w) in addresses.into_iter().zip(words) {
+        unsafe{(a as *mut u32).write(w);}
+    }
+    const HLSL:&str=r#"
+#define RS "DescriptorTable(UAV(u1)), UAV(u0), RootConstants(num32BitConstants=2,b0)"
+RWByteAddressBuffer input:register(u1);
+RWByteAddressBuffer output:register(u0);
+cbuffer C:register(b0){uint at; uint phase;}
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void main(){
+    if(phase==0){ output.Store(at*4,input.Load(0)); }
+    else if(phase==1){ input.Store((at+1)*4,0x76540000u+at); }
+    else { output.Store((at+256)*4,input.Load((at+1)*4)); }
+}
+"#;
+    let (root,pso)=unsafe{
+        let mut code:Option<ID3DBlob>=None;
+        D3DCompile(HLSL.as_ptr().cast(),HLSL.len(),s!("pr_root_table"),None,None,
+            s!("main"),s!("cs_5_1"),0,0,&mut code,None).unwrap();
+        let code=code.unwrap();
+        let bytes=std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(),code.GetBufferSize());
+        let root:ID3D12RootSignature=host.device.CreateRootSignature(0,bytes).unwrap();
+        let pso:ID3D12PipelineState=host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC{
+            pRootSignature:std::mem::transmute_copy(&root),
+            CS:D3D12_SHADER_BYTECODE{pShaderBytecode:bytes.as_ptr().cast(),BytecodeLength:bytes.len()},
+            ..Default::default()
+        }).unwrap();
+        (root,pso)
+    };
+    let (output,out)=host.shared_buffer(4096).expect("GPU readback");
+    for case in ["warm","mixed","mutation","epoch","null","write_upgrade"] {
+        let run=|candidate:bool|{
+            PR_ROOT_TABLE_BASELINE.set(!candidate);
+            PR_ROOT_TABLE_CALLS.set(0);
+            PR_ROOT_UAV_READY_CALLS.set(0);
+            let mut state=State::default();
+            state.heaps=[std::ptr::from_ref(heap) as usize,0];
+            let list=host.new_list().unwrap();
+            unsafe{
+                std::ptr::write_bytes(out,0xa5,4096);
+                list.list.SetDescriptorHeaps(&[Some(mirrored.heap.clone())]);
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
+            }
+            let mut ns=0u128;
+            let mut expected=Vec::new();
+            let mut written=Vec::new();
+            for i in 0..256usize {
+                let side=match case{"mixed"=>(i/16)%2,"mutation"=>i%2,_=>0};
+                let address=(case!="null").then_some(addresses[side]);
+                if i==0 || case=="mutation" || case=="mixed"&&i%16==0 {
+                    state.set_view(true,0,address.unwrap_or(0));
+                }
+                if case=="epoch"&&i%16==0 {list.changed_something();}
+                let began=std::time::Instant::now();
+                assert!(state.root_uav(&list,address,0,true,case!="write_upgrade" || i>=128));
+                ns+=began.elapsed().as_nanos();
+                unsafe{
+                    list.list.SetComputeRoot32BitConstant(2,i as u32,0);
+                    list.list.SetComputeRoot32BitConstant(2,0,1);
+                    list.list.Dispatch(1,1,1);
+                    if case!="write_upgrade" || i>=128 {
+                        list.list.SetComputeRoot32BitConstant(2,1,1);
+                        list.list.Dispatch(1,1,1);
+                    }
+                }
+                written.push(if case=="null" || case=="write_upgrade" && i<128 {0}else{0x76540000u32+i as u32});
+                expected.push(if case=="null"{0}else{words[side]});
+            }
+            let calls=PR_ROOT_TABLE_CALLS.get();
+            let wanted=if candidate&&!cfg!(feature="diagnostics"){
+                match case{"warm"|"null"=>1,"mixed"|"epoch"=>16,"write_upgrade"=>2,_=>256}
+            }else{256};
+            assert_eq!(calls,wanted,"{case}");
+            let ready_calls=PR_ROOT_UAV_READY_CALLS.get();
+            let wanted_ready=if case=="null" {0} else if candidate&&!cfg!(feature="diagnostics"){
+                match case{"warm"=>1,"mixed"|"mutation"=>2,"epoch"=>16,"write_upgrade"=>2,_=>unreachable!()}
+            } else {256};
+            assert_eq!(ready_calls,wanted_ready,"{case} exact slot readiness");
+            // The second pass reads the actual UAV writes, not a value
+            // forwarded from a Store in the same shader invocation.
+            unsafe {
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    ..Default::default()
+                };
+                list.list.ResourceBarrier(&[barrier]);
+            }
+            for i in 0..256usize {
+                if case=="write_upgrade" && i<128 {continue;}
+                let side=match case{"mixed"=>(i/16)%2,"mutation"=>i%2,_=>0};
+                let address=(case!="null").then_some(addresses[side]);
+                state.set_view(true,0,address.unwrap_or(0));
+                assert!(state.root_uav(&list,address,0,true,false));
+                unsafe {
+                    list.list.SetComputeRoot32BitConstant(2,i as u32,0);
+                    list.list.SetComputeRoot32BitConstant(2,2,1);
+                    list.list.Dispatch(1,1,1);
+                }
+            }
+            list.close();host.execute(&[&list]);
+            assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u32>(),256)},expected.as_slice(),"{case}");
+            let actual=unsafe{std::slice::from_raw_parts(out.cast::<u32>().add(256),256)};
+            for i in 0..256 {
+                if case=="write_upgrade" && i<128 {continue;}
+                assert_eq!(actual[i],written[i],"{case} UAV write {i}");
+            }
+            assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+            state.tables_done();
+            (ns,calls)
+        };
+        run(false);run(true);
+        for pair in 0..24 {
+            let (b,c)=if pair%2==0{(run(false),run(true))}
+                else{let c=run(true);(run(false),c)};
+            println!("PR_ROOT_UAV case={case} pair={pair} baseline_ns={} candidate_ns={} base_calls={} candidate_calls={}",b.0,c.0,b.1,c.1);
+        }
+    }
+    PR_ROOT_TABLE_BASELINE.set(false);
+    for b in buffers {
+        crate::object::slot::<extern "system" fn(This)->u32>(b,0x10)(b);
+    }
 }
