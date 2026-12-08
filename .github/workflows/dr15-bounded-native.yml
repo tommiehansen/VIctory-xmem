@@ -1,0 +1,111 @@
+name: SGM - fresh base bounded staging validation
+on:
+  push:
+    branches:
+      - 'dev/dr15-bounded-native-core-12b7860-20261208'
+concurrency:
+  group: sgm-bounded-12b7860
+  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fresh_baseline:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: '1'
+      DR15_REPLAY_MODE: baseline
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify source ancestry and staging-only delta
+        shell: pwsh
+        run: |
+          $base='12b7860fdc93180db8d6e084815f3744bb2b7e57'
+          $baseline='99b6d0b83fbf9be5a29b0f8a893633fbeed133a9'
+          if ((git rev-parse "$baseline^").Trim() -ne $base) { exit 1 }
+          git merge-base --is-ancestor $baseline HEAD
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $paths = @(git diff --name-only $baseline HEAD)
+          if (($paths -join ',') -ne '.github/workflows/dr15-bounded-native.yml,crates/victory-gpu/src/host/send.rs,crates/victory-gpu/src/host/send/native_event.rs,validation/sgm-windows-compiler-cache.py') { exit 1 }
+          git diff --stat $base HEAD
+      - run: rustup show
+      - name: Check shared Windows dependency cache
+        id: compiler_cache
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python validation/sgm-windows-compiler-cache.py plan
+      - name: Restore compiled dependencies
+        if: steps.compiler_cache.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.restore_path }}
+          run-id: ${{ steps.compiler_cache.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Start verified compiler object cache
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python validation/sgm-windows-compiler-cache.py start
+      - name: Compile fresh upstream replay and extracted staging tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rows = @(cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib --no-run --message-format=json)
+          $code = $LASTEXITCODE
+          foreach ($line in $rows) {
+            try { $row = $line | ConvertFrom-Json } catch { Write-Host $line; continue }
+            if ($row.reason -eq 'compiler-message') { Write-Host $row.message.rendered }
+          }
+          if ($code -ne 0) { exit $code }
+          $exe = @($rows | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
+          if ($exe.Count -ne 1) { throw 'expected one executable' }
+          New-Item -ItemType Directory -Force windows-output | Out-Null
+          Copy-Item $exe[0] windows-output/sgm-bounded.exe
+          Get-FileHash windows-output/sgm-bounded.exe -Algorithm SHA256 | Format-List
+      - name: Record compiler cache hits
+        id: compiler_snapshot
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python validation/sgm-windows-compiler-cache.py finish
+      - name: Disable compiler wrapper before timing
+        shell: pwsh
+        run: |
+          "RUSTC_WRAPPER=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Publish compiled dependency snapshot
+        if: steps.compiler_snapshot.outputs.publish == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.snapshot_path }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          include-hidden-files: true
+      - name: Exact bounded staging contracts on WARP
+        shell: pwsh
+        run: |
+          $exe='./windows-output/sgm-bounded.exe'
+          & $exe host::send::native_event::dr15_bounded_single_interval_exact --exact --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $exe host::send::native_event::dr15_bounded_single_native_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath windows-output/staging.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path windows-output/staging.log -Pattern 'DR15_BOUNDED_SINGLE_NATIVE_EXACT bytes=8192' -Quiet)) { exit 1 }
+      - name: Fresh upstream replay exactness
+        shell: pwsh
+        run: |
+          & './windows-output/sgm-bounded.exe' host::dr15_independent_upstream_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath windows-output/fresh-baseline.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path windows-output/fresh-baseline.log -Pattern 'DR15_REPLAY_EXACT mode=baseline frames=1024 warmup=16 bytes=1048576' -Quiet)) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sgm-bounded-fresh-baseline
+          path: |
+            windows-output/*.log
+            windows-output/compiler-cache-report.json
