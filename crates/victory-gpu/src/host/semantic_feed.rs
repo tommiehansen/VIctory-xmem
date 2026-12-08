@@ -902,9 +902,12 @@ fn dr15_heap_journal_warp_exact(){
     assert_eq!(consume(&expected),N as u64);
     for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
     assert_eq!(consume(&expected),N as u64);
+    let causal=std::env::var("DR15_JOURNAL_CAUSAL").as_deref()==Ok("1");
+    crate::watch::semantic_cut_profile::ON.store(causal,std::sync::atomic::Ordering::Relaxed);
     let sparse_before=crate::semantic_heap::JOURNAL_CAPTURED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let fallback_before=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);
     let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
+    let mut write_ns=0u128;
     for frame in 0..16usize{
         let start=std::time::Instant::now();
         for chunk in 0..3{
@@ -914,7 +917,9 @@ fn dr15_heap_journal_warp_exact(){
                 // byte-difference proof, so these still upload one page.
                 let value=if frame%4==1{expected[at]}else{frame as u8};
                 expected[at]=value;
+                let write_start=causal.then(std::time::Instant::now);
                 unsafe{((base+at) as *mut u8).write_volatile(value);}
+                if let Some(t)=write_start{write_ns+=t.elapsed().as_nanos();}
             }
             events::graphics_written(base+chunk*CHUNK,CHUNK,0);
         }
@@ -927,13 +932,17 @@ fn dr15_heap_journal_warp_exact(){
     assert_eq!(sparse,if enabled&&watched{147456}else{0});
     println!("DR15_JOURNAL_WORKLOAD_EXACT scenario=sparse enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
+    if causal{crate::watch::semantic_cut_profile::report("sparse",write_ns,wall);}
     let asks_before=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
     let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
+    let mut write_ns=0u128;
     for frame in 0..16usize{
         let value=0x60+frame as u8;let len=if frame%2==0{CHUNK}else{CHUNK/2};
         for chunk in 0..3{
             let at=chunk*CHUNK;expected[at..at+len].fill(value);
+            let write_start=causal.then(std::time::Instant::now);
             unsafe{((base+at) as *mut u8).write_bytes(value,len);}
+            if let Some(t)=write_start{write_ns+=t.elapsed().as_nanos();}
         }
         let start=std::time::Instant::now();
         for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
@@ -946,15 +955,19 @@ fn dr15_heap_journal_warp_exact(){
     else{assert_eq!(asks,0);}
     println!("DR15_JOURNAL_WORKLOAD_EXACT scenario=dense enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
+    if causal{crate::watch::semantic_cut_profile::report("dense",write_ns,wall);}
     // Transition to sparse again; full fallback may persist during the
     // finite cooldown, but at least one later cut must be sparse.
     let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;
     let mut recovered=0usize;
+    let mut write_ns=0u128;
     for frame in 0..16usize{
         for chunk in 0..3{
             let at=chunk*CHUNK+frame*4096+128;
             expected[at]=0xa0+frame as u8;
+            let write_start=causal.then(std::time::Instant::now);
             unsafe{((base+at) as *mut u8).write_volatile(expected[at]);}
+            if let Some(t)=write_start{write_ns+=t.elapsed().as_nanos();}
         }
         let start=std::time::Instant::now();
         for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
@@ -973,6 +986,8 @@ fn dr15_heap_journal_warp_exact(){
         u8::from(enabled),16*N);
     println!("DR15_JOURNAL_GPU_EXACT enabled={} watched={} dense_asks={asks} recovered={recovered} sparse_bytes={sparse}",
         u8::from(enabled),u8::from(watched));
+    if causal{crate::watch::semantic_cut_profile::report("recovery",write_ns,wall);}
+    crate::watch::semantic_cut_profile::ON.store(false,std::sync::atomic::Ordering::Relaxed);
     // Sustained dense fallback remains mandatory, with exact full
     // consumer bytes. Run outside the original measured workloads.
     let before=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed);

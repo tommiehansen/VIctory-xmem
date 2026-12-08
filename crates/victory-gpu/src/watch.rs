@@ -717,6 +717,30 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 #[cfg(test)]
 pub(crate) static SEMANTIC_EVENT_ASKS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
+// Isolated diagnostic branch. No release timing is taken with these
+// counters enabled; the exact original assertions still run.
+#[cfg(test)]
+pub(crate) mod semantic_cut_profile{
+    use std::sync::atomic::{AtomicU64,AtomicBool,Ordering::Relaxed};
+    pub(crate) static ON:AtomicBool=AtomicBool::new(false);
+    static NS:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
+    static COUNT:[AtomicU64;4]=[const{AtomicU64::new(0)};4];
+    pub(crate) fn start()->Option<std::time::Instant>{
+        ON.load(Relaxed).then(std::time::Instant::now)
+    }
+    pub(crate) fn end(phase:usize,start:Option<std::time::Instant>){
+        if let Some(start)=start{
+            NS[phase].fetch_add(start.elapsed().as_nanos() as u64,Relaxed);
+            COUNT[phase].fetch_add(1,Relaxed);
+        }
+    }
+    pub(crate) fn report(scenario:&str,write_ns:u128,wall_ns:u128){
+        let ns=NS.each_ref().map(|n|n.swap(0,Relaxed));
+        let count=COUNT.each_ref().map(|n|n.swap(0,Relaxed));
+        println!("DR15_JOURNAL_CAUSAL scenario={scenario} write_ns={write_ns} wall_ns={wall_ns} admit_ns={} query_group_ns={} note_mask_ns={} cut_total_ns={} admit_count={} query_count={} note_count={} cut_count={}",ns[0],ns[1],ns[2],ns[3],count[0],count[1],count[2],count[3]);
+    }
+}
+
 /// Fresh exact 4 KiB dirty masks for an immutable event snapshot.
 /// Share the existing reset authority and page journal; another refresh
 /// may have reset the kernel's bits since the snapshot. Its journal
@@ -724,7 +748,10 @@ pub(crate) static SEMANTIC_EVENT_ASKS:std::sync::atomic::AtomicU64=std::sync::at
 /// asking supplies no proof, and the caller compares every byte.
 pub(crate) fn semantic_event_cut(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u16>)>{
     if start>=end || start%PAGE!=0 || end%PAGE!=0{return None;}
-    stable_mapping(||semantic_event_cut_inner(start,end,prior)).flatten()
+    #[cfg(test)] let timer=semantic_cut_profile::start();
+    let result=stable_mapping(||semantic_event_cut_inner(start,end,prior)).flatten();
+    #[cfg(test)] semantic_cut_profile::end(3,timer);
+    result
 }
 
 // GetWriteWatch alone proves a reservation has dirty bits, not that the
@@ -736,6 +763,7 @@ fn semantic_event_cut_inner(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u1
     use windows_sys::Win32::System::Memory::{
         VirtualQuery,MEMORY_BASIC_INFORMATION,MEM_COMMIT,MEM_PRIVATE,PAGE_READWRITE,
     };
+    #[cfg(test)] let admit_timer=semantic_cut_profile::start();
     if refused_as_view(start,end) || crate::um::lazy::touches(start,end-start) ||
         crate::inplace::shown_bytes(start,end-start).is_some(){return None;}
     let mut at=start;
@@ -766,11 +794,16 @@ fn semantic_event_cut_inner(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u1
     }
     #[cfg(test)]
     SEMANTIC_EVENT_ASKS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)] semantic_cut_profile::end(0,admit_timer);
+    #[cfg(test)] let query_timer=semantic_cut_profile::start();
     let written=kernel_written(first,last)?;
+    #[cfg(test)] semantic_cut_profile::end(1,query_timer);
+    #[cfg(test)] let note_timer=semantic_cut_profile::start();
     let j=journal();
     let mut held=j.notes.hold(shards_of(first,last)|shards_of_pages(written.iter().map(|w|w.0)),true);
     let cut=next_asking();
     let masks=held.semantic_note_cut(first,last,prior,cut,&written);
+    #[cfg(test)] semantic_cut_profile::end(2,note_timer);
     Some((cut,masks))
 }
 

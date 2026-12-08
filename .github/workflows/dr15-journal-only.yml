@@ -1,8 +1,8 @@
-name: SGM - conservative journal capture qualification
+name: SGM - isolated causal journal diagnosis
 on:
   push:
     branches:
-      - 'dev/dr15-journal-only-capture-20261208'
+      - 'dev/dr15-journal-causal-profile-20261208'
 permissions:
   contents: read
   actions: read
@@ -65,7 +65,9 @@ jobs:
           retention-days: 7
           compression-level: 0
           include-hidden-files: true
-      - name: Paired watched and untracked exact D3D12 capture
+      - name: Paired watched and untracked causal D3D12 capture
+        env:
+          DR15_JOURNAL_CAUSAL: '1'
         shell: pwsh
         run: |
           $blocks = @('0','1','1','0','1','0','0','1')
@@ -80,17 +82,21 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             }
           }
-      - name: Preserve strict paired timing decisions
+      - name: Validate diagnostic coverage (not release performance)
         if: ${{ !cancelled() }}
         shell: pwsh
         run: |
-          $status = 0
           foreach ($watched in @('0','1')) {
             $dir = "dr15-journal-$watched"
+            # Preserve the original report, but instrumentation disqualifies its timings.
             python validation/dr15-journal-assess.py --watched $watched --logs $dir --output "$dir/assessment.md"
-            if ($LASTEXITCODE -ne 0) { $status = 1 }
+            if (-not (Test-Path "$dir/assessment.md")) { exit 1 }
+            foreach ($i in 0..7) {
+              $rows = @(Select-String -Path "$dir/dr15-journal-$i.log" -Pattern 'DR15_JOURNAL_CAUSAL scenario=')
+              if ($rows.Count -ne 3) { exit 1 }
+            }
           }
-          exit $status
+          Write-Host "Diagnostic only; no release promotion."
       - uses: actions/upload-artifact@v4
         if: always()
         with:
