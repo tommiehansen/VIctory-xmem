@@ -5377,8 +5377,14 @@ impl<'a> Lower<'a> {
                 && !self.idx.sections.contains_key(&b)
             {
                 let (bits, residue) = self.s.m.low_bits_of_page_key(base.0, 8);
-                same_guest_page_key(bits, residue, i32::from(*offset), u32::from(n))
-                    .then_some(base)
+                if same_guest_page_key(bits, residue, i32::from(*offset), u32::from(n)) {
+                    // Preserve addresses already recognized by the original cluster proof.
+                    let (old_bits, old_residue) = self.s.m.low_bits_of(base.0, 8);
+                    (!same_guest_page_key(old_bits, old_residue, i32::from(*offset), u32::from(n)))
+                        .then_some(base)
+                } else {
+                    None
+                }
             } else {
                 None
             };
