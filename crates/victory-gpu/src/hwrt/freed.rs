@@ -87,15 +87,39 @@ pub(super) fn invalidate<K, V, S>(
     mut removed: impl FnMut(u64, &V, Span),
 ) -> usize {
     let before = map.len();
-    map.retain(|key, value| {
-        let va = address(key);
-        if let Some(span) = spans.containing(va) {
-            removed(va, value, span);
-            false
-        } else {
-            true
+    match spans {
+        &Spans::One(span @ (lo, hi)) => {
+            let width = hi.saturating_sub(lo);
+            map.retain(|key, value| {
+                let va = address(key);
+                if va.wrapping_sub(lo) < width {
+                    removed(va, value, span);
+                    false
+                } else {
+                    true
+                }
+            });
         }
-    });
+        Spans::Joined(ranges) => {
+            // Exclude addresses outside the union's bounds before searching its spans.
+            let (lo, width) = ranges.first().zip(ranges.last())
+                .map_or((0, 0), |(first, last)| (first.0, last.1.saturating_sub(first.0)));
+            map.retain(|key, value| {
+                let va = address(key);
+                if va.wrapping_sub(lo) >= width {
+                    return true;
+                }
+                if let Some(span) = ranges.get(ranges.partition_point(|&(_, hi)| hi <= va))
+                    .copied().filter(|&(lo, _)| lo <= va)
+                {
+                    removed(va, value, span);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
     before - map.len()
 }
 
@@ -712,7 +736,22 @@ impl<K: AddressKey, V> AddressMap<K, V> {
                 // dispatch for each shard and no scan of empty retained capacity.
                 for map in &parts.direct {
                     if !map.is_empty() {
-                        for (key, value) in map {
+                        let mut it = map.iter();
+                        while let Some((key, value)) = it.next() {
+                            entry(key, value);
+                            let Some((key, value)) = it.next() else { break; };
+                            entry(key, value);
+                            let Some((key, value)) = it.next() else { break; };
+                            entry(key, value);
+                            let Some((key, value)) = it.next() else { break; };
+                            entry(key, value);
+                            let Some((key, value)) = it.next() else { break; };
+                            entry(key, value);
+                            let Some((key, value)) = it.next() else { break; };
+                            entry(key, value);
+                            let Some((key, value)) = it.next() else { break; };
+                            entry(key, value);
+                            let Some((key, value)) = it.next() else { break; };
                             entry(key, value);
                         }
                     }
@@ -1376,6 +1415,42 @@ mod tests {
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn bounded_invalidation_matches_original_callback_sequence_and_boundaries() {
+        let keys = [0, 1, 2, 7, 8, 9, 20, 21, 22, u64::MAX - 2, u64::MAX - 1, u64::MAX];
+        for spans in [
+            Spans::One((0, 0)),
+            Spans::One((9, 2)),
+            Spans::One((0, u64::MAX)),
+            Spans::One((u64::MAX - 2, u64::MAX)),
+            Spans::Joined(Vec::new()),
+            Spans::joined(vec![(0, 2), (7, 9), (20, 22), (u64::MAX - 2, u64::MAX)]),
+        ] {
+            let mut reference: HashMap<_, _> = keys.into_iter().map(|k| (k, k ^ 13)).collect();
+            let mut candidate = reference.clone();
+            let mut expected = Vec::new();
+            let mut actual = Vec::new();
+            let mut expected_visits = Vec::new();
+            let mut actual_visits = Vec::new();
+            reference.retain(|key, value| {
+                expected_visits.push(*key);
+                if let Some(span) = spans.containing(*key) {
+                    expected.push((*key, *value, span));
+                    false
+                } else {
+                    true
+                }
+            });
+            assert_eq!(invalidate(&mut candidate, &spans, |key| {
+                actual_visits.push(*key);
+                *key
+            }, |key, value, span| actual.push((key, *value, span))), expected.len());
+            assert_eq!(actual_visits, expected_visits);
+            assert_eq!(actual, expected);
+            assert_eq!(candidate, reference);
+        }
     }
 
 }
