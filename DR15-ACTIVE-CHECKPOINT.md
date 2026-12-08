@@ -4,11 +4,11 @@ Authority: [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking
 
 ## Current consolidated candidate
 
-- Upstream base 56f83d7a82ec77c785d439f53d381813538ea9ae. Branch dev/dr15-semantic-current-main-20261208; migration ef9c839ceff52643e3451d61baf333afe317094a; head 56d5ed8eb67d5cacf5e8f75339fdc2f5c16aab23.
-- Verified ahead 3, behind 0, 50 scoped files, no unrelated differences. Prior compatible branch was based on b2c61bcc; three new upstream commits touched one overlapping file, queue.rs, whose upstream drawn-total telemetry is preserved. No old-main ancestry imported.
-- Head widens fault-safe exclusive detached AVX2 snapshot changed-page tail from 128 to 256 bytes per iteration with odd 128-byte peel; existing exact fault/vector-boundary tests and strict gates unchanged. Candidate, not measured improvement yet.
-- Hosted [47971315224](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47971315224): portable PASS; replay/independent FAIL, confidence execution PASS (not qualification). Isolated watched capture gate PASS clean -76.65%, sparse -83.18%, dense -1.04%, mixed -46.11%. Full callback dense announce +25.77% untracked/+36.04% watched; sparse untracked +17.00%.
-- Prior compat 37af937157b3395603f262bd17bc4bf079752c5a, [47955561215](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47955561215): native/portable PASS, synchronization failure resolved in native suite. Strict replay FAIL: untracked dense announce +17.45%, watched dense capture +3.98%, sparse p95 +38.32%, burst p95 +30.62%, burst GPU interval +2.46%; independent confidence inconclusive. No threshold change, no waived samples.
+- Current upstream f31bd1a5dbca386a3a3bb755f040b56abc4d49ac. Branch dev/dr15-semantic-final-20261208; head 209694386ef37d8e61d3ae17754fdf6c17a3b47f. Verified ahead 1, behind 0, exactly 50 scoped files, no unrelated differences or old-main ancestry.
+- Integrates upstream 1615c35c lifetime/publication fixes (descriptor/host, host/place, shadow unregister, UM capability probe); new semantic piece descriptors also use publication fencing. Retains upstream image_fence, texture/ahead, Mesa changes byte-for-byte. Fixes production-only E0433 (Ordering previously cfg(test)) in safecopy. Hosted [47976517160](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47976517160): portable PASS; native/replay/independent/confidence running. No claim of release build PASS yet.
+- Prior 56d5ed8 [47972276396](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47972276396): both full HeapFeed A/B dedup gates PASS. CPU announcement untracked sparse -18.88%, dense -17.96%, concurrent -7.91%; watched -63.72%, -16.63%, -20.88%. Sparse wall -45.25%/-48.63%; dense wall -9.55%/-7.55%; sparse upload -99.93%, dense -25%. Exact worker fault tests and portable passed; native release cargo check failed E0433; fixed in new head. Isolated watched dense -2.26% pooled but one direction failed, so not qualified.
+- Full replay prior run: wall clean -8.72%, sparse -14.32%, dense -4.91%, burst -19.11%; p50 -13.13/-16.94/-13.91/-17.73%; prep sparse -30.74%, dense -41.60%, burst -32.15%. Still blocked: dense GPU interval +3.14%, p95 and other inconclusive gates; independent clean prep +11.25% in one assessment. 90% confidence not established. Do not waive using A/A or promote based on pooled wins.
+- Focus final closure only. Freeze expansion; no integration of separate upload-layout or gather experiments while strict gates remain blocked. Keep all existing tests and source evidence.
 
 ## Separate experiments (not integrated)
 
@@ -17,8 +17,7 @@ Authority: [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking
 
 ## Latest optimization
 
-- 56d5ed8: >=4 MiB page-aligned detached exclusive captures split into disjoint 1 MiB jobs via existing synchronous wide worker pool. Exact masks and failure discard preserved, small/unaligned serial fallback. New partial-final-partition and interior-worker fault/retry fixture. No measured improvement claimed. Hosted [47972276396](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47972276396) pending; all original gates retained.
-- Profile CI47971315224 indicates capture cost dominates ticket/publication (dense capture 12.74–17.84 ms per 48 announcements vs ticket + publication <0.3 ms). Current main verified again 56f83d7a, no stale base.
+- 56d5ed8: >=4 MiB page-aligned detached exclusive captures split into disjoint 1 MiB jobs via synchronous wide pool. Exact masks and fault discard, small/unaligned serial fallback. New partial-final-partition and interior-worker fault/retry fixture. Both complete dedup gates passed on prior base. Consolidated into current main; requalification in progress.
 
 ## Remaining
 
