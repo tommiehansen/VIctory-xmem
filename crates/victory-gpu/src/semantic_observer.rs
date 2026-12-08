@@ -373,7 +373,7 @@ pub(crate) fn declare_piece_writer(list:&crate::host::HostList,address:u64,len:u
     let mut result=None;
     // Register the pending GPU writer before releasing ownership authority.
     with_registry(|r|result=r.declare_piece_writer(address,len).map(|view|{
-        let writer=view.binding.writer();
+        let writer=view.binding.writer(view.system,view.len);
         (view,writer)
     }));
     let (view,writer)=result?;
@@ -737,25 +737,31 @@ pub(crate) struct PersistentMapReadback{
     gpu_stamp:u64,
     stamp:u64,
     spans:Vec<(Span,usize)>,
-    back:windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    waiting:Vec<(usize,usize)>,
+    back:Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
 }
 
 #[cfg(windows)]
 impl PersistentMapReadback{
     pub(crate) fn ranges(&self)->impl Iterator<Item=(usize,usize)>+'_{
-        self.spans.iter().map(|(span,_)|(span.start(),span.end()))
+        self.waiting.iter().copied()
     }
 
+    pub(crate) fn has_copy(&self)->bool{self.back.is_some()}
+
     pub(crate) unsafe fn record(&self,list:&windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList){
+        let Some(back)=&self.back else{return;};
         for (span,at) in &self.spans{
             let offset=self.view.offset.checked_add((span.start()-self.view.system) as u64).expect("mapped readback offset");
-            unsafe{list.CopyBufferRegion(&self.back,*at as u64,self.view.binding.buffer(),offset,span.len() as u64);}
+            unsafe{list.CopyBufferRegion(back,*at as u64,self.view.binding.buffer(),offset,span.len() as u64);}
         }
     }
 
     pub(crate) fn land(self)->bool{
         let mut data=std::ptr::null_mut();
-        if unsafe{self.back.Map(0,None,Some(&mut data))}.is_err() || data.is_null(){return false;}
+        if let Some(back)=&self.back{
+            if unsafe{back.Map(0,None,Some(&mut data))}.is_err() || data.is_null(){return false;}
+        }
         let address=self.view.binding.synthetic_address();
         let ok=crate::watch::stable_mapping(||{
             // A retired resource no longer grants any CPU pointer. Its
@@ -766,7 +772,7 @@ impl PersistentMapReadback{
             if !live.same_view(&self.view) || live.version.lifetime!=self.view.version.lifetime{return true;}
             if !private_piece_system(live.system,live.len) ||
                 !crate::texture::committed(live.system as *const u8,live.len){return false;}
-            let _guard=crate::watch::piece_readback_writing(live.system,live.len);
+            let _guard=(!self.spans.is_empty()).then(||crate::watch::piece_readback_writing(live.system,live.len));
             let landed=read_registry(|r|{
                 let Some(current)=r.piece_view(address,self.view.len)else{return true;};
                 if !current.same_view(&self.view) || current.version.lifetime!=self.view.version.lifetime{return true;}
@@ -778,33 +784,35 @@ impl PersistentMapReadback{
             }
             landed
         }).unwrap_or(false);
-        unsafe{self.back.Unmap(0,None);}
+        if let Some(back)=&self.back{unsafe{back.Unmap(0,None);}}
         ok
     }
 }
 
 #[cfg(windows)]
 pub(crate) fn prepare_persistent_map_readbacks(host:&crate::host::Host,
-    writers:&std::collections::BTreeSet<usize>)->Option<Vec<PersistentMapReadback>>{
+    writers:&std::collections::BTreeMap<usize,Vec<(usize,usize)>>)->Option<Vec<PersistentMapReadback>>{
     if writers.is_empty() || !crate::semantic_pieces::native::maps_active(){return Some(Vec::new());}
+    let ids=writers.keys().copied().collect::<std::collections::BTreeSet<_>>();
     let plans=read_registry(|r|{
         let mut plans=Vec::new();
-        for view in r.mapped_piece_views(Some(writers)){
-            let (gpu_stamp,stamp,spans)=view.binding.mapped_readback_plan()?;
-            if !spans.is_empty(){plans.push((view,gpu_stamp,stamp,spans));}
+        for view in r.mapped_piece_views(Some(&ids)){
+            let writes=writers.get(&view.binding.identity())?;
+            let (gpu_stamp,stamp,spans,waiting)=view.binding.mapped_readback_plan(writes)?;
+            if !waiting.is_empty(){plans.push((view,gpu_stamp,stamp,spans,waiting));}
         }
         Some(plans)
     }).flatten()?;
     let mut readbacks=Vec::new();
-    for (view,gpu_stamp,stamp,spans) in plans{
+    for (view,gpu_stamp,stamp,spans,waiting) in plans{
         let mut total=0usize;
         let mut ranges=Vec::new();
         for span in spans{
             ranges.push((span,total));
             total=total.checked_add(span.len())?;
         }
-        let back=host.read_back_buffer(total as u64)?;
-        readbacks.push(PersistentMapReadback{view,gpu_stamp,stamp,spans:ranges,back});
+        let back=if total==0{None}else{Some(host.read_back_buffer(total as u64)?)};
+        readbacks.push(PersistentMapReadback{view,gpu_stamp,stamp,spans:ranges,waiting,back});
     }
     Some(readbacks)
 }
