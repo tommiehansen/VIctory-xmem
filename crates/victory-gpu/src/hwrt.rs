@@ -4336,8 +4336,8 @@ impl<T: Clone> Ledger<T> {
     fn catch_up(&mut self, seq: u64) {
         self.at = seq;
         let n = self.frees.partition_point(|f| f.0 < seq);
-        let due: Vec<_> = self.frees.drain(..n).collect();
-        for (_, spans) in due {
+        // Apply due frees directly; their order is already established.
+        for (_, spans) in self.frees.drain(..n) {
             let mut blas = false;
             self.map.invalidate(&spans, |_, p, _| blas |= p.blas);
             if blas {
