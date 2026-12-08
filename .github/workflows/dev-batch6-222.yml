@@ -37,7 +37,7 @@ jobs:
             cp "$arm/extracted.inc" "evidence/$arm.inc"
             python3 tools/batch6-mesa/build.py "$PWD/mesa-build" "$PWD/mesa" "$PWD/$arm/harness.c" "$PWD/$arm/bench"
           done
-          for b in {0..11}; do
+          for b in {0..31}; do
             if ((b%2==0)); then order=(base candidate candidate base); else order=(candidate base base candidate); fi
             for arm in "${order[@]}"; do "$arm/bench.timing" 222 "$arm" "$b" | tee -a evidence/timing.txt; done
           done
