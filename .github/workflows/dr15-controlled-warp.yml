@@ -1,0 +1,134 @@
+name: SGM - controlled independent replay, cached exact binaries
+on:
+  push:
+    branches:
+      - 'ci/sgm-controlled-warp-677d43a-20261208'
+    paths:
+      - '.github/workflows/dr15-controlled-warp.yml'
+      - 'validation/dr15-controlled-warp.py'
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: sgm-controlled-warp-677d43a
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      artifact_id: ${{ steps.pin.outputs.artifact_id }}
+      digest: ${{ steps.pin.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify completed screen and immutable producer
+        id: pin
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/runs/48176560810 > run.json
+          python - <<'PY'
+          import json
+          r=json.load(open('run.json'))
+          assert r['head_sha']=='de246329dfdf08abbc8f861b666589d9ca7a5a73'
+          assert r['status']=='completed' and r['conclusion']=='success'
+          assert r['event']=='push'
+          PY
+          gh api repos/${{ github.repository }}/actions/runs/48176560810/artifacts > artifacts.json
+          python - <<'PY'
+          import json,os,re
+          a=[x for x in json.load(open('artifacts.json'))['artifacts'] if x['name']=='sgm-run-staging-exact-binaries' and not x['expired']]
+          assert len(a)==1 and re.fullmatch(r'sha256:[a-f0-9]{64}',a[0]['digest'])
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+              f.write(f"artifact_id={a[0]['id']}\ndigest={a[0]['digest']}\n")
+          PY
+          python validation/dr15-replay-assess.py --self-test
+          python -m py_compile validation/dr15-controlled-warp.py
+  block:
+    needs: verify
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        block: [0, 1]
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify exact binary artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.verify.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.verify.outputs.digest }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$env:ARTIFACT_ID/zip"
+          Invoke-WebRequest -Uri $url -Headers @{Authorization="Bearer $env:GH_TOKEN";Accept="application/vnd.github+json"} -OutFile exact.zip
+          $digest = 'sha256:'+(Get-FileHash exact.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($digest -ne $env:ARTIFACT_DIGEST) { throw 'artifact digest mismatch' }
+          Expand-Archive exact.zip binaries
+          if (-not (Test-Path binaries/0.exe) -or -not (Test-Path binaries/1.exe)) { throw 'missing exact binaries' }
+          Get-FileHash binaries/*.exe -Algorithm SHA256
+      - name: Capture environment outside timed replay
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed | ConvertTo-Json | Out-File cpu.json
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber | ConvertTo-Json | Out-File os.json
+      - name: Controlled fixed block with equal process priority and warm-up
+        run: python validation/dr15-controlled-warp.py --block ${{ matrix.block }} --binaries binaries --output evidence
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sgm-controlled-block-${{ matrix.block }}
+          path: |
+            evidence/
+            cpu.json
+            os.json
+          if-no-files-found: error
+          retention-days: 7
+  assess:
+    needs: [verify, block]
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: sgm-controlled-block-0
+          path: block0
+      - uses: actions/download-artifact@v4
+        with:
+          name: sgm-controlled-block-1
+          path: block1
+      - name: Verify complete fixed evidence, original strict assessor
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir logs
+          python - <<'PY'
+          import pathlib,json,shutil
+          a,b=[pathlib.Path(f'block{i}')/'evidence' for i in range(2)]
+          ma,mb=[json.loads((x/'environment.json').read_text()) for x in (a,b)]
+          assert ma['binaries']==mb['binaries']
+          for i,(p,m) in enumerate(((a,ma),(b,mb))):
+              assert m['block']==i and len(m['runs'])==8
+              assert m['source_run']==48176560810
+              for j in range(i*4,i*4+4):
+                  for k in ('replay','control'):
+                      f=f'dr15-{k}-{j}.log'
+                      assert sum(x['file']==f for x in m['runs'])==1
+                      shutil.copyfile(p/f,pathlib.Path('logs')/f)
+          PY
+          python validation/dr15-replay-assess.py --logs logs --aa-control --output aa.md
+          python validation/dr15-replay-assess.py --logs logs --output ab.md --require-no-regression
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sgm-controlled-assessment
+          path: |
+            aa.md
+            ab.md
+            logs/
