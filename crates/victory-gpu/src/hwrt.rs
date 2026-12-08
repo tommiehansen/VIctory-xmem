@@ -3492,8 +3492,14 @@ impl TitleLayout {
             [geometry] => matches!(self, Self::Single(key) if key.matches(geometry)),
             _ => {
                 let Self::Many(keys) = self else { return false; };
-                keys.len() == geometries.len()
-                    && keys.iter().zip(geometries).all(|(key, geometry)| key.matches(geometry))
+                if keys.len() != geometries.len() {
+                    return false;
+                }
+                // Reject the first incompatible key before setting up the scan.
+                let (Some((first, rest)), Some((geometry, remaining))) =
+                    (keys.split_first(), geometries.split_first()) else { return false; };
+                first.matches(geometry)
+                    && rest.iter().zip(remaining).all(|(key, geometry)| key.matches(geometry))
             }
         }
     }
