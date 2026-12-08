@@ -1157,6 +1157,70 @@ pub(crate) fn run_joined(host: &Host, lists: Vec<Option<ID3D12CommandList>>, cut
 
 #[cfg(test)]
 mod tests {
+    // Diagnostic: same recorded lists and mandatory host feedback, only submission grouping varies.
+    #[test]
+    #[ignore = "explicit physical readback feedback profile"]
+    fn batch16_readback_feedback_profile() {
+        use std::time::Instant;
+        const REGIONS: usize = 128;
+        const EPOCHS: usize = 4;
+        const BYTES: usize = 2560;
+        const STRIDE: usize = BYTES + 32;
+        let host = super::host().expect("actual D3D12 adapter");
+        let mut reference = None;
+        for group in [1usize, 2, 128] {
+            for sample in 0..8 {
+                let mut seed = 0x1234_5678u32;
+                let mut record_ns = 0u128;
+                let mut submit_ns = 0u128;
+                let mut epoch_ns = Vec::new();
+                let started = Instant::now();
+                for epoch in 0..EPOCHS {
+                    let mut out = vec![0xA5u8; REGIONS * STRIDE];
+                    let expected: Vec<Vec<u8>> = (0..REGIONS).map(|r| {
+                        (0..BYTES).map(|i| (seed.rotate_left((i % 31) as u32)
+                            ^ (i as u32).wrapping_mul(257)
+                            ^ (r as u32).wrapping_mul(65537)) as u8).collect()
+                    }).collect();
+                    let t = Instant::now();
+                    let mut lists = Vec::with_capacity(REGIONS);
+                    for r in 0..REGIONS {
+                        let list = host.new_list().expect("readback list");
+                        let (upload, ptr) = list.upload(host, BYTES as u64).expect("upload");
+                        let readback = host.read_back_buffer(BYTES as u64).expect("readback buffer");
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(expected[r].as_ptr(), ptr, BYTES);
+                            list.list.CopyBufferRegion(&readback, 0, &upload, 0, BYTES as u64);
+                        }
+                        list.defer_read_back(readback, out.as_mut_ptr().wrapping_add(r * STRIDE), [BYTES, 1, STRIDE]);
+                        list.close();
+                        lists.push(list);
+                    }
+                    record_ns += t.elapsed().as_nanos();
+                    let t = Instant::now();
+                    for chunk in lists.chunks(group) {
+                        let refs: Vec<_> = chunk.iter().collect();
+                        host.execute(&refs);
+                    }
+                    let elapsed = t.elapsed().as_nanos();
+                    submit_ns += elapsed;
+                    epoch_ns.push(elapsed);
+                    // The next epoch cannot be recorded until every current readback is observed.
+                    for (r, bytes) in out.chunks_exact(STRIDE).enumerate() {
+                        assert_eq!(&bytes[..BYTES], expected[r].as_slice(), "epoch={epoch} region={r}");
+                        assert!(bytes[BYTES..].iter().all(|&b| b == 0xA5));
+                    }
+                    seed = out.iter().step_by(97).fold(seed, |h, &b| h.rotate_left(5) ^ u32::from(b));
+                }
+                let wall_ns = started.elapsed().as_nanos();
+                if let Some(want) = reference { assert_eq!(seed, want); } else { reference = Some(seed); }
+                println!("BATCH16_READBACK_PROFILE group={group} sample={sample} regions={} bytes={} submits={} feedback_epochs={EPOCHS} seed={seed:08x} record_ns={record_ns} submit_ns={submit_ns} wall_ns={wall_ns} epoch_max_ns={}",
+                    EPOCHS * REGIONS, EPOCHS * REGIONS * BYTES, EPOCHS * REGIONS / group,
+                    epoch_ns.into_iter().max().unwrap());
+            }
+        }
+    }
+
     /// A joint stands before the list each cut names, and nothing moves.
     #[test]
     fn joints_go_before_the_lists_that_begin_parts() {
