@@ -18,6 +18,7 @@ on:
       - 'dev/dr15-semantic-map-closure-20261208'
       - 'dev/dr15-semantic-final-join-20261208'
       - 'dev/dr15-semantic-coherent-map-20261208'
+      - 'dev/dr15-semantic-map-flight-20261208'
   workflow_dispatch:
 permissions:
   contents: read
