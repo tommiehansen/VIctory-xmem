@@ -551,6 +551,21 @@ pub(crate) static INPLACE_EVENT_BYTES:std::sync::atomic::AtomicU64=std::sync::at
 const INPLACE_JOB:usize=1<<20;
 const INPLACE_PARALLEL_MIN:usize=4<<20;
 
+// Limit this scanner to one shared-worker fanout at a time. Independent
+// concurrent producer threads already provide parallel memory bandwidth.
+static INPLACE_FANOUT:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+
+struct InplaceFanout;
+impl InplaceFanout{
+    fn try_acquire()->Option<Self>{
+        INPLACE_FANOUT.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed)
+            .ok().map(|_|Self)
+    }
+}
+impl Drop for InplaceFanout{
+    fn drop(&mut self){INPLACE_FANOUT.store(false,Ordering::Release);}
+}
+
 #[cfg(test)]
 static INPLACE_PARALLEL_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
@@ -561,7 +576,10 @@ pub(crate) fn compare_event_inplace(bytes:&mut[u8],src:usize)->Option<Vec<u16>>{
     let groups=len.div_ceil(64<<10);
     let mut masks=Vec::new();
     masks.try_reserve_exact(groups).ok()?;
-    if len>=INPLACE_PARALLEL_MIN && src%4096==0{
+    let parallel=if len>=INPLACE_PARALLEL_MIN && src%4096==0{
+        InplaceFanout::try_acquire()
+    }else{None};
+    if parallel.is_some(){
         // Page-aligned source partitions cannot share a faulting page.
         // Each job owns a disjoint destination and result-mask interval.
         masks.resize(groups,0u16);
@@ -1069,6 +1087,16 @@ mod tests {
         assert_eq!(masks,oracle);
         assert_eq!(actual,expected);
         assert!(INPLACE_PARALLEL_BYTES.load(Ordering::Relaxed)-count>=n as u64);
+        // A second producer must keep the same exact masks and bytes
+        // while the first holds the shared worker fanout.
+        {
+            let _held=InplaceFanout::try_acquire().unwrap();
+            assert!(InplaceFanout::try_acquire().is_none());
+            let mut contended=prior.clone();
+            assert_eq!(compare_event_inplace(&mut contended,src.0 as usize).unwrap(),oracle);
+            assert_eq!(contended,expected);
+        }
+        assert!(InplaceFanout::try_acquire().is_some());
         unsafe{
             assert_ne!(VirtualProtect(src.0.add(2*INPLACE_JOB+4096).cast(),4096,PAGE_NOACCESS,&mut protection),0);
             let mut failed=prior.clone();
