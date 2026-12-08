@@ -8,7 +8,7 @@
 - DR supports selection, no competing implementation. CI Bazzite supports authorized fresh-base work only. Scheduled agents read live P0.
 - Verified at reset: 0 open user upstream PRs; inventory 164 (122 formerly open, 32 merged, 10 previously closed). Upstream main observed b2c61bcc49fdd8c687300132c1274f8cd0d06b9e; fetch live before any new branch/publication. No old-main merge, force push, branch deletion or upstream merge. Never reopen old PRs. #773 permanently excluded.
 - Requalify exact production activation, correctness, unchanged rendering, paired performance, fallback and ownership. No known regressions, no weaker gates. Physical RX 9060 XT synthetic tests for GPU-sensitive work where applicable. No game benchmarks, assets or extrapolated FPS.
-- Keep four-heading [PR format](PR-FORMAT.md); use **Synthetic benchmark** in Benchmark results. Report concise RX 9060 XT 16 GB or Windows/WARP and measured deltas, no private infrastructure. One active private job plus one waiting per owner; coordinate globally.
+- Follow [PR format](PR-FORMAT.md): upstream conventional titles and four mandatory headings, including **Synthetic Benchmarks**. Report concise RX 9060 XT 16 GB or Windows/WARP and measured deltas, no private infrastructure. One active private job plus one waiting per owner; coordinate globally.
 
 ## Owner routing
 - PR: [PR-COMPLETION.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/PR-COMPLETION.md).
