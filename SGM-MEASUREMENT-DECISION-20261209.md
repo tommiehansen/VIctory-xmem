@@ -16,3 +16,13 @@ Do not retroactively change the strict gate or accept the latest rejected result
 No approved replacement margin exists yet. The user's prior 81ns acceptance applies to a different historical measurement, not these results. SGM asks Lead/user to approve the prospective engineering limits, not to rubber-stamp a failed candidate. Until then keep original gate and no upstream submission. PR #1 sole publisher.
 
 Cache-first, no private hosted compute, no Mesa rebuild for approved identical runtime. No unchanged retry.
+
+## Completed independent calibration
+Run 48188553117 completed success; 32,768 exact scored frames, 32 baseline processes, one runner, no compilation. Approximate 95% paired intervals (identical executable):
+- sparse announcement +26.758ns, interval [-12.171,+65.687]ns; observed current A/B +28ns is inside this observed A/A interval, but cannot be certified as absence of regression.
+- sparse pack +1.626ns, interval [-8.819,+12.072]ns. Current A/B -158.7ns is far larger than calibration halfwidth (independent historical runs, not a pooled inference).
+- dense pack +0.632ns, interval [-124.353,+125.616]ns.
+- burst pack +12.442ns, interval [-5.863,+30.748]ns.
+- clean wall interval [-39.184,+37.393]us; sparse [-31.929,+22.455]us; dense [-5.184,+37.935]us; burst [-44.984,+35.978]us. All 32 reported metric/scenario intervals include zero; no genuine source effect in the baseline-only experiment.
+- sparse total timing A/B remains inconclusive. Wall-time uncertainty is too large to certify a tightly bounded no-regression criterion on this hosted WARP runner. Do not equate exact correctness or the successful diagnostic CI with candidate release.
+Recommendation: require prospectively agreed engineering limits and matched baseline capability; fix hosted timing stability before requalification (same-runner fixed blocks, high-resolution pack, controlled runtime, physical production timing). No blind A/B retry. All previous strict decisions retained; no private hosted compute or Mesa rebuild.
