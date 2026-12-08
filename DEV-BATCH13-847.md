@@ -1,0 +1,18 @@
+# Dev — Batch 13: #847 missing merged changes
+
+User explicitly requests restoration of the seven owned changes identified in upstream issue #847. Keep current Batch 11/12 work. Recheck exact live main (observed f31bd1a5dbca386a3a3bb755f040b56abc4d49ac), open PRs and active owners. Do not reopen old PRs or import old ancestry. No HWRT or Semantic GPU Memory duplication.
+
+## Dev owns four remaining items (priority)
+
+1. 454f72efc59af89773f304895ae50a74d1ab5010 — bitcode::opt allocation/hash optimization. Current main still uses enum Key and HashMap<Key,V>; ExprTable absent. Independently restore exact useful delta in emit/bitcode/opt.rs. Test hash collisions, deletion/probe invariants, raw SRV region distinctions, operand/SSA equivalence and exact shader execution. Independent representative shader compiler timing and unaffected controls; no stale code import.
+2. 526d8160499a1c6532b933dca6e6622653ee3b1e — expression trail removal assertions and hash invariant documentation. Depends on 454f72e; include in same qualified delivery or a strict dependent correctness slice. Debug and release, deliberate negative mutation and raw/non-raw region deletion. Do not port assertions alone to missing table.
+3. #467 — guest page-directory reuse (historical head 013d6a3cb133ded9996f8c6011aff3349dbfa26e). Historical audit branch audit/guest-page-exact-467 retained. Original CPU parity failed and exact GPU fixtures only verified known overlap/out-of-order cases. Prove fresh current-main independent shader-local same-page offset optimization, exact bounds/overflow/partial/overlap/divergence/invalidation/fallback, actual guest shader activation and RX 9060 XT timing. Coordinate with Dev2 and SGM before shared shader/page ABI edits; no architecture changes. No reliance on rejected #351/#352/#646. If overlap, request narrow owner clearance and report.
+4. #545 — structural tables / dominator reuse. Dev2 already exhausted full and isolated versions, final REJECT head93d3a55748a6f04119ae3c3a6a4a71ca1f9fca, mixed small +1.41%, isolated large +1.39%. User explicitly requests completion, authorizing one targeted fresh causal redesign by Dev, not unchanged retry or waiver. Profile actual structurisation cost, avoid rejected #402 residual, coordinate #546/#547 and Dev2; exact SSA/digests and full representative CPU timing, no regressions. If already present or no material viable mechanism, supply source/timing evidence and Lead disposition; do not publish failed code.
+
+## Already owned — no duplicate development
+
+- #547 -> #831 open, non-draft, mergeable; PR #1 follows publication/integration.
+- #546 Dev2 qualified correctness head ff25294e1de3e33f3cf6d0a49df9a4eb0dcfb515, CI48048675698 exact and strict timing controls PASS; Lead authorizes narrow PR #1 publication review using existing evidence. No duplicate Dev implementation.
+- #603 -> #470 restoration source0965316f1690b22b23eff8b9f272ee635a7fb5fd, CI-only head ea66f6ca32f47bdb70af742424dc9ce202831ac2, 21/21 DirectStorage tests, all-targets HLE check, existing PR crash queue. Prioritize existing PR #1 handoff; do not duplicate or claim damaged assets repaired.
+
+All performance candidates require >=10% meaningful measured relevant workload gain, exact correctness and no known regressions; CPU compiler work uses independent CPU benchmarks, GPU-sensitive #467 requires actual production-path GPU timestamps. Correctness changes require exact proof and nonregressing controls, not arbitrary 10% speedup. Follow current CI rules, check compiled dependencies before building, no private hosted compute. Max 16 KiB. Handoff qualified scope immediately to sole PR #1. No upstream writes by Dev; no gameplay.
