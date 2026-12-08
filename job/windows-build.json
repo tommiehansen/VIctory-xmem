@@ -1,14 +1,16 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "cff629c394fb151ca5b1a271a659ae77323bcaa9",
+  "candidate": "4cc0341f8eda287b6e89ecc4e41170694dbe302b",
   "baseline": "99b6d0b83fbf9be5a29b0f8a893633fbeed133a9",
-  "test_family": "Fresh current-main ordered CardPlan physical diagnosis; independent 16384 frame replay and strict A/A",
+  "test_family": "Actual title-native canonical Shadow upload, full source independent replay and exact async/fallback",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host/send/native_event.rs": "e850fb42010e4e9de6064c9046e17502e66b3539",
-    "crates/victory-gpu/src/host.rs": "db385f599380ab79aff6e92209b8914b3ccaee13",
+    "crates/victory-gpu/src/host.rs": "29a22d73d92a27ba78853c430ec13ccb5abb3d3e",
+    "crates/victory-gpu/src/host/send/native_event.rs": "1ccaa0c6451006ed7d38e72bdd2c0c066d43aee1",
+    "crates/victory-gpu/src/semantic_title.rs": "eba13bc0f00669b41b88e609ebd3225a30f8fd49",
+    "crates/victory-gpu/src/shadow.rs": "26ee7a5564598d02baec9e9029c1e88ac8c14330",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec"
   },
   "inputs": {
-    "job/windows.ps1": "8c439ba69b31e0d371a157ac24fe836e4e32ca74"
+    "job/windows.ps1": "a7128d66bf1b51e9e8e1707fae58ead6161020db"
   }
 }
