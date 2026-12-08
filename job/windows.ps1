@@ -5,9 +5,9 @@ out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 git init -q "$RUNNER_TEMP/guest-um-source-baseline"
 cd "$RUNNER_TEMP/guest-um-source-baseline"
-git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git f11af06fb4cde5cf1a70ac7c3d833632cfef1368
+git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 5fae01d35a4e78c8f4d000452b8d507c574a2be3
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "f11af06fb4cde5cf1a70ac7c3d833632cfef1368"
+test "$(git rev-parse HEAD)" = "5fae01d35a4e78c8f4d000452b8d507c574a2be3"
 git rev-parse HEAD > "$out/candidate.source.txt"
 sha256sum crates/victory-gpu/src/{resource.rs,host.rs,host/place.rs,list.rs,um.rs,shadow.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
