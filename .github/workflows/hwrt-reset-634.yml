@@ -1,0 +1,90 @@
+name: HWRT bounded sanitation fresh qualification
+on:
+  push:
+    branches:
+      - hwrt/reset-634-sanitation-f31bd1a5
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+      VICTORY_GRAPH_BLOCKS: "8"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2169eb609e4a27bd727488c3f5f46cbfa5174957
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 305dfcb828b253566b99edf4a9022ff6b87c5271
+          git diff HEAD^ HEAD --check
+          cargo check --locked --release -p victory-gpu -p victory-hle --all-targets --features diagnostics
+          cargo test --locked --release -p victory-gpu --lib hwrt -- --test-threads=1
+          cargo test --locked --release -p victory-hle --lib xboxbvh -- --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib sanitize_outer_storage_bench -- --ignored --test-threads=1 --nocapture | tee sanitation.log
+          cargo test --locked --release -p victory-gpu --lib sanitize_append_bench -- --ignored --test-threads=1 --nocapture | tee -a sanitation.log
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib sanitize_graph_native_exact_paired -- --ignored --test-threads=1 --nocapture | tee -a sanitation.log
+          python - <<'PY'
+          import re
+          from collections import defaultdict
+          from statistics import median
+          cpu=defaultdict(lambda:defaultdict(lambda:[[],[]]))
+          native=defaultdict(dict)
+          for line in open("sanitation.log",encoding="utf-8",errors="replace"):
+              m=re.search(r"\b(sanitize_outer|sanitize_append),([^,]+),(\d+),(false|true),(\d+)",line)
+              if m:
+                  kind,shape,block,arm,ns=m.groups()
+                  cpu[kind,shape][int(block)][int(arm=="true")].append(int(ns))
+              m=re.search(r"SANITIZE_GRAPH_ADAPTIVE tasks=(\d+) case=(\d+) block=(\d+) order=\[([^\]]+)\] ns=\[([^\]]+)\] gpu_ns=\[([^\]]+)\] record_ns=\[([^\]]+)\] oracle=exact saved=(\d+)",line)
+              if m:
+                  n,case,block,order,wall,gpu,record,saved=m.groups()
+                  native[int(n),int(case)][int(block)]=(list(map(int,order.split(","))),[list(map(int,x.split(","))) for x in (wall,gpu,record)],int(saved))
+          assert set(cpu)=={("sanitize_outer",f"{n}_{g}") for n in (1,2,5,7) for g in (1,4,8)}|{("sanitize_append",str(n)) for n in (2,5,7)}
+          fails=0
+          for key,rows in sorted(cpu.items()):
+              assert set(rows)==set(range(16 if key[0]=="sanitize_outer" else 8))
+              assert all(len(a)==len(b)==2 and min(a+b)>0 for a,b in rows.values())
+              delta=median([100*(median(b)/median(a)-1) for a,b in rows.values()])
+              print("SANITATION_CPU_GATE",key,delta)
+              fails+=delta>0
+          assert set(native)=={(n,c) for n in range(2,8) for c in range(12)}
+          admitted=0
+          for key,rows in sorted(native.items()):
+              assert set(rows)==set(range(8))
+              saved={s for _,_,s in rows.values()}
+              assert len(saved)==1
+              active=next(iter(saved))>0
+              admitted+=active
+              for metric in range(3):
+                  changes=[]
+                  for order,values,_ in rows.values():
+                      assert sorted(order)==[0,0,1,1]
+                      v=values[metric]
+                      assert len(v)==4 and min(v)>0
+                      changes.append(100*(median([x for a,x in zip(order,v) if a==1])/median([x for a,x in zip(order,v) if a==0])-1))
+                  delta=median(changes)
+                  print("SANITATION_NATIVE_GATE",key,metric,active,delta)
+                  if active: fails+=delta>0
+          assert admitted==16,admitted
+          assert fails==0,("positive timing gates",fails)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sanitation-timing
+          path: sanitation.log
+          if-no-files-found: warn
+  shader:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2169eb609e4a27bd727488c3f5f46cbfa5174957
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked -p victory-shader --lib
