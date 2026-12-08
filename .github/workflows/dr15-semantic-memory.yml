@@ -15,6 +15,7 @@ on:
     branches:
       - 'dev/dr15-semantic-final-20261208'
       - 'dev/dr15-semantic-capture-closure-20261208'
+      - 'dev/dr15-semantic-map-closure-20261208'
   workflow_dispatch:
 permissions:
   contents: read
