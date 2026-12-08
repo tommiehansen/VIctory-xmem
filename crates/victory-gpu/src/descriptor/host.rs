@@ -8468,7 +8468,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             queue.Signal(&fence,tick).unwrap();
             fence.SetEventOnCompletion(tick,event).unwrap();
             assert_eq!(WaitForSingleObject(event,INFINITE).0,0);
-            assert!(fence.GetCompletedValue()>=tick);
+            assert_eq!(fence.GetCompletedValue(),tick);
             host.device.GetDeviceRemovedReason().unwrap();
         }
     };
@@ -8557,11 +8557,33 @@ void main(uint3 id : SV_DispatchThreadID) {
         // Keep a flight reference while releasing the recording owner; the
         // allocator must not reuse that slot until the last owner drops.
         let flight=old.clone();
-        drop(recorded);
+        let flight_list=recorded;
+        let gate:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
+        let pending_done:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE).unwrap()};
+        unsafe {
+            queue.Wait(&gate,1).unwrap();
+            let cmd:ID3D12CommandList=flight_list.list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            queue.Signal(&pending_done,1).unwrap();
+            assert_eq!(pending_done.GetCompletedValue(),0);
+        }
         drop(old);
         heap.next.lock().unwrap().0=old_slot-heap.count;
         let churn=create_slot(&b);
         assert_ne!(churn.slot,old_slot);
+        unsafe {
+            gate.Signal(1).unwrap();
+            pending_done.SetEventOnCompletion(1,event).unwrap();
+            assert_eq!(WaitForSingleObject(event,INFINITE).0,0);
+            assert_eq!(pending_done.GetCompletedValue(),1);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut ptr=std::ptr::null_mut();
+            readback.Map(0,None,Some(&mut ptr)).unwrap();
+            assert_eq!(ptr.cast::<u32>().read_unaligned(),seed);
+            readback.Unmap(0,None);
+        }
+        exact+=1;
+        drop(flight_list);
         drop(flight);
         heap.next.lock().unwrap().0=old_slot-heap.count;
         let recycled=create_slot(&b);
@@ -8572,6 +8594,6 @@ void main(uint3 id : SV_DispatchThreadID) {
         drop(recycled);
     }
     unsafe {windows::Win32::Foundation::CloseHandle(event).unwrap();}
-    println!("B10_IMMUTABLE_LEASE_EXACT physical={physical} dispatches={exact} datasets=2 replay=1 remirror=1 recycle=1");
-    assert_eq!(exact,16);
+    println!("B10_IMMUTABLE_LEASE_EXACT physical={physical} dispatches={exact} datasets=2 replay=1 remirror=1 pending=1 recycle=1");
+    assert_eq!(exact,18);
 }
