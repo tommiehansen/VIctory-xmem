@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "386b1e72543ff8cf9d65e374b533c399878c37cb",
+  "inputs": {
+    "job/export.py": "d8439ea0c17e4dff66b77c544d19e4416465e527",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch17-legacy-scatter-eligibility-census"
+}
