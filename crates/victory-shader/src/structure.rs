@@ -1020,9 +1020,10 @@ fn finish_lanes(mut l: Lanes<'_>) -> Result<Structured, ShaderError> {
 
 fn kept_wqm(program: &Program) -> bool {
     program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-        matches!(&i.fields, Fields::Sop { src, .. }
-            if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
-            && matches!(i.name(), "s_wqm_b32" | "s_wqm_b64")
+        i.machine.encoding == crate::gfx10::Encoding::Sop1
+            && matches!(i.machine.opcode, 0x009 | 0x00a)
+            && matches!(&i.fields, Fields::Sop { src, .. }
+                if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
     })
 }
 
@@ -1169,17 +1170,22 @@ const MAX_ROUNDS: usize = 256;
 impl<'a> Lanes<'a> {
     fn new(p: &'a Program) -> Result<Self, ShaderError> {
         let blocks = &p.blocks;
-        let order = crate::ir::reverse_postorder(blocks);
+        let order = if blocks.len() == 1 && blocks[0].exit.successors().is_empty() {
+            vec![0]
+        } else {
+            crate::ir::reverse_postorder(blocks)
+        };
         let mut index = vec![usize::MAX; blocks.len()];
         for (i, &b) in order.iter().enumerate() {
             index[b] = i;
         }
-        check_reducible(p, &order, &index)?;
+        let mut needs_reducibility_check = false;
         let mut incoming = vec![Vec::new(); blocks.len()];
         let (mut defs, mut phis) = (Map::default(), Map::default());
         for (b, block) in blocks.iter().enumerate() {
             for (k, s) in block.exit.successors().into_iter().enumerate() {
                 incoming[s].push((b, k == 0));
+                needs_reducibility_check |= index[b] != usize::MAX && index[s] <= index[b];
             }
             for (i, phi) in block.phis.iter().enumerate() {
                 phis.insert(phi.value, (b, i));
@@ -1190,7 +1196,14 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
-        let idom = compute_idoms(&order, &index, &incoming);
+        // A graph with no reachable backward edge cannot be irreducible.
+        // Avoid the separate dominator pass on that exact control case.
+        if needs_reducibility_check {
+            check_reducible(p, &order, &index)?;
+        }
+        let idom = if blocks.len() == 1 { vec![Some(0)] } else {
+            compute_idoms(&order, &index, &incoming)
+        };
         Ok(Lanes {
             p,
             order,
@@ -2932,6 +2945,10 @@ impl<'a> Lanes<'a> {
     /// header forgets what the back edge says about atoms the loop redefines.
     fn paths(&mut self, execs: &mut [Vec<Option<Bool>>]) -> Result<Vec<Bool>, ShaderError> {
         let n = self.p.blocks.len();
+        if n == 1 {
+            if self.b.overflow { return Err(TOO_LARGE); }
+            return Ok(vec![Bool::TRUE]);
+        }
         let mut cond = vec![Bool::FALSE; n];
         let mut dirty = vec![false; n];
         if let Some(&entry) = self.order.first() {
@@ -4929,4 +4946,26 @@ fn legacy_helped(program: &Program) -> Result<HashSet<usize>, ShaderError> {
         assert_eq!(before.born,l.b.born);
         assert_eq!(before.overflow,l.b.overflow);
     }
+    #[test]
+    fn exact_opcode_gate_and_reducibility_shortcut() {
+        use crate::gfx10::{Encoding, Instruction};
+        for opcode in 0..=255 {
+            let inst = Instruction::new(0,Encoding::Sop1,opcode,vec![]);
+            assert_eq!(matches!(opcode,0x009|0x00a),
+                matches!(inst.name(),Some("s_wqm_b32"|"s_wqm_b64")));
+        }
+        for words in [
+            vec![0xBF81_0000u32],
+            vec![0xBF06_0100u32,0xBF85_0002,0xBE82_0380,0xBF82_0001,0xBE82_0381,0xBF81_0000],
+        ] {
+            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let p = crate::ir::build(&bytes,false,256).unwrap();
+            let lanes = Lanes::new(&p).unwrap();
+            let order = crate::ir::reverse_postorder(&p.blocks);
+            assert_eq!(lanes.order,order);
+            check_reducible(&p,&order,&lanes.index).unwrap();
+            assert_eq!(lanes.idom,compute_idoms(&order,&lanes.index,&lanes.incoming));
+        }
+    }
+
 }
