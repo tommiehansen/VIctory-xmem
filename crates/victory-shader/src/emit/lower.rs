@@ -36,6 +36,12 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static DEV2_LDS_XOR_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static DEV2_LDS_XOR_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -894,6 +900,7 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    lds_xor_tile: Option<bool>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -3058,6 +3065,7 @@ impl<'a> Lower<'a> {
             console_lanes,
             split_lds,
             lds_meet,
+            lds_xor_tile: None,
             local: exchange.is_some() && LOCAL_WAVES.get(),
             local_ok: false,
             local_any: LOCAL_ANY.get(),
@@ -8251,6 +8259,64 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    /// Remap a closed 32x32 dword tile only when the program actually
+    /// contains a column-strided address from the launch's x index.
+    /// The XOR map is a permutation of all 1024 dwords, including aliases.
+    fn lds_xor_tile(&mut self) -> bool {
+        #[cfg(test)]
+        if DEV2_LDS_XOR_BASELINE.get() { return false; }
+        if let Some(on) = self.lds_xor_tile { return on; }
+        let on = self.lds_xor_tile_eligible();
+        self.lds_xor_tile = Some(on);
+        on
+    }
+
+    fn lds_xor_tile_eligible(&self) -> bool {
+        if self.x.native.stage != HwStage::Cs
+            || !matches!(&self.x.native.io, StageIo::Cs(cs) if cs.threads == [32, 1, 1])
+            || self.s.title_lds_dwords != 1024 || self.s.lds_dwords != 1024
+            || !lds_bounds_on() || self.s.lds_sink.is_some()
+            || self.split_lds || self.exchange.is_some()
+            || crate::spill::is_spilled(self.x.native)
+            || self.ray_probe || self.loop_probe || self.write_pages || self.fault_tag.is_some()
+        { return false; }
+        let Some((_, thread_x)) = self.x.p.inputs.iter().find(|(r, _)| *r == Reg::V(0)) else {
+            return false;
+        };
+        let (mut reads, mut writes, mut barrier, mut column) = (0, 0, false, false);
+        for block in &self.x.p.blocks {
+            for inst in &block.insts {
+                if inst.name() == "s_barrier" { barrier = true; }
+                match &inst.fields {
+                    Fields::Buffer { lds: true, .. } => return false,
+                    Fields::Ds { addr, gds, offset0, offset1, .. } => {
+                        if *gds { return false; }
+                        match inst.name() {
+                            "ds_read_b32" => reads += 1,
+                            "ds_write_b32" => writes += 1,
+                            _ => return false,
+                        }
+                        let off = u32::from(*offset0) | u32::from(*offset1) << 8;
+                        if !off.is_multiple_of(4) || off >= 128 { continue; }
+                        let Some(Operand::Vector { reg, .. }) = addr else { continue; };
+                        let Some(v) = inst.read(Reg::V(*reg)) else { continue; };
+                        let Some(&(b, i)) = self.idx.def_site.get(&v) else { continue; };
+                        let def = &self.x.p.blocks[b].insts[i];
+                        let Fields::Valu(v) = &def.fields else { continue; };
+                        if def.name() == "v_lshlrev_b32"
+                            && v.dpp.is_none() && v.sdwa.is_none() && !v.clamp
+                            && v.omod == 0 && v.neg == 0 && v.abs == 0 && v.opsel == 0
+                            && matches!(v.src.as_slice(), [Operand::Const(135), Operand::Vector { reg: 0, .. }])
+                            && def.read(Reg::V(0)) == Some(*thread_x)
+                        { column = true; }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        reads > 0 && writes > 0 && barrier && column
+    }
+
     /// LDS (thread-group shared memory) and `ds_swizzle`.
     fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Ds {
@@ -8461,6 +8527,9 @@ impl<'a> Lower<'a> {
         } else {
             0
         };
+        let xor_tile = self.lds_xor_tile();
+        #[cfg(test)]
+        if xor_tile { DEV2_LDS_XOR_HITS.set(DEV2_LDS_XOR_HITS.get() + 1); }
         let dword = |l: &mut Self, bytes: u32| -> (V, Option<V>) {
             let c = l.cur;
             let o = l.s.m.i32(bytes);
@@ -8482,6 +8551,13 @@ impl<'a> Lower<'a> {
                 40,
                 &[index, last],
             );
+            let index = if xor_tile {
+                // Preserve logical bounds first; XOR the column with the
+                // row within the full tile, leaving every address distinct.
+                let five = l.s.m.i32(5);
+                let row = l.s.m.bin(c, Bin::LShr, index, five);
+                l.s.m.bin(c, Bin::Xor, index, row)
+            } else { index };
             (l.s.m.element(c, lds, index), Some(inside))
         };
         let both = |l: &mut Self, guard: Option<V>, inside: Option<V>| -> Option<V> {
