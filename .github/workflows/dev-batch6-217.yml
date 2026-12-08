@@ -1,0 +1,48 @@
+name: Dev batch6 RADV 217 qualification
+on:
+  push:
+    branches: ['dev/batch6-217-radv-20261208']
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    container: fedora:44
+    steps:
+      - run: dnf install -y git gcc gcc-c++ llvm llvm-devel clang python3 cmake meson ninja-build python3-mako python3-pyyaml python3-packaging pkgconf-pkg-config libdrm-devel vulkan-headers vulkan-loader-devel glslang spirv-tools bison flex zlib-devel libzstd-devel expat-devel elfutils-libelf-devel libglvnd-devel diffutils
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - shell: bash
+        run: |
+          set -euxo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git config --global --add safe.directory "$PWD"
+          git clone --depth 1 --branch mesa-26.3.1 https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          test "$(git -C mesa rev-parse HEAD)" = fec8830e9c94b1d67f3d8469467d5529fb2978cd
+          meson setup mesa-build mesa --buildtype release -Dplatforms= -Dvulkan-drivers=amd -Dgallium-drivers= -Dllvm=enabled -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled -Dvideo-codecs= -Dvulkan-layers=
+          mkdir -p evidence
+          printf '%s\n' "base=f31bd1a5dbca386a3a3bb755f040b56abc4d49ac head=$GITHUB_SHA Mesa=fec8830e9c94b1d67f3d8469467d5529fb2978cd" > evidence/revisions.txt
+          for arm in base candidate; do
+            sha=f31bd1a5dbca386a3a3bb755f040b56abc4d49ac; if [[ "$arm" == candidate ]]; then sha="$GITHUB_SHA"; fi
+            git -C mesa reset --hard fec8830e9c94b1d67f3d8469467d5529fb2978cd
+            git show "$sha:patches/mesa.patch" > "$PWD/$arm.patch"
+            git -C mesa apply --check "$PWD/$arm.patch"
+            git -C mesa apply "$PWD/$arm.patch"
+            mkdir -p "$arm"
+            cp tools/batch6-mesa/harness.c "$arm/harness.c"
+            python3 tools/batch6-mesa/extract.py mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_bo.c mesa/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_winsys.h 217 > "$arm/extracted.inc"
+            cp "$arm/extracted.inc" "evidence/$arm.inc"
+            python3 tools/batch6-mesa/build.py "$PWD/mesa-build" "$PWD/mesa" "$PWD/$arm/harness.c" "$PWD/$arm/bench"
+          done
+          for b in {0..11}; do
+            if ((b%2==0)); then order=(base candidate candidate base); else order=(candidate base base candidate); fi
+            for arm in "${order[@]}"; do "$arm/bench.timing" 217 "$arm" "$b" | tee -a evidence/timing.txt; done
+          done
+          python3 tools/batch6-mesa/validate.py | tee evidence/gates.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesa-217-evidence
+          path: evidence/
