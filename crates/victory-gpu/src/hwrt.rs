@@ -88,6 +88,7 @@ use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
 mod freed;
+pub(crate) mod lean_real;
 mod remap;
 use freed::AddressMap;
 
@@ -9903,8 +9904,10 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
     }
-    let Some(mgr) = manager() else { return };
     let range = (at as u64, (at as u64).saturating_add(len as u64));
+    // lean-builder decisions happen before the HWRT tap
+    crate::builder_lean::title_memory_freed(range.0, range.1);
+    let Some(mgr) = manager() else { return };
     if gathered_on() && GATHERING_FREES.get() && FREES.gather(range) {
         return;
     }
