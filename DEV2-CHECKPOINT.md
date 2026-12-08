@@ -1,3 +1,9 @@
-# Dev #2 — STOP / queue cleared (P0 2026-12-08)
+# Dev #2 — clean restart (2026-12-08)
 
-Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md). All former allocations and active development queues cleared. No new development, CI dispatch or publication until explicit user direction. Preserve source, branches, pins and all results; no branch deletion or old queue restart. [Frozen DR LIV checkpoint](https://github.com/tommiehansen/VIctory-xmem/blob/cdd89460d002eb48511bc2b8b958bcd95b1d6b60/DEV2-CHECKPOINT.md) includes all prior work and delivery register links. Acknowledge reset.
+Read [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md) first. Active register maximum 16 KiB (16,384 UTF-8 bytes). Never load historical context automatically. No legacy queue resurrection.
+
+Status: stopped
+Active queue: empty.
+Active candidate: none.
+Active benchmark evidence: none.
+Pending assignments: none.

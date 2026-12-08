@@ -1,3 +1,0 @@
-# Lead register — routing only
-Read [global compact context policy](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/ACTIVE-CHECKPOINT.md) first. [old_archive.md](archive/old_archive.md) indexes byte-identical historical files; fetch targeted sections only. Re-read live file/SHA before writes, replace superseded rows and archive old evidence; active registers <=8 KiB. No restoring cached pre-cleanup files.
-This branch's old copied register has been archived. Authoritative current register: [Lead register](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md). Do not recreate duplicate logs.

@@ -1,7 +1,0 @@
-# DR XXII qualification update
-
-Scalar row-domain 26c08d08 CI47819583735: Linux/export PASS, 1584 exact WARP dwords and 2400 wrapping oracle cases. Strict ACO FAIL six x16 latency gates: Navi31 W32 773→1006/W64 790→1015, GFX1200/1201 W32 774→1006/W64 790→1015. x16 W32 209→71 ISA, throughput9280→4024; no waiver. New independent source bff3fc31697fe26fb449bbe46dfc2bb754b7f97b CI47822288397 pending; 896 arithmetic oracle checks, same exact and strict gates, new activation assertion.
-
-Vector CBV 5a598b6b CI47819312979 all SUCCESS, 900 actual WARP exact, 42 strict ACO pairs, 30 ISA improvements, 18 throughput improvements, 12 ISA equal, no regression. Navi31 W32 legacy x4 80→27 ISA, 3648→2304 throughput; offset4 80→30/3776→2312; x2 54→23/2496→2296; raw x4 46→41, raw x3 40→38, throughput unchanged; crossing/unknown exact controls unchanged. Handoff d403c769aafedacf4452cc04f74a2d1e1672a9a0 to PR, qualified source stops edits. Cross-row independent branch 3ce02b66198e8596da51b73b582ebb71c2f60919 CI47821597331 Linux/export PASS (1386 WARP exact including raw boundary/OOB), ACO 60 pairs pending. 144 address oracle checks.
-
-DPP 493fd7384 CI47819944600 Linux PASS, WARP EXEC correction exact (baseline9 mismatches, candidate0 in recorded oracle); export activation FAIL case0 mode1 expected1 actual0, compile skipped. aae96e678b559d18f4e1ff125318512e2da46d1b filters unreachable predecessor edges, adds test-only actual CFG diagnostic. CI47822028051 Linux PASS export pending. No claim correction or acceleration until strict gate.
