@@ -5538,7 +5538,7 @@ impl<'a> Lower<'a> {
         }
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
         let shared = (count > 4 && super::cluster_guest_loads() && !self.loop_probe && self.fault_tag.is_none()).then(|| {
-            let (bits, residue) = self.s.m.low_bits_of(lo, 8);
+            let (bits, residue) = self.s.m.smem_low_bits_of(lo, 8);
             one_guest_page(bits, residue, offset, u32::from(count))
         }) == Some(true);
         let shared_view = if shared {

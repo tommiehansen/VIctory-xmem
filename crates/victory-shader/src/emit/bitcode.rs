@@ -542,6 +542,50 @@ impl Module {
         }
     }
 
+    /// Low-bit proof scoped to wide scalar memory accesses.
+    /// Retain the original wide-load proof of masked constant shift counts.
+    pub(crate) fn smem_low_bits_of(&self, v: V, depth: u8) -> (u32, u32) {
+        let integer = |v| match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(value) => Some(value as u32),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(value) = integer(v) {
+            return (32, value);
+        }
+        let V::Inst(i) = v else { return (0, 0) };
+        if depth == 0 {
+            return (0, 0);
+        }
+        let Op::Bin(op, a, b) = self.insts[i as usize].op else {
+            return (0, 0);
+        };
+        let k = if let Some(k) = integer(b) {
+            k
+        } else if op == Bin::Shl {
+            // The console lowering masks a shift count before shifting.
+            // An inline shift is still constant before folding that mask.
+            let (bits, k) = self.smem_low_bits_of(b, depth - 1);
+            if bits != 32 {
+                return (0, 0);
+            }
+            k
+        } else {
+            return (0, 0);
+        };
+        let (bits, low) = self.smem_low_bits_of(a, depth - 1);
+        match op {
+            Bin::And => (bits.max(k.trailing_zeros()), low & k),
+            Bin::Or => (bits.max((!k).trailing_zeros()), low | k),
+            Bin::Add => (bits, low.wrapping_add(k)),
+            Bin::Sub => (bits, low.wrapping_sub(k)),
+            Bin::Shl if k < 32 => ((bits + k).min(32), low << k),
+            _ => (0, 0),
+        }
+    }
+
     pub(crate) fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
