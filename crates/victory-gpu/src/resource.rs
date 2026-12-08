@@ -7306,6 +7306,125 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
     }
 
+    // exercise the real guest copy entry point with ordinary nonplaced buffers.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "actual guest UM source admission on the current baseline"]
+    fn b10_guest_um_source_admission() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().expect("native host");
+        let physical = std::env::var("DEV2_724_UM_AMD").as_deref() == Ok("1");
+        if physical {
+            assert_eq!(u32::from_le_bytes(host.adapter_id()[..4].try_into().unwrap()), 0x1002);
+        }
+        let mut exact = 0u32;
+        // A single bounded, process-owned UM allocation (released on process exit).
+        let mut um_address = None;
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        #[repr(C)]
+        struct Location {
+            resource: This,
+            kind: u32,
+            footprint: PlacedFootprint,
+        }
+        type Copy = extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
+        let queue_iid = guid(0x0ec870a6,0x5d7e,0x4c22,[0x8c,0xfc,0x5b,0xaa,0xe0,0x76,0x16,0xed]);
+        let allocator_iid = guid(0x6102dee4,0xaf59,0x4b09,[0xb9,0x99,0xb4,0x4d,0x73,0xf0,0x9b,0x24]);
+        let list_iid = guid(0x5b160d0f,0xac1b,0x4185,[0x8b,0xa8,0xb3,0xae,0x42,0xa5,0xa4,0x55]);
+        let mut queue = null;
+        let queue_desc = [0u32;4];
+        assert_eq!(crate::queue::create(null,queue_desc.as_ptr().cast(),&queue_iid,&mut queue),S_OK);
+        for seed in [0u32,1] {
+            for &placed in if physical { &[false, true][..] } else { &[false][..] } {
+                let format = 28u32;
+                let size = 2048u32;
+                {
+                    let mut target = null;
+                    assert_eq!(create_committed(null,&PROPERTIES,0,&ResourceDesc { flags: 4, ..texture(size as u64,size,format,1) },0x400,null.cast(),iid,&mut target),S_OK);
+                    let native = host_resource(target).expect("host texture");
+                    assert!(!crate::texture::title_written(native));
+                    assert!(twin(target).is_none());
+                    let desc = unsafe { native.GetDesc() };
+                    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                    let(mut rows,mut row,mut len)=(0u32,0u64,0u64);
+                    unsafe { host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut footprint),Some(&mut rows),Some(&mut row),Some(&mut len)); }
+                    assert!(rows>0 && row>0 && len>0 && row<=u64::from(footprint.Footprint.RowPitch));
+                    let fp=footprint.Footprint;
+                    let mut source=null;
+                    if placed {
+                        let base = *um_address.get_or_insert_with(|| crate::um::own((len+512) as usize, false).expect("actual patched unified memory"));
+                        assert_eq!(create_at_address(null,base as u64,&buffer(len+512),0,null.cast(),iid,&mut source),S_OK);
+                    } else {
+                        assert_eq!(create_committed(null,&PROPERTIES,0,&buffer(len+512),0,null.cast(),iid,&mut source),S_OK);
+                    }
+                    let(data,capacity)=buffer_bytes(source).unwrap();
+                    assert!(capacity>=len+512);
+                    let at=unsafe {data.add(512)};
+                    assert_eq!(crate::um::placeable(at as u64,len),placed,"actual guest source admission");
+                    let guest=PlacedFootprint{offset:512,format,width:fp.Width,height:fp.Height,depth:fp.Depth,row_pitch:fp.RowPitch};
+                    assert_eq!(guest.bytes(),Some(len));
+                    let from=Location{resource:source,kind:1,footprint:guest};
+                    let to=Location{resource:target,kind:0,footprint:PlacedFootprint{offset:0,..guest}};
+                    let rb=host.read_back_buffer(len).unwrap();
+                    for sample in 0..4 {
+                        let pattern:Vec<u8>=(0..len as usize).map(|i|(i.wrapping_mul(if seed==0 {37}else{113})^(i>>6)^(i>>16)^(seed as usize*157)^(sample*43)) as u8).collect();
+                        unsafe {std::ptr::copy_nonoverlapping(pattern.as_ptr(),at,pattern.len());}
+                        let(mut allocator,mut list)=(null,null);
+                        assert_eq!(crate::list::create_allocator(null,0,&allocator_iid,&mut allocator),S_OK);
+                        assert_eq!(crate::list::create_list(null,0,0,allocator,null,&list_iid,&mut list),S_OK);
+                        let count = crate::host::dev2_staged_texture_source_count();
+                        slot::<Copy>(list,0x80)(list,&to,0,0,0,&from,null.cast());
+                        assert_eq!(crate::host::dev2_staged_texture_source_count() - count, u64::from(placed), "actual staged place_source activation");
+                        if placed {
+                            let shadow = crate::shadow::find(at as u64, len).expect("real placed source");
+                            assert!(shadow.in_place());
+                            assert!(shadow.offset(at as u64).is_multiple_of(512));
+                        }
+                        assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
+                        slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
+                        crate::queue::before_sync();
+                        crate::host::settle_for_fence();
+                        let back=host.new_list().unwrap();
+                        crate::list::ensure_state(&back,target,0x800);
+                        let native=host_resource(target).unwrap();
+                        let into=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:unsafe{std::mem::transmute_copy(&rb)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:footprint}
+                        };
+                        let out=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:unsafe{std::mem::transmute_copy(native)},Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                        };
+                        unsafe{back.list.CopyTextureRegion(&into,0,0,0,&out,None);}
+                        back.close();
+                        host.execute(&[&back]);
+                        let mut mapped=std::ptr::null_mut();
+                        unsafe {
+                            host.device.GetDeviceRemovedReason().unwrap();
+                            rb.Map(0,None,Some(&mut mapped)).unwrap();
+                            let got=std::slice::from_raw_parts(mapped.cast::<u8>(),len as usize);
+                            for y in 0..rows as usize {
+                                let i=y*fp.RowPitch as usize;
+                                assert_eq!(&got[i..i+row as usize],&pattern[i..i+row as usize]);
+                            }
+                            rb.Unmap(0,None);
+                        }
+                        slot::<Release>(list,0x10)(list);
+                        slot::<Release>(allocator,0x10)(allocator);
+                        exact += 1;
+                        println!("DEV2_724_GUEST_UM_EXACT physical={physical} placed={placed} seed={seed} sample={sample} bytes={len}");
+                    }
+                    slot::<Release>(source,0x10)(source);
+                    slot::<Release>(target,0x10)(target);
+                }
+            }
+        }
+        slot::<Release>(queue,0x10)(queue);
+        assert_eq!(exact, if physical { 16 } else { 8 });
+        println!("DEV2_724_GUEST_UM_TOTAL physical={physical} exact={exact}");
+    }
+
     #[test]
     fn texture_floor_scales_with_vram_budget() {
         const GIB: u64 = 1 << 30;

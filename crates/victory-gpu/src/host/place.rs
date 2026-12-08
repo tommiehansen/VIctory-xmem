@@ -45,6 +45,9 @@ const MOST: usize = 8 << 20;
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+#[cfg(test)]
+pub(super) static DEV2_STAGED_TEXTURE_SOURCE: AtomicU64 = AtomicU64::new(0);
+
 /// Whether aligned non-overlapping placed buffer copies up to 4 MiB use a
 /// compute copy shader instead of `CopyBufferRegion` (`VICTORY_PLACE_COMPUTE_COPY=0`
 /// disables; on by default). Avoids `VK_ACCESS_2_TRANSFER_WRITE_BIT` CB/DB/CB_META
@@ -733,6 +736,8 @@ impl HostList {
             )]);
         }
         self.ran(crate::waits::COPIES);
+        #[cfg(test)]
+        DEV2_STAGED_TEXTURE_SOURCE.fetch_add(1, Ordering::Relaxed);
         Some(between)
     }
 
