@@ -6,9 +6,9 @@ $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
 git -C $root config core.autocrlf false
-git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git fd5a06a5b466d76e8cba577a68242ea03efee292
+git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git 348d3e7979556e5ee15dbeadd2dabf80f1fa381b
 git -C $root checkout --detach FETCH_HEAD
-if ((git -C $root rev-parse HEAD).Trim() -ne 'fd5a06a5b466d76e8cba577a68242ea03efee292') { throw 'source mismatch' }
+if ((git -C $root rev-parse HEAD).Trim() -ne '348d3e7979556e5ee15dbeadd2dabf80f1fa381b') { throw 'source mismatch' }
 if ((git -C $root hash-object crates/victory-gpu/src/hwrt.rs).Trim() -ne 'a47d91692fa7acfd8af8eab7c929dc371b90ce8b') { throw 'source blob mismatch' }
 if ((git -C $root hash-object crates/victory-gpu/src/hwrt/decoded_cache.rs).Trim() -ne '4010f3278872b906ab8e3920c716d0eeff8c4cc7') { throw 'cache blob mismatch' }
 if ((git -C $root hash-object crates/victory-gpu/src/hwrt/decoded_cache_bench.rs).Trim() -ne 'ec651aa9bd2b5593abccf39d744abb4692fef915') { throw 'fixture mismatch' }
@@ -29,5 +29,5 @@ try {
     & $exe hwrt:: --test-threads=1
     cargo +stable test --locked --release -p victory-hle --lib xboxbvh -- --test-threads=1
     $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
-    @("source=fd5a06a5b466d76e8cba577a68242ea03efee292","production=084ff29f986fbc36993db14c333df2532e5be341","fixture=ec651aa9bd2b5593abccf39d744abb4692fef915","sha256=$hash") | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
+    @("source=348d3e7979556e5ee15dbeadd2dabf80f1fa381b","production=33a6d1cccc334b26a3e8a7969d782867f42acf1a","fixture=ec651aa9bd2b5593abccf39d744abb4692fef915","sha256=$hash") | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
 } finally { Pop-Location }
