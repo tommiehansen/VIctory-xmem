@@ -154,6 +154,7 @@ pub use inplace::{
 };
 #[cfg(windows)]
 pub use watch::{
+    forget_watch_hints, title_memory_watched,
     Coming, Queued, Remapping, kernel_writing, reading as kernel_will_read, stream_completed,
     title_memory_allocated, title_memory_coming, title_memory_freed, title_memory_mapped_batch,
     title_memory_queued, title_memory_queued_physical, title_memory_remapped,

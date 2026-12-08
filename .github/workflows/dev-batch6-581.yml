@@ -1,0 +1,26 @@
+name: Dev batch6 write-watch reservation qualification
+on:
+  push:
+    branches: ['dev/batch6-581-watch-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p victory-hle --all-targets
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+          cargo test --locked --release -p victory-gpu --lib write_watch_reservation_hints_keep_kernel_fallback -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib write_watch_reservation_native_benchmark -- --ignored --nocapture --test-threads=1 2>&1 | tee watch-native.log
+          cargo test --locked --release -p victory-gpu --lib write_watch_reservation_hint_benchmark -- --ignored --nocapture --test-threads=1 2>&1 | tee watch-planner.log
+          grep -q WRITE_WATCH_NATIVE_BENCH watch-native.log
+          grep -q WRITE_WATCH_HINT_BENCH watch-planner.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch6-watch-evidence
+          path: watch-*.log
