@@ -2850,6 +2850,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Most recently retained stride table; avoids hashing on repeated draws.
+    last_stride_table: Option<usize>,
+    /// Other distinct stride tables named by commands in this list.
+    stride_tables: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Title memory in place the list's commands read, by address: alive
@@ -6945,6 +6949,46 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Retains each distinct stride table and checks the refresh guard under one lock.
+    pub(crate) fn keep_stride_table_and_first_use(
+        &self,
+        buffer: Option<&ID3D12Resource>,
+        key: usize,
+    ) -> bool {
+        let mut deferred = self.deferred();
+        if let Some(buffer) = buffer {
+            let id = buffer.as_raw() as usize;
+            if deferred.last_stride_table != Some(id) {
+                let retained = deferred.stride_tables.contains(&id);
+                let held = retained || match buffer.cast::<windows::core::IUnknown>() {
+                    Ok(object) => {
+                        deferred.kept.push(object);
+                        true
+                    }
+                    Err(_) => false,
+                };
+                if held {
+                    deferred.stride_tables.remove(&id);
+                    if let Some(previous) = deferred.last_stride_table.replace(id) {
+                        deferred.stride_tables.insert(previous);
+                    }
+                }
+            }
+        }
+        deferred.textures.insert(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stride_table_count(&self) -> usize {
+        let deferred = self.deferred();
+        deferred.stride_tables.len() + usize::from(deferred.last_stride_table.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn retained_object_count(&self) -> usize {
+        self.deferred().kept.len()
     }
 
     /// Whether this is the first time since the reset that the list asks
