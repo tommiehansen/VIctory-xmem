@@ -1,0 +1,23 @@
+name: DR validated mip levels
+on:
+  push:
+    branches: ['dr/streaming-mip-validated-levels-20261208']
+jobs:
+  exact:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Normal build
+        run: cargo check --locked --release -p victory-gpu
+      - name: Actual level refresh visibility and exact bytes
+        run: cargo test --locked --release -p victory-gpu --features diagnostics --lib dr_mip_validated_levels_exact -- --nocapture --test-threads=1
+      - name: Paired cold and warm production CPU refresh
+        run: cargo test --locked --release -p victory-gpu --features diagnostics --lib dr_mip_validated_levels_paired -- --nocapture --test-threads=1
+      - name: Existing sharp mip clamp
+        run: cargo test --locked --release -p victory-gpu --features diagnostics --lib first_nonzero_mip_clamps_zero_sharper_mips_until_filled
+      - name: Existing digest exactness
+        run: cargo test --locked --release -p victory-gpu --features diagnostics --lib digest_and_zero_across_tiers
