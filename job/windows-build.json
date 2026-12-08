@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "34f7771914efb951b7da8784d007a7f8e53f4169",
+  "inputs": {
+    "job/export.py": "1ccd010ce6b8b63713da78b4396cea842e105d71",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch15-shape-local-interning-profile"
+}
