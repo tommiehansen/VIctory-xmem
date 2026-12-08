@@ -1,0 +1,16 @@
+name: Borrowed remap delivery verification
+on:
+  push:
+    branches: ['pr/batch6-582-remap-verify-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check --locked -p victory-hle --all-targets
+      - run: cargo check --locked -p victory-hle --all-targets --features diagnostics
+      - run: cargo test --locked --release -p victory-hle --lib batch6_remap_paired -- --nocapture --test-threads=1
