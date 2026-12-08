@@ -5954,21 +5954,20 @@ impl HostList {
                 late: false,
             });
         let was = (u.needs, u.behind, u.writing);
-        let full = u.behind[side] != Some(false) && overwrite.is_some_and(|(texture, view)| {
+        // Preserve the already-current path without evaluating clear
+        // admission. Only a stale or unknown side can avoid a copy.
+        let overwrites = || overwrite.is_some_and(|(texture, view)| {
             texture.as_raw() == depth.texture.as_raw() && twin.plane.is_none() && twin.through.is_none()
                 && full_depth_view(&unsafe { texture.GetDesc() }, view)
         });
-        let copy = if full {
-            // Previous reads keep their prelude needs. This use doesn't read
-            // any old depth texels, even when the colour twin is newer.
-            false
-        } else {
-            match u.behind[side] {
-                Some(behind) => behind,
-                None => {
+        let copy = match u.behind[side] {
+            Some(false) => false,
+            Some(true) => !overwrites(),
+            None => {
+                if !overwrites() {
                     u.needs[side] = true;
-                    false
                 }
+                false
             }
         };
         u.behind[side] = Some(false);
