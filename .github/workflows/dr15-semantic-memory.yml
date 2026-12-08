@@ -21,6 +21,7 @@ on:
       - 'dev/dr15-semantic-map-flight-20261208'
       - 'dev/dr15-semantic-map-ranges-20261208'
       - 'dev/dr15-semantic-postprep-20261208'
+      - 'dev/dr15-scoped-directory-writes-20261208'
   workflow_dispatch:
 permissions:
   contents: read
