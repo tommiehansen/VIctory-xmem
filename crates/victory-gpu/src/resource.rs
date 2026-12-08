@@ -6076,7 +6076,7 @@ mod tests {
     #[test]
     #[ignore = "explicit title texture readback oracle"]
     fn batch16_title_texture_readback_exact() {
-        let host=crate::host::host().expect("actual D3D12 adapter");
+        let _host=crate::host::host().expect("actual D3D12 adapter");
         let null=std::ptr::null();
         let iid=&RESOURCE_IIDS[0];
         let mut image=null;
@@ -6120,7 +6120,11 @@ mod tests {
                     }
                 }
                 copy(list,&image_location,0,0,0,&src_location,null.cast());
-                // Source upload executes before readbacks within the same recording.
+                assert_eq!(close(list),S_OK);
+                slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
+                crate::queue::before_sync();
+                crate::host::settle_for_fence();
+                assert_eq!(reset(list,allocator,null),S_OK);
                 for i in 0..regions {
                     let partial=i%2==1;
                     let (width,height,origin) = if partial {(2u32,2u32,1usize)} else {(4,4,0)};
@@ -6137,7 +6141,8 @@ mod tests {
                 assert_eq!(close(list),S_OK);
                 slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
                 // Drain thin translation and settle the actual submitted flight before observation.
-                host.execute(&[]);
+                crate::queue::before_sync();
+                crate::host::settle_for_fence();
                 assert_eq!(unsafe { std::slice::from_raw_parts(dst,n as usize) },expected.as_slice(),"variant={variant} regions={regions}");
                 assert_eq!(reset(list,allocator,null),S_OK);
                 println!("BATCH16_TITLE_TEXTURE_EXACT variant={variant} regions={regions} bytes={n}");
