@@ -1,9 +1,9 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
-  "candidate": "0f231fe73ba3aabf76b8fcdb155243e88e552c4c",
+  "candidate": "4d0364c9d1dd04c9775b94654d60f60e25bafd80",
   "inputs": {
-    "job/export.py": "7e86a12a820907917086d2f60bca928fb433ed63",
+    "job/export.py": "099d662bf3a6935c4c9c92e43223e339ed50d5ac",
     "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
   },
   "test_family": "batch16-title-texture-readback-exact"

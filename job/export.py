@@ -3,7 +3,7 @@ root=pathlib.Path(os.environ['RUNNER_TEMP'])/'batch16-texture-readback-source'
 payload=pathlib.Path(os.environ['CI_ARTIFACT_DIR'])
 root.mkdir()
 env=dict(os.environ,CARGO_INCREMENTAL='0',CARGO_TARGET_DIR=str(root/'target'),VICTORY_D3D12_WARP='1',VICTORY_WARP='1',VICTORY_D3D12_DEBUG='1')
-pin='0f231fe73ba3aabf76b8fcdb155243e88e552c4c'
+pin='4d0364c9d1dd04c9775b94654d60f60e25bafd80'
 tree=root/'candidate';tree.mkdir()
 def git(*args):return subprocess.check_output(['git','-C',str(tree),*args],text=True).strip()
 def save(p,s):p.write_text(s,encoding='utf-8',newline='\n')
@@ -11,7 +11,7 @@ git('init','-q');git('config','core.autocrlf','false')
 git('fetch','--no-tags','--depth=1','https://github.com/tommiehansen/VIctory-xmem.git',pin)
 git('checkout','--detach','FETCH_HEAD')
 assert git('rev-parse','HEAD')==pin
-blob='c99bf2a4df58606b9d03b5e8b160306f826a1c49'
+blob='38936bcbbf53b9b0d4334561c738bfee3bad8167'
 assert git('hash-object','crates/victory-gpu/src/resource.rs')==blob
 p=subprocess.run(['cargo','test','--locked','--release','-p','victory-gpu','--features','diagnostics','--lib','--no-run','--message-format=json'],cwd=tree,env=env,text=True,stdout=subprocess.PIPE)
 rows=[json.loads(l) for l in p.stdout.splitlines() if l.startswith('{')]
