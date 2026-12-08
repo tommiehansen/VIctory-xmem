@@ -3,6 +3,9 @@ on:
   push:
     branches:
       - 'dev/dr15-independent-release-comparator-20261208'
+concurrency:
+  group: sgm-source-independent-replay-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
   actions: read
@@ -17,13 +20,16 @@ jobs:
       VICTORY_HEAP_JOURNAL: '0'
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Verify source and fetch independent baseline
         shell: pwsh
         run: |
           git fetch --no-tags --depth=2 origin d1416efbb16102d1ad25e2d7a2b38ae10648a642
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if ((git rev-parse 'd1416efbb16102d1ad25e2d7a2b38ae10648a642^').Trim() -ne 'f31bd1a5dbca386a3a3bb755f040b56abc4d49ac') { exit 1 }
-          if ((git rev-parse 'HEAD^').Trim() -ne 'f6695acb1ec93c8af5d255490880a2eab084e637') { exit 1 }
+          $candidatePaths = @(git diff --name-only f6695acb1ec93c8af5d255490880a2eab084e637 HEAD)
+          if (($candidatePaths -join ',') -ne '.github/workflows/dr15-independent-upstream.yml,validation/sgm-windows-compiler-cache.py') { exit 1 }
           $paths = @(git diff --name-only 'd1416efbb16102d1ad25e2d7a2b38ae10648a642^' 'd1416efbb16102d1ad25e2d7a2b38ae10648a642')
           if (($paths -join ',') -ne 'crates/victory-gpu/src/host.rs,crates/victory-gpu/src/shadow.rs') { exit 1 }
           git worktree add --detach "$env:RUNNER_TEMP/dr15-baseline" d1416efbb16102d1ad25e2d7a2b38ae10648a642
