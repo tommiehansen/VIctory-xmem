@@ -1,0 +1,43 @@
+name: Batch 4 raster state qualification
+on:
+  push:
+    branches: ['dev/batch4-726-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib exact_raster_state_publication -- --nocapture --test-threads=1 2>&1 | tee exact.log
+          grep -q 'mutation/replay/reset exact' exact.log
+          cargo test --locked --release -p victory-gpu --lib pr_raster_inline_overflow_exact -- --nocapture
+          cargo test --locked --release -p victory-gpu --lib prc_raster_actual_recording_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee timing.log
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PR_RASTER mode=(\d+) views=(\d+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('timing.log').read())
+          assert len(rows)==320
+          bad=[]
+          for mode,n in sorted(set((r[0],r[1]) for r in rows)):
+              p=[(int(r[3]),int(r[4])) for r in rows if r[:2]==(mode,n)]
+              assert len(p)==32
+              d=statistics.median(100*(c/b-1) for b,c in p)
+              print(f'BATCH4_RASTER_GATE mode={mode} views={n} baseline_ns={statistics.median(b for b,c in p)} candidate_ns={statistics.median(c for b,c in p)} pct={d:.6f}',flush=True)
+              if d>0: bad.append((mode,n,d))
+          assert not bad,bad
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch4-726-evidence
+          path: |
+            exact.log
+            timing.log
