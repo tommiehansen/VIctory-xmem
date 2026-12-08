@@ -2906,6 +2906,7 @@ struct Deferred {
     // Map landing reads GPU-owned gaps only; live CPU aliases are preserved.
     map_landing_readback:bool,
     piece_writers:Option<Box<std::collections::BTreeMap<usize,crate::semantic_pieces::PieceWriter>>>,
+    directory_returns:std::collections::BTreeMap<(usize,usize,usize),crate::semantic_observer::DirectoryReturn>,
     native_cpu_copies:Vec<(ID3D12Resource,crate::texback::RawWrite)>,
     native_values:Vec<NativeValueWrite>,
     /// Destination, source, bytes.
@@ -2999,6 +3000,7 @@ impl Deferred {
         self.placed_writes.is_empty() && self.page_writes.is_empty()
             && self.writes.is_empty() && self.backs.is_empty()
             && self.after_gpu.is_empty() && self.texture_backs.is_empty()
+            && self.directory_returns.is_empty()
             && self.native_cpu_copies.is_empty() && self.native_values.is_empty()
             && self.piece_directory_reader.is_none() && self.piece_leases.is_none()
             && self.piece_writers.is_none() && self.copied_into.is_empty()
@@ -3743,6 +3745,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
                 (at, at + rows.saturating_sub(1) * pitch + row)
             }),
         );
+        written.extend(deferred.directory_returns.values().map(|r|r.range()));
         written.extend(deferred.native_cpu_copies.iter().map(|(_,ticket)|ticket.range()));
         written.extend(deferred.native_values.iter().map(|w|w.ticket.range()));
     }
@@ -5399,6 +5402,7 @@ impl Host {
         let mut piece_uses=false;
         let track_mapped_writers=crate::semantic_pieces::native::maps_active();
         let mut map_writers=std::collections::BTreeMap::new();
+        let mut directory_returns=std::collections::BTreeMap::new();
         // The submission lock and the preceding synchronous settle exclude
         // earlier flights. Closed native-only recordings skip deferred CPU
         // preparation; their empty write/landing proof cannot gain work here.
@@ -5451,6 +5455,9 @@ impl Host {
                         if !binding.submitted(required) {fail(format_args!("invalid piece submission fence"));}
                     }
                 }
+                for (&key,ret) in &deferred.directory_returns{
+                    directory_returns.insert(key,ret.clone());
+                }
                 if let Some(writers)=&deferred.piece_writers{
                     for writer in writers.values(){
                         writer.submitted();
@@ -5468,8 +5475,14 @@ impl Host {
         // The producer body may write an exposed CPU mapping's GPU
         // placement. Record compact readbacks now, but dispatch them in a
         // separate call after the body so buffer state decay is preserved.
-        let mapped_readbacks=crate::semantic_observer::prepare_persistent_map_readbacks(self,&map_writers)
+        let mut mapped_readbacks=crate::semantic_observer::prepare_persistent_map_readbacks(self,&map_writers)
             .unwrap_or_else(||fail(format_args!("persistent native Map readback preparation failed")));
+        for ret in directory_returns.values(){
+            if let Some(readback)=ret.prepare(self)
+                .unwrap_or_else(||fail(format_args!("native directory return preparation failed"))){
+                mapped_readbacks.push(readback);
+            }
+        }
         let mapped_after=if !mapped_readbacks.iter().any(|r|r.has_copy()){None}else{
             let taken=take_prelude(self).unwrap_or_else(||fail(format_args!("no persistent Map readback list")));
             let result=unsafe{(||->windows::core::Result<()>{
@@ -7075,6 +7088,7 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
+                && deferred.directory_returns.is_empty()
                 && deferred.native_cpu_copies.is_empty()
                 && deferred.native_values.is_empty()
                 && deferred.texture_backs.is_empty())
@@ -7329,7 +7343,11 @@ impl HostList {
 
     pub(crate) fn needs_native_cpu_boundary(&self)->bool{
         let d=self.deferred();
-        !d.native_cpu_copies.is_empty() || !d.native_values.is_empty()
+        !d.directory_returns.is_empty() || !d.native_cpu_copies.is_empty() || !d.native_values.is_empty()
+    }
+
+    pub(crate) fn defer_directory_return(&self,ret:crate::semantic_observer::DirectoryReturn){
+        self.deferred().directory_returns.entry(ret.key()).or_insert(ret);
     }
 
     pub(crate) fn defer_native_piece_value(&self,address:u64,lifetime:u64,what:crate::queue::Written,bytes:usize)->bool{

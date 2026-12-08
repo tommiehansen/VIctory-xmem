@@ -1999,14 +1999,21 @@ pub(crate) fn ready(
         // the original readback handoff and are not admitted here.
         for &at in use_.directory_writes(written){
             if !crate::semantic_observer::piece_overlaps(at,1){continue;}
-            if use_==(Use::Builds{back:true}){return None;}
             let view=crate::semantic_observer::piece_tail(at)?;
             if view.read_only || !m.map(at/PAGE){return None;}
+            // The legacy eager CPU-return path is bounded to small
+            // buffers. Preserve that boundary: a larger or unscoped
+            // native destination still has no proved eager-return ABI.
+            let ret=if use_==(Use::Builds{back:true}){
+                if !scoped_writes || view.version.span.len() as u64>BACK{return None;}
+                Some(crate::semantic_observer::DirectoryReturn::new(at,&view)?)
+            }else{None};
             if scoped_writes && !scoped_ranges.contains(&(at,view.len)){
                 scoped_ranges.push((at,view.len));
             }
             let written=crate::semantic_observer::declare_piece_directory_writer(list,at,view.len)?;
             written.binding.retain(list);
+            if let Some(ret)=ret{list.defer_directory_return(ret);}
         }
         // Publish changed write claims before recording the consumer.
         // Old readers retain their claims until the actual fence retires.

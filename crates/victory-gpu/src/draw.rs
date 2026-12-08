@@ -2499,7 +2499,8 @@ impl State {
                 // Only through a store by address: what it stores through
                 // views is declared with them.
                 let use_ = if crate::pipeline::is_builder(self.pipeline as This)
-                    || writes && t.stores_by_address
+                    || writes && (t.stores_by_address ||
+                        t.host.root_srvs.contains(&victory_shader::emit::native_write_scope::SLOT))
                 {
                     crate::memory::Use::Builds { back: writes }
                 } else {

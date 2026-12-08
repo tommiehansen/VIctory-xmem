@@ -748,6 +748,10 @@ pub(crate) fn flush_persistent_maps(host:&crate::host::Host,wanted:Option<&std::
 // its real fence; landing precedes title fence signals on both host routes.
 #[cfg(windows)]
 pub(crate) struct PersistentMapReadback{
+    // Eager directory returns share the ordered postlude and landing
+    // path, but own a separate exact mapping ticket.
+    eager:Option<crate::texback::RawWrite>,
+    address:u64,
     view:crate::semantic_pieces::native::View,
     gpu_stamp:u64,
     stamp:u64,
@@ -777,7 +781,7 @@ impl PersistentMapReadback{
         if let Some(back)=&self.back{
             if unsafe{back.Map(0,None,Some(&mut data))}.is_err() || data.is_null(){return false;}
         }
-        let address=self.view.binding.synthetic_address();
+        let address=self.address;
         let ok=crate::watch::stable_mapping(||{
             // A retired resource no longer grants any CPU pointer. Its
             // retained readback may finish, but must never touch a reused
@@ -788,12 +792,28 @@ impl PersistentMapReadback{
             if !private_piece_system(live.system,live.len) ||
                 !crate::texture::committed(live.system as *const u8,live.len){return false;}
             let _guard=(!self.spans.is_empty()).then(||crate::watch::piece_readback_writing(live.system,live.len));
-            let landed=read_registry(|r|{
+            let landed=if let Some(ticket)=&self.eager{
+                ticket.with_live(||read_registry(|r|{
+                    let Some(current)=r.piece_view(address,self.view.len)else{return true;};
+                    if !current.same_view(&self.view) || current.version.lifetime!=self.view.version.lifetime{return true;}
+                    if !r.piece_readback_allowed(current.version) ||
+                        !current.binding.mapped_stamp_current(self.gpu_stamp){return false;}
+                    // The declared GPU destination is the sole returned
+                    // range. Do not copy it back to the GPU or promote
+                    // unrelated bytes to CPU-current ownership.
+                    for (span,offset) in &self.spans{
+                        let src=unsafe{data.cast::<u8>().add(*offset)};
+                        if !unsafe{crate::safecopy::copy_event(span.start() as *mut u8,src,span.len())}{return false;}
+                        current.binding.mapped_published(*span,unsafe{std::slice::from_raw_parts(src,span.len())});
+                    }
+                    true
+                }).unwrap_or(false)).unwrap_or(true)
+            }else{read_registry(|r|{
                 let Some(current)=r.piece_view(address,self.view.len)else{return true;};
                 if !current.same_view(&self.view) || current.version.lifetime!=self.view.version.lifetime{return true;}
                 if !r.piece_readback_allowed(current.version){return false;}
                 unsafe{current.binding.land_mapped_readback(self.gpu_stamp,self.stamp,&self.spans,data.cast::<u8>())}
-            }).unwrap_or(false);
+            }).unwrap_or(false)};
             if landed{
                 for (span,_) in &self.spans{crate::watch::wrote(span.start(),span.len());}
             }
@@ -827,9 +847,52 @@ pub(crate) fn prepare_persistent_map_readbacks(host:&crate::host::Host,
             total=total.checked_add(span.len())?;
         }
         let back=if total==0{None}else{Some(host.read_back_buffer(total as u64)?)};
-        readbacks.push(PersistentMapReadback{view,gpu_stamp,stamp,spans:ranges,waiting,back});
+        let address=view.binding.synthetic_address();
+        readbacks.push(PersistentMapReadback{eager:None,address,view,gpu_stamp,stamp,spans:ranges,waiting,back});
     }
     Some(readbacks)
+}
+
+// A CPU-return request retains the original exact placement and mapping.
+// Resolve it at submission, after writer stamps have advanced. Retirement
+// is a no-op, not an invitation to land into the next allocation.
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct DirectoryReturn{
+    address:u64,
+    view:crate::semantic_pieces::native::View,
+    ticket:crate::texback::RawWrite,
+}
+
+#[cfg(windows)]
+impl DirectoryReturn{
+    pub(crate) fn new(address:u64,view:&crate::semantic_pieces::native::View)->Option<Self>{
+        if view.read_only || view.len==0{return None;}
+        let ticket=crate::texback::RawWrite::new(view.system,view.len)?;
+        Some(Self{address,view:view.clone(),ticket})
+    }
+
+    pub(crate) fn range(&self)->(usize,usize){self.ticket.range()}
+
+    pub(crate) fn key(&self)->(usize,usize,usize){
+        (self.view.binding.identity(),self.view.system,self.view.len)
+    }
+
+    pub(crate) fn prepare(&self,host:&crate::host::Host)->Option<Option<PersistentMapReadback>>{
+        if !self.ticket.valid(){return Some(None);}
+        let live=read_registry(|r|{
+            let Some(view)=r.piece_view(self.address,self.view.len)else{return Some(None);};
+            if !view.same_view(&self.view) || view.version.lifetime!=self.view.version.lifetime{return Some(None);}
+            if !view.gpu_owned || !r.piece_readback_allowed(view.version){return None;}
+            let (gpu_stamp,stamp,..)=view.binding.mapped_readback_plan(&[])?;
+            Some(Some((view,gpu_stamp,stamp)))
+        }).flatten()?;
+        let Some((view,gpu_stamp,stamp))=live else{return Some(None);};
+        let span=Span::new(view.system,view.len)?;
+        let back=host.read_back_buffer(view.len as u64)?;
+        Some(Some(PersistentMapReadback{eager:Some(self.ticket.clone()),address:self.address,
+            view,gpu_stamp,stamp,spans:vec![(span,0)],waiting:vec![(span.start(),span.end())],back:Some(back)}))
+    }
 }
 
 // Exact explicit written range only. Allocation and staging retry happen
