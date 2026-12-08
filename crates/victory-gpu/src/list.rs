@@ -3079,6 +3079,101 @@ mod tests {
         assert_eq!(release(allocator), 0);
     }
 
+    // Diagnostic only: real list cuts, query resolves and host observations.
+    // Repeated synthetic waits are an opportunity census, not title activation evidence.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "explicit query continuation eligibility census"]
+    fn batch17_query_continuation_census() {
+        use crate::query::{OCCLUSION, OLD};
+        use std::time::Instant;
+        let gpu = crate::host::host().expect("actual D3D12 adapter");
+        let null = std::ptr::null();
+        let iid = crate::object::guid(0x0d9658ae, 0xed45, 0x469e, [0xa6,0x1d,0x97,0xe,0xc5,0x83,0xca,0xb4]);
+        let desc = [0u32, 3, 0]; // repr(C) query::Desc
+        let mut heap = null;
+        assert_eq!(crate::query::create(null, desc.as_ptr().cast(), &iid, &mut heap), S_OK);
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        let buffer = crate::resource::test_buffer(64);
+        let (data, size) = crate::resource::buffer_bytes(buffer).expect("query destination");
+        assert!(size >= 64 && !data.is_null());
+        let addr = |i: usize| data.wrapping_add(i * 8) as u64;
+        let read = |i: usize| unsafe { data.wrapping_add(i * 8).cast::<u64>().read_unaligned() };
+        for variant in [0u32, 1] {
+            for rounds in [1usize, 4, 16, 64, 256] {
+                let mut cuts = 0usize;
+                let mut known = 0usize;
+                let mut unknown = 0usize;
+                let mut host_observations = 0usize;
+                let mut can_join = 0usize;
+                let mut record_ns = 0u128;
+                let mut settle_ns = 0u128;
+                for round in 0..rounds {
+                    let sentinel = 0xA5A5_5A5A_DEAD_BEEFu64 ^ round as u64;
+                    for i in 0..8 {
+                        unsafe { data.wrapping_add(i * 8).cast::<u64>().write_unaligned(sentinel) };
+                    }
+                    let started = Instant::now();
+                    let mut list = null;
+                    assert_eq!(object::hand_out(LIST, boxed(0, null, false), &LIST_IIDS[1], &LIST_IIDS, &mut list), S_OK);
+                    let host = host_list_held(list).expect("full recording host");
+                    begin_query(list, heap, OCCLUSION, 0);
+                    begin_query(list, heap, OCCLUSION, 1);
+                    end_query(list, heap, OCCLUSION, 1);
+                    end_query(list, heap, OCCLUSION, 0);
+                    // Alternate between a zero-draw query and dropped-draw fallback.
+                    begin_query(list, heap, OCCLUSION, 2);
+                    if variant == 1 { crate::query::drawn(host, false); }
+                    end_query(list, heap, OCCLUSION, 2);
+                    resolve_queries(list, heap, OCCLUSION, 0, 3, buffer, 0);
+                    // Invalid destination must not modify the sentinel or admit a write.
+                    resolve_queries(list, heap, OCCLUSION, 0, 3, buffer, 56);
+                    let answer = if variant == 0 { 0 } else { OLD };
+                    let constant = 0x1234_5678u64 + round as u64;
+                    defer_write(list, addr(3), Written::Value(constant), 8);
+                    let query_wait = ValueWait { address: addr(2), comparison: 3, reference: answer, wide: true };
+                    let constant_wait = ValueWait { address: addr(3), comparison: 3, reference: constant, wide: true };
+                    let external_wait = ValueWait { address: addr(6), comparison: 3, reference: answer, wide: true };
+                    assert!(!query_wait.met() && !constant_wait.met() && !external_wait.met());
+                    assert!(crate::host::will_meet(host, &constant_wait));
+                    assert!(!crate::host::will_meet(host, &query_wait));
+                    assert!(!crate::host::will_meet(host, &external_wait));
+                    known += 1;
+                    unknown += 2;
+                    wait_for(list, addr(2), 3, answer, true);
+                    let state = unsafe { &*list.cast::<List>() };
+                    assert_eq!(state.earlier.len(), 1);
+                    assert_eq!(state.gate.len(), 1);
+                    cuts += state.earlier.len();
+                    let first = &state.earlier[0].host;
+                    let second = state.host.as_ref().expect("continuation host");
+                    assert!(!query_wait.met());
+                    assert!(crate::host::will_meet(first, &constant_wait));
+                    assert!(!crate::host::will_meet(first, &query_wait));
+                    if crate::host::joinable(std::iter::once(first), &[second]) { can_join += 1; }
+                    record_ns += started.elapsed().as_nanos();
+                    let started = Instant::now();
+                    gpu.execute(&[first]);
+                    // Mandatory host observation: never bypass this case.
+                    assert!(query_wait.met() && constant_wait.met());
+                    assert_eq!([read(0),read(1),read(2),read(3)], [0,0,answer,constant]);
+                    assert!((4..8).all(|i| read(i)==sentinel));
+                    host_observations += 1;
+                    defer_write(list, addr(4), Written::Value(read(2) ^ constant), 8);
+                    assert_eq!(close(list), S_OK);
+                    gpu.execute(&[second]);
+                    assert_eq!(read(4), answer ^ constant);
+                    assert!((5..8).all(|i| read(i)==sentinel));
+                    settle_ns += started.elapsed().as_nanos();
+                    assert_eq!(release(list), 0);
+                }
+                println!("BATCH17_QUERY_CENSUS variant={variant} rounds={rounds} cuts={cuts} known={known} unknown={unknown} joinable={can_join} mandatory_host={host_observations} record_ns={record_ns} settle_ns={settle_ns}");
+            }
+        }
+        assert_eq!(release(buffer), 0);
+        assert_eq!(release(heap), 0);
+    }
+
     /// An offset near `u64::MAX` must not overflow and write outside the
     /// query destination buffer.
     #[test]
