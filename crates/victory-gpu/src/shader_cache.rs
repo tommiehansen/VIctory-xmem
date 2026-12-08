@@ -171,6 +171,7 @@ fn build() -> [u8; 32] {
             "VICTORY_GLASS_DITHER_OFF",
             "VICTORY_GLASS_DIRT_OPACITY",
             "VICTORY_KILL_CONTINUE",
+            "VICTORY_RECORD_RESOLVED",
         ] {
             if let Some(value) = std::env::var_os(name) {
                 bytes.extend_from_slice(name.as_bytes());

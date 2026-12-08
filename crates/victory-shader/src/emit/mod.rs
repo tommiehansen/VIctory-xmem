@@ -148,11 +148,11 @@ pub use shader::{
     RECORDS_SHAPES, RECORDS_SPACE,
     ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
-    USER_MEMORY_CARD, USER_QUAD_MASK, USER_RECORDS,
+    USER_MEMORY_CARD, USER_QUAD_MASK, USER_RECORDS, USER_RESOLVED_RECORD,
     USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
     VIEW_STRIDE_BITS, raw_views, record_place_offsets, record_places, record_twins, records,
-    record_range_words, records_carry_places, records_carry_ranges, records_copy, set_raw_views,
+    record_range_words, records_carry_places, records_carry_ranges, records_copy, records_resolved, set_raw_views,
     set_record_twins, set_records, set_records_copy, set_view_heap_limit, view_heap_limit,
 };
 

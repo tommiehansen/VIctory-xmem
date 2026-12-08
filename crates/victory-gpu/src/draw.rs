@@ -1459,6 +1459,15 @@ impl State {
         };
     }
 
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn test_resolved_words(&self, p: &HostPipeline) -> Vec<u32> {
+        p.stages.iter().flat_map(|stage| {
+            stage.translated().host.user_data.iter()
+                .filter(|u| u.root == RootType::Other(victory_shader::emit::USER_RESOLVED_RECORD))
+                .map(|u| self.user[u.index as usize])
+        }).collect()
+    }
+
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
         self.rebound(
             OTHERS,
@@ -2390,7 +2399,15 @@ impl State {
             let t = stage.translated();
             STORES.set(t.stores);
             WRITE_PAGES.set(stage.page_param.is_some());
-            let made = self.record_tables(list, canon, &t.tables, compute);
+            let mut requests: Few<(u8,u32),4> = Few::default();
+            if compute && victory_shader::emit::records_resolved() {
+                for u in &t.host.user_data {
+                    if u.root == RootType::Other(victory_shader::emit::USER_RESOLVED_RECORD) {
+                        requests.push((u.slot,u.dword));
+                    }
+                }
+            }
+            let (made, resolved) = self.record_tables(list, canon, &t.tables, compute, &requests);
             WRITE_PAGES.set(false);
             #[cfg(feature = "diagnostics")]
             {
@@ -2490,7 +2507,9 @@ impl State {
                     if let RootType::Other(kind) = u.root {
                         use victory_shader::emit::USER_ROOT_ADDRESS;
                         values[u.index as usize] =
-                            if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
+                            if kind == victory_shader::emit::USER_RESOLVED_RECORD {
+                                resolved.iter().find(|&&(slot,dword,_)| slot == u.slot && dword == u.dword).map_or(0, |v| v.2)
+                            } else if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
                                 let slot_bit = if u.slot < 64 { 1u64 << u.slot } else { 0 };
                                 let check_want = slot_bit == 0 || root_wanted & slot_bit == 0;
                                 root_wanted |= slot_bit;
@@ -3010,10 +3029,12 @@ impl State {
         c: &'static crate::records::Canon,
         plan: &TablePlan,
         compute: bool,
-    ) -> Few<(u8, u32), 16> {
+        requests: &[(u8,u32)],
+    ) -> (Few<(u8, u32), 16>, Few<(u8,u32,u32),4>) {
         const REACH: u64 = 0xE000_0000;
         let space = u64::from(victory_shader::emit::RECORDS_SPACE);
         let mut made = Few::default();
+        let mut resolved = Few::default();
         for group in &plan.groups {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot))
             else {
@@ -3026,6 +3047,10 @@ impl State {
                 continue;
             }
             if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
+                if let Some(copy) = self.try_resolved_table(list,c,group,table,compute,requests,&mut resolved) {
+                    made.push((group.slot,copy));
+                    continue;
+                }
                 if let Some(copy) = self.beside(list, table, group.max_dword / 8 + 1, &[]) {
                     made.push((
                         group.slot,
@@ -3045,13 +3070,15 @@ impl State {
                 if self.heap_of(table).is_some_and(|h| {
                     h.index(table)
                         .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
-                }) && let Some(copy) = self.beside(list, table, n, &[])
-                {
-                    made.push((
-                        group.slot,
-                        self.scan(list, c, group, table, copy, true, compute),
-                    ));
-                    continue;
+                }) {
+                    if let Some(copy) = self.try_resolved_table(list,c,group,table,compute,requests,&mut resolved) {
+                        made.push((group.slot,copy));
+                        continue;
+                    }
+                    if let Some(copy) = self.beside(list, table, n, &[]) {
+                        made.push((group.slot,self.scan(list,c,group,table,copy,true,compute)));
+                        continue;
+                    }
                 }
                 once!(
                     table = format_args!("{table:#x}"),
@@ -3071,7 +3098,52 @@ impl State {
                 self.scan(list, c, group, table, direct as u32, false, compute),
             ));
         }
-        made
+        (made,resolved)
+    }
+
+    // Only whole copied read-only groups. Never resolve a live/direct or UAV table.
+    fn try_resolved_table(
+        &mut self, list: &HostList, c: &'static crate::records::Canon, group: &TableGroup,
+        table: u64, compute: bool, requests: &[(u8,u32)], resolved: &mut Few<(u8,u32,u32),4>,
+    ) -> Option<u32> {
+        if requests.is_empty() || !compute || table % 32 != 0 || !group.indexed.is_empty()
+            || !group.uavs.is_empty() || group.entries.is_empty() { return None; }
+        let n = group.max_dword / 8 + 1;
+        if n > 64 { return None; }
+        if !group.entries.iter().all(|u| u.kind == ResourceType::Srv && u.dwords == 8
+            && u.table_offset_dwords % 8 == 0 && requests.contains(&(group.slot,u.table_offset_dwords))) {
+            return None;
+        }
+        let carried = victory_shader::emit::records_carry_places() != 0;
+        let mut captures: Few<(u32,[u32;8]),4> = Few::default();
+        for &(slot,dword) in requests {
+            if slot != group.slot { continue; }
+            if dword % 8 != 0 || dword / 8 >= n || !group.entries.iter().any(|u|u.table_offset_dwords==dword) { return None; }
+            let words = unsafe { ((table + u64::from(dword)*4) as *const [u32;8]).read_volatile() };
+            crate::records::snapshot_record_key(&words,carried)?;
+            captures.push((dword,words));
+        }
+        if captures.is_empty() { return None; }
+        let to = list.resolved_table(n as usize*32)?;
+        unsafe { crate::records::copy_slots(table as usize,to,n as usize*32); }
+        let offset = (to as u64 - u64::from(victory_shader::emit::RECORDS_SPACE)) as u32;
+        let tested = TESTED_DEPTH.get();
+        let key = (table,std::ptr::from_ref(group) as usize,STORES.get(),tested.0);
+        // Readiness must correspond to this exact recording, not an earlier copy.
+        self.scanned.remove(&key);
+        let scanned = self.scan(list,c,group,table,offset,true,compute);
+        if scanned != offset { return Some(scanned); }
+        for &(dword,words) in captures.iter() {
+            let at = u64::from(dword)*4;
+            let source = unsafe { ((table+at) as *const [u32;8]).read_volatile() };
+            let snapshot = unsafe { ((to as u64+at) as *const [u32;8]).read_volatile() };
+            if source != words || snapshot != words { continue; }
+            let Some(record) = crate::records::snapshot_record_key(&words,carried) else { continue; };
+            if !self.ready.get(&record).is_some_and(|v|v.0==list.epoch() && v.1==tested.0) { continue; }
+            let slot = list.resolved_record(c,record);
+            if slot != 0 { resolved.push((group.slot,dword,slot)); }
+        }
+        Some(offset)
     }
 
     #[allow(clippy::too_many_arguments)]

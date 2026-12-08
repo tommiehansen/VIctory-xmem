@@ -187,6 +187,36 @@ fn key_of(i: u32, generation: u32) -> u64 {
     u64::from(generation) << 32 | u64::from(i)
 }
 
+/// Only complete texture records with an intact generation can be pinned.
+pub(crate) fn snapshot_record_key(words: &[u32; 8], carried: bool) -> Option<u64> {
+    if words[0] != VIEW_TAG || words[3] & BUFFER != 0 || words[2] == 0 || words[2] >> 30 != 0 {
+        return None;
+    }
+    if carried && words[4..6] != victory_shader::emit::record_place_offsets(words[1], words[2]) {
+        return None;
+    }
+    Some(key_of(words[1], words[2]))
+}
+
+pub(crate) struct ResolvedRecord {
+    canon: &'static Canon,
+    pub(crate) slot: u32,
+}
+
+impl Drop for ResolvedRecord {
+    fn drop(&mut self) { self.canon.release(self.slot); }
+}
+
+impl Canon {
+    pub(crate) fn lease_record(&'static self, key: u64) -> Option<ResolvedRecord> {
+        let slot = places()?.find(&self.keys, key);
+        if slot == 0 || !self.hold(slot, key) { return None; }
+        let lease = ResolvedRecord { canon: self, slot };
+        if self.host.quick_key(slot) != key { return None; }
+        Some(lease)
+    }
+}
+
 fn read(handle: u64) -> [u32; 4] {
     crate::descriptor::read_head(handle)
 }
@@ -652,8 +682,19 @@ impl Canon {
                     continue;
                 }
                 if let Some(view) = crate::descriptor::view_of(key as u32, (key >> 32) as u32) {
+                    let exclusive = victory_shader::emit::records_resolved();
+                    if exclusive {
+                        if self.refs[slot as usize].compare_exchange(0, BUSY, AcqRel, Acquire).is_err() {
+                            continue;
+                        }
+                        if self.keys[slot as usize].load(Acquire) != key || aged(slot) < rest {
+                            self.unclaim(slot);
+                            continue;
+                        }
+                    }
                     self.host.rest(slot);
                     STATS[RESTED].fetch_add(1, Relaxed);
+                    if exclusive { self.unclaim(slot); }
                     if self.refs[slot as usize].load(Acquire) != 0 || aged(slot) < rest {
                         self.host.mirror(
                             slot,
@@ -1162,6 +1203,81 @@ pub(crate) fn heap_gone(start: u64) {
 struct Side {
     at: usize,
     next: AtomicUsize,
+}
+
+// Separate lifetime-owned snapshots; neither existing ring loses capacity.
+const RESOLVED_SIDE: usize = 16 << 20;
+struct ResolvedSide {
+    at: usize,
+    free: Mutex<Vec<(usize, usize)>>,
+}
+fn take_resolved_range(free: &mut Vec<(usize, usize)>, bytes: usize) -> Option<usize> {
+    let i = free.iter().position(|&(_, len)| len >= bytes)?;
+    let (at, len) = free[i];
+    if len == bytes { free.remove(i); } else { free[i] = (at + bytes, len - bytes); }
+    Some(at)
+}
+fn return_resolved_range(free: &mut Vec<(usize, usize)>, at: usize, bytes: usize) {
+    let i = free.partition_point(|&(start, _)| start < at);
+    free.insert(i, (at, bytes));
+    let i = if i > 0 && free[i-1].0 + free[i-1].1 == at {
+        free[i-1].1 += bytes;
+        free.remove(i);
+        i-1
+    } else { i };
+    if i+1 < free.len() && free[i].0 + free[i].1 == free[i+1].0 {
+        free[i].1 += free[i+1].1;
+        free.remove(i+1);
+    }
+}
+pub(crate) struct SnapshotAside { side: &'static ResolvedSide, offset: usize, bytes: usize }
+impl SnapshotAside {
+    pub(crate) fn address(&self) -> usize { self.side.at + self.offset }
+}
+impl Drop for SnapshotAside {
+    fn drop(&mut self) {
+        let mut free = self.side.free.lock().unwrap_or_else(|e| e.into_inner());
+        return_resolved_range(&mut free, self.offset, self.bytes);
+    }
+}
+pub(crate) fn snapshot_aside(bytes: usize) -> Option<SnapshotAside> {
+    let bytes = bytes.checked_add(31)? & !31;
+    if bytes == 0 || bytes > 2048 { return None; }
+    static SNAPSHOT: OnceLock<Option<ResolvedSide>> = OnceLock::new();
+    let side = SNAPSHOT.get_or_init(|| {
+        let at = crate::um::own(RESOLVED_SIDE, false)?;
+        let base = victory_shader::emit::RECORDS_SPACE as usize;
+        u32::try_from(at.checked_add(RESOLVED_SIDE)?.checked_sub(base)?).ok()?;
+        crate::um::mirror_at(at as u64, RESOLVED_SIDE as u64)?;
+        Some(ResolvedSide { at, free: Mutex::new(vec![(0, RESOLVED_SIDE)]) })
+    }).as_ref()?;
+    let offset = take_resolved_range(&mut side.free.lock().unwrap_or_else(|e| e.into_inner()), bytes)?;
+    Some(SnapshotAside { side, offset, bytes })
+}
+
+#[test]
+fn resolved_snapshot_ranges_exact() {
+    let mut free = vec![(0, 256)];
+    let a = take_resolved_range(&mut free, 96).unwrap();
+    let b = take_resolved_range(&mut free, 128).unwrap();
+    assert_eq!((a,b),(0,96));
+    assert_eq!(take_resolved_range(&mut free,64),None);
+    return_resolved_range(&mut free,a,96);
+    let c = take_resolved_range(&mut free,64).unwrap();
+    assert_eq!(c,0);
+    return_resolved_range(&mut free,b,128);
+    return_resolved_range(&mut free,c,64);
+    assert_eq!(free,vec![(0,256)]);
+}
+#[test]
+fn resolved_snapshot_key_exact() {
+    let places = victory_shader::emit::record_place_offsets(7,9);
+    let mut words = [VIEW_TAG,7,9,0,places[0],places[1],0,0];
+    assert_eq!(snapshot_record_key(&words,true),Some(key_of(7,9)));
+    words[4] ^= 1;
+    assert_eq!(snapshot_record_key(&words,true),None);
+    words[3] = BUFFER;
+    assert_eq!(snapshot_record_key(&words,false),None);
 }
 
 fn side() -> Option<&'static Side> {

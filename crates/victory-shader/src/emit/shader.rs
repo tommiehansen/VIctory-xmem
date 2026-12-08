@@ -120,12 +120,12 @@ pub const USER_QUAD_MASK: u32 = 0x10B;
 /// Candidate root word; zero selects ordinary descriptor lookup.
 pub const USER_RESOLVED_RECORD: u32 = 0x10C;
 
-// Staged diagnostic only until the production binder and leases are qualified.
+/// Opt-in bind-time texture record resolution.
 pub fn records_resolved() -> bool {
     #[cfg(test)]
-    { return RESOLVED_RECORDS_HERE.get().unwrap_or(false); }
-    #[cfg(not(test))]
-    { false }
+    if let Some(on) = RESOLVED_RECORDS_HERE.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var("VICTORY_RECORD_RESOLVED").ok().is_some_and(|v| v.trim() == "1"))
 }
 /// The DXIL operation of ours the node test is written as on such a host:
 /// a descriptor (four dwords), a 64-bit node pointer (two), the ray's

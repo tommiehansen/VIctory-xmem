@@ -5743,6 +5743,9 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    #[cfg(all(windows, feature = "diagnostics"))]
+    mod resolved_records_test { use super::*; include!("resource/resolved_records_test.rs"); }
+
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {
         // DXGI_FORMAT values: 60 R8_TYPELESS, 61 R8_UNORM, 62 R8_UINT,
