@@ -44,4 +44,5 @@
 //! descriptor, `box32` 2-node tail bounds check, `[+Inf, 0, 0, 0]` hardware
 //! triangle-miss normalization (`card_result`), pre-encoded biased BVH64 base
 //! (`bvh64_base_words`), pointer-unit `card_pointer`, and absolute `card_contains`.
-pub const FORK_TRANSLATOR_REVISION: u32 = 5;
+//! 7: isolated historical #749 shader lowering.
+pub const FORK_TRANSLATOR_REVISION: u32 = 7;
