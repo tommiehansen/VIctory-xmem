@@ -115,14 +115,21 @@ pub(super) fn run(shader: &HostShader, views: &[View]) -> Vec<(&'static str, Vec
     let _one = super::valu_tests::ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let physical = std::env::var("VICTORY_REQUIRE_PHYSICAL_WAVE32").as_deref() == Ok("1");
     for (label, warp) in [("hardware", false), ("warp", true)] {
+        if physical && warp { continue; }
         let host = match Host::new(warp) {
             Ok(host) => host,
             Err(e) => {
+                assert!(!physical, "physical wave32 device required: {e}");
                 eprintln!("no SM 6.6 {label} device ({e}); skipped");
                 continue;
             }
         };
+        if physical {
+            assert!(host.runs_wave32(), "physical adapter must support wave32");
+            println!("PHYSICAL_WAVE32 {}", host.adapter_name().expect("adapter name"));
+        }
         let (root, pso) = match host.compute_pipeline(shader) {
             Ok(p) => p,
             Err(e) => panic!("{label}: compute_pipeline failed: {e}"),
@@ -412,10 +419,17 @@ fn immediate_sampler_chosen_by_control_flow() {
         let _one = super::valu_tests::ONE_AT_A_TIME
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let physical = std::env::var("VICTORY_REQUIRE_PHYSICAL_WAVE32").as_deref() == Ok("1");
         for (label, warp) in [("hardware", false), ("warp", true)] {
+            if physical && warp { continue; }
             let Ok(host) = Host::new(warp) else {
+                assert!(!physical, "physical wave32 device required");
                 continue;
             };
+            if physical {
+                assert!(host.runs_wave32(), "physical adapter must support wave32");
+                println!("PHYSICAL_WAVE32 {case_name} {}", host.adapter_name().expect("adapter name"));
+            }
             let (root, pso) = host
                 .compute_pipeline(&shader)
                 .unwrap_or_else(|e| panic!("{case_name}/{label}: compute_pipeline failed: {e}"));
