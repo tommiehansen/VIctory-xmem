@@ -3131,3 +3131,35 @@ mod batch11_barrier_lifetime {
         drop(recorded);
     }
 }
+
+#[cfg(all(test,windows))]
+#[test]
+fn batch11_barrier_twin_retention_exact() {
+    let host=crate::host::host().expect("D3D12 host");
+    // Ordinary depth/UAV twin, not an RT resource.
+    let depth=crate::resource::dr20_test_barrier_texture(40,6);
+    let colour=crate::resource::twin(depth).expect("ordinary depth twin").colour.clone();
+    let weak=std::sync::Arc::downgrade(&colour);
+    let before=std::sync::Arc::strong_count(&colour);
+    let mut recorded=boxed(0,std::ptr::null(),false);
+    let this:This=std::ptr::from_mut(&mut *recorded).cast();
+    assert_eq!(barrier(this,1,&UAV_BARRIER),0);
+    assert_eq!(std::sync::Arc::strong_count(&colour),before,"global UAV must not retain any texture");
+    let b=Barrier{kind:2,flags:0,first:depth,second:0,last:0};
+    for _ in 0..64 {
+        assert_eq!(barrier(this,1,&b),0);
+    }
+    assert_eq!(std::sync::Arc::strong_count(&colour),before+1,"one exact twin owner per recording");
+    close(this);
+    drop(colour);
+    assert_eq!(crate::object::slot::<extern "system" fn(This)->u32>(depth,0x10)(depth),0);
+    let unrelated=host.new_list().unwrap();
+    unrelated.close();
+    for _ in 0..132 {host.execute(&[&unrelated]);}
+    assert!(weak.upgrade().is_some(),"twin backing must survive title release and retirement lag");
+    host.execute(&[host_list(this).unwrap()]);
+    assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
+    host_list(this).unwrap().reset();
+    assert!(weak.upgrade().is_none(),"reset must release the exact retained twin owner");
+    println!("BATCH11_TWIN_OWNER exact repeated=64 retained=1 global=0 after_lag=true after_reset=false");
+}
