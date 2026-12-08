@@ -286,6 +286,34 @@ fn resolve_ranges(writes: &[Single]) -> Vec<(usize, usize, usize, usize)> {
     map.into_iter().map(|(a, (b, source, offset))| (a, b, source, offset)).collect()
 }
 
+// Only one authoritative dirty range. Preserve the upstream scatter
+// fallback for all other shapes and any failed proof/allocation. This
+// is the same CPU-side source contract as send::take, not a new
+// guest-address read or GPU-owned byte write.
+pub(in crate::host) fn snapshot_shadow(
+    host: &Host, dirty: &[(Arc<Shadow>, Vec<(usize, usize)>)],
+) -> Option<Batch> {
+    if !crate::semantic_title::native_enabled() { return None; }
+    let [(shadow, ranges)] = dirty else { return None; };
+    let [(at, end)] = ranges.as_slice() else { return None; };
+    let len = end.checked_sub(*at)?;
+    // Bound a single staged upload to the already qualified direct path.
+    if len == 0 || len > 256 << 10 || !shadow.native_upload_range(*at, *end) {
+        return None;
+    }
+    let began = crate::clock::Instant::now();
+    let mut arena = Arena::new(host, len)?;
+    // SAFETY: identical source and submitting-thread ownership contract
+    // as send::take: the dirty range lies inside the CPU-side mapping,
+    // refreshed before card_before under the submission lock.
+    let bytes = unsafe { std::slice::from_raw_parts(shadow.card_data().add(*at), len) };
+    let capture = arena.capture(bytes)?;
+    let single = Single::new(capture, shadow.buffer.clone(), shadow.width() as usize, &[], *at, false)?;
+    arena.finish();
+    STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    Some(Batch(BatchData::One(single)))
+}
+
 impl Batch {
     pub(in crate::host) fn destination(&self) -> &ID3D12Resource {
         match &self.0 {
