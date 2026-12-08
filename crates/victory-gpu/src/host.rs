@@ -11081,7 +11081,8 @@ mod batch {
 
 #[inline]
 fn valid_sync_completion(completed: u64, target: u64) -> bool {
-    completed >= target && completed != u64::MAX
+    // One unsigned range comparison excludes both incomplete and removed fences.
+    completed.wrapping_sub(target) < u64::MAX - target
 }
 
 impl Host {
