@@ -4716,7 +4716,7 @@ impl Host {
     /// is nothing to do.
     fn card_before(&self, native: Option<send::native_event::Batch>) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
-        let dirty = crate::shadow::card_dirty();
+        let mut dirty = crate::shadow::card_dirty();
         gathering.end();
         if dirty.is_empty() && native.is_none() {
             return None;
@@ -4731,7 +4731,7 @@ impl Host {
         // Use the canonical dirty shadow itself. No native title resource
         // is exposed and no authoritative dirty bytes are discarded.
         let title_upload = if native.is_none() {
-            send::native_event::snapshot_shadow(self, &dirty)
+            send::native_event::snapshot_shadow(self, &mut dirty)
         } else { None };
         let title_native = title_upload.is_some();
         let native = native.or(title_upload);
@@ -4785,7 +4785,8 @@ impl Host {
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                     }
                     #[cfg(feature = "diagnostics")]
-                    traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
+                    traffic::moved(traffic::UP, shadow.span(), native.as_ref()
+                        .and_then(send::native_event::Batch::title_ranges).unwrap_or(ranges).iter().copied());
                 }
                 list.Close()?;
                 self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -11640,7 +11641,7 @@ fn dr15_title_native_replay_exact(){
         }
         if frame>=WARM{
             let used=events::native_sends()-before_native;
-            assert_eq!(used,if kind==1||kind==2 {1}else{0},"native activation frame={frame}");
+            assert_eq!(used,if kind!=0 {1}else{0},"native activation frame={frame}");
             activations[kind]+=used as usize;
             let m=&mut metrics[kind];
             m[0]+=1;m[1]+=announce_ns;m[2]+=prep_us;m[3]+=wall_ns;m[4]+=bytes;m[5]+=runs;
@@ -11661,8 +11662,8 @@ fn dr15_title_native_replay_exact(){
         let p95=sample[(sample.len()*95).div_ceil(100)-1];
         println!("DR15_REPLAY mode=semantic scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} raw_announce_ns={} announce_calls={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12]);
     }
-    assert_eq!(activations,[0,256,256,0]);
-    println!("DR15_TITLE_NATIVE_REPLAY_EXACT sparse=256 dense=256 clean_fallback=256 burst_fallback=256");
+    assert_eq!(activations,[0,256,256,256]);
+    println!("DR15_TITLE_NATIVE_REPLAY_EXACT sparse=256 dense=256 clean_fallback=256 burst=256");
     println!("DR15_REPLAY_EXACT mode=semantic frames={frames} warmup={WARM} bytes={n}");
 }
 
