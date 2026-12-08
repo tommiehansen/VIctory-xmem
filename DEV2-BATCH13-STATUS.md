@@ -36,3 +36,6 @@ ALG-S5 counted-loop screen test-only [423c9264](https://github.com/tommiehansen/
 
 ## #724 common-base continuation
 Dev shared #866 production pin 3ac9bebb3a3ac08cfbc65720f7b5aee22599e026 verified exactly one scoped host/place.rs delta on current main. Original guest-admission fixture changes were reapplied byte-for-byte atop this exact production pin, preserving barrier code and only adding the original cfg(test) counters and test. New fixture [9d377704](https://github.com/tommiehansen/VIctory-xmem/commit/9d3777045aa730ab42870c0e531582d7d7fe8cb5). Windows producer [48164535452](https://github.com/tommiehansen/VIctory-xmem/actions/runs/48164535452) in_progress; prior 8 WARP nonplaced checks preserved. Physical admission remains contingent on Dev common-base physical PASS and verified artifact, and tests still do not prove direct GPU-written source/replay eligibility or performance. #601 pending. No new shipping code or upstream publication.
+
+## Lead — cad7816b P0
+#893 has a fresh merge conflict after Foundation integration. Reconcile against current main immediately, preserving fixed_target correction, RayQuery and shader modes; qualify exact source and hand to PR. Continue S5 eligibility census after P0; no transformation without final-only observation proof. #724 awaits qualified common #866; #601 requires exact activation. No stale-base promotion.
