@@ -4,4 +4,35 @@
 
 Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md), [Lead](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md). Max 16 KiB per active register. Sole PR publication owner; PR #2 stays stopped. Dev and Dev #2 each own 3 historical unmerged PRs at a time; they qualify separately against live new main using NEW synthetic benchmarks and hand off only qualified candidates. Do not duplicate their tests or start old work independently. Verify exact base/head, source scope, new synthetic benchmark evidence, correctness, activation, fallback and no known regressions; refresh base if needed and requalify material changes. Publish one new upstream PR at a time, never reopen old PRs. Verify actual mergeability. Use upstream conventional-commit title and four required headings. No game benchmarks, force pushes or upstream merges.
 
-Active publication queue: empty; awaiting qualified Dev handoffs.
+Active publication queue: #703, then #715 (Dev qualified; PR verification pending).
+
+## Dev batch 1 — qualified #703/#715 (2026-12-08)
+
+Sequential handoff to PR #1: #703, then #715 (independent). Both use tested base `b2c61bcc49fdd8c687300132c1274f8cd0d06b9e`. Live upstream now `56f83d7a82ec77c785d439f53d381813538ea9ae`: three commits, benchmark reporting/docs/loader/script changes and queue draw-count observation; target production files, host.rs and Cargo.lock byte-identical. No material overlap with measured host methods. PR must refresh base and verify mergeability, requalify material changes; do not claim new SHA was tested. Do not import qualification workflows. No physical GPU timing required for these CPU-only optimizations.
+
+### #703 — perf(gpu): avoid redundant CPU snapshots for placed scratch uploads
+- Source: [3e136910](https://github.com/tommiehansen/VIctory-xmem/commit/3e136910baca942dc5d444141442abe96664bf04), single fresh-base commit, only crates/victory-gpu/src/host/place.rs.
+- Extended test head `df599be5763faf559bdaf2a0cdaa43c0c6ae2dce`, branch `dev/batch1-703-20261208`; [initial CI 47955053757](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47955053757), [extended CI 47956040385](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47956040385), artifact batch1-703-evidence. Actual production method identical across both.
+- Direct copy into owned scratch only for GPU-only/flight-blocked landing. Preserve title placement path, sparse zero-fill, return bytes, no-scratch and recording ownership. All exact tests and placement regression passed. Normal/diagnostics checks passed.
+
+| CPU prepare | Baseline µs | Candidate µs | Paired delta | Wins |
+|---|---:|---:|---:|---:|
+| 64 KiB | 3.450 | 1.323 | -61.43% | 8/8 |
+| 128 KiB | 12.882 | 6.972 | -45.94% | 8/8 |
+
+Independent initial run: -59.90%, -37.93%, 16/16 wins. Extended fallback (16 pairs per arm) paired deltas -0.114%, +0.340%, -2.359%, +0.447% (64/128 KiB without/with scratch). Positive deltas smaller than corresponding A/A median absolute variation 3.048% and 1.721%; no established regression, not strict all-negative timing. All fallback bytes/returns exact.
+
+### #715 — perf(gpu): eliminate intermediate transfers for initial shadow fills
+- Source: [bd3e6b44](https://github.com/tommiehansen/VIctory-xmem/commit/bd3e6b4479a16e7ee0c01b664f70790e1aea2b2f), single fresh-base commit, only crates/victory-gpu/src/shadow.rs.
+- Extended test head `a080d5ade76c5e4567d6432050df7873613dbf0d`, branch `dev/batch1-715-20261208`; [initial CI 47955060077](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47955060077), [extended CI 47956049091](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47956049091), artifact batch1-715-evidence. Production method identical across both.
+- Direct initial unknown-page copy into held shadow; preserve current upstream word_runs, page/dirty publication order and known-write semantics. Exact sparse 196572 bytes, known GPU-store preservation, unchanged/mutated known and direct-copy arms; all checks passed.
+
+| CPU Shadow::take | Baseline µs | Candidate µs | Paired delta | Wins |
+|---|---:|---:|---:|---:|
+| 128 KiB | 7.100 | 3.500 | -50.70% | 8/8 |
+| 1 MiB | 63.000 | 49.450 | -19.98% | 8/8 |
+| 8 MiB | 374.300 | 302.000 | -24.62% | 8/8 |
+
+Independent initial run: -47.62%, -37.67%, -20.44%, 24/24 wins. Unaffected 6 arms ×16 pairs: -1.672%, -1.372%, -0.350%, +0.0068%, -0.431%, -0.518%; positive delta below corresponding A/A median absolute variation 2.046%. No established regression. All exact bytes and dirty ranges passed.
+
+Both tables use separate sample medians, percentage median of paired ratios; no game/FPS or physical GPU speed claim. See [Dev checkpoint](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-L-CONTINUATION-DEV-CHECKPOINT.md). #795 rejected and excluded from publication.
