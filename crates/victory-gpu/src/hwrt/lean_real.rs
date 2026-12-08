@@ -180,6 +180,25 @@ mod tests {
         assert_eq!(r.snapshot(),oracle);
     }
     #[test]
+    fn unaligned_count_tracks_unique_live_keys() {
+        let mut r = LeanReal::default();
+        for key in [0, 1, 257, 512, u64::MAX] {
+            assert!(r.insert(key));
+            assert!(!r.insert(key));
+        }
+        assert_eq!(r.unaligned, 3);
+        assert!(r.remove(&1));
+        assert!(!r.remove(&1));
+        assert_eq!(r.unaligned, 2);
+        assert_eq!(r.forget(256, 512), 1);
+        assert_eq!(r.unaligned, 1);
+        assert!(r.remove(&u64::MAX));
+        assert_eq!(r.unaligned, 0);
+        assert_eq!(r.forget(0, 513), 2);
+        assert!(r.is_empty());
+    }
+
+    #[test]
     #[ignore = "paired native timing of the actual lean ownership registry"]
     fn lean_real_lifetime_paired_bench() {
         use std::{hint::black_box, time::Instant};
