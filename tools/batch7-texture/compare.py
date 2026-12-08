@@ -27,17 +27,17 @@ def run(arm):
     return {m:st.median(n for n,s in v) for m,v in rows.items()}
 gates={m:[] for m in range(5)}
 aa={m:[] for m in gates}
-for b in range(24):
-    rows={}
+for b in range(32):
+    a={}
     for arm in (['base','candidate','candidate','base'] if b%2==0 else ['candidate','base','base','candidate']):
-        rows.setdefault(arm,[]).append(run(arm))
+        a.setdefault(arm,[]).append(run(arm))
     for m in gates:
-        x,z=[v[m] for v in rows['base']]
-        y,w=[v[m] for v in rows['candidate']]
+        x,z=[v[m] for v in a['base']]
+        y,w=[v[m] for v in a['candidate']]
         d=((y+w)/(x+z)-1)*100
         gates[m].append(d)
         aa[m].append(abs((z/x-1)*100))
-        print(f'BATCH7_TEXTURE_PAIR mode={m} pair={b} base_ns={x},{z} candidate_ns={y},{w} delta={d}',flush=True)
+        print(f'BATCH7_TEXTURE_PAIR mode={m} pair={b} base_ns={(x+z)/2} candidate_ns={(y+w)/2} delta={d}',flush=True)
 g=[st.median(v) for v in gates.values()]
-print('BATCH7_TEXTURE_AA_ABS',[st.median(v) for v in aa.values()],flush=True)
+print('BATCH7_TEXTURE_AA', [st.median(v) for v in aa.values()],flush=True)
 print('BATCH7_TEXTURE_GATES',g,'PASS' if max(g)<=0 and min(g)<=-10 else 'REJECT',flush=True)
