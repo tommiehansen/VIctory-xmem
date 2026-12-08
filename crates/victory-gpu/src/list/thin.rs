@@ -168,10 +168,18 @@ impl Front {
             .unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
-        if split_census() {
+        // A split of at least SPLIT_MIN_CHUNKS queued chunks cannot
+        // begin in the first half of that many original chunks. Track
+        // state there, but do not allocate unusable checkpoint copies.
+        let checkpoint = if self.census_chunks >= SPLIT_MIN_CHUNKS / 2
+            && self.split.is_some() && split_on() {
+            self.split.as_ref().and_then(SplitPlan::checkpoint)
+        } else {
+            None
+        };
+        if self.split.is_some() || split_census() {
             self.census_chunks = self.census_chunks.saturating_add(1);
         }
-        let checkpoint = if split_on() { self.split.as_ref().and_then(SplitPlan::checkpoint) } else { None };
         if self.split.as_mut().is_some_and(|plan| !plan.follow(&words)) {
             self.split = None;
         }
