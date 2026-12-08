@@ -1,9 +1,9 @@
-# Dev — clean restart (2026-12-08)
+# Dev — batch 1 (2026-12-08)
 
-Read [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md) first. Active register maximum 16 KiB (16,384 UTF-8 bytes). Never load historical context automatically. No legacy queue resurrection.
+Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md). Max 16 KiB per active register. Only the three assigned historical PRs; no other old queues. Each is a separate fresh branch from exact live upstream main (observed b2c61bcc49fdd8c687300132c1274f8cd0d06b9e; refresh before branching). Check if implementation already exists or is obsolete before porting. Extract only its scoped beneficial delta; no old ancestry merge. Each PR requires NEW synthetic benchmarks on the new base (baseline/candidate pinned, paired absolute and percent timing, exact production activation/correctness, fallback, unaffected cases and no known regression). Old results are not qualification. Physical RX 9060 XT 16 GB where GPU-sensitive; CPU/compiler tests for CPU-only work. No game tests or FPS extrapolation. Distinct scopes and branches; coordinate overlapping files, no cross-candidate dependencies unless explicitly approved. Three candidates per Dev per batch, individually evaluated; parallel independent work allowed, private CI max one active plus one waiting per owner. Report PASS / REJECT / ALREADY PRESENT / BLOCKED with evidence. Hand off only qualified candidates to sole PR #1 with exact base/head, CI links, benchmark table and source delta; PR verifies and creates NEW upstream PR, never reopens old PR. Dev does not publish. No fourth candidate until Lead assigns next batch; no force pushes or upstream merges.
 
-Status: stopped
-Active queue: empty.
-Active candidate: none.
-Active benchmark evidence: none.
-Pending assignments: none.
+| Old PR | Scope | Historical head | Required new tests | Status |
+|---|---|---|---|---|
+| [#795](https://github.com/lobomfz/VIctory-xmem/pull/795) | Certified depth draw elimination | `a6bba2af604f3a1bc2529982e2c669d923fc9024` | Exact guest activation, pixels/query/statistics/fallback, paired physical GPU timing on supported depth workloads. | assigned |
+| [#703](https://github.com/lobomfz/VIctory-xmem/pull/703) | Direct placed scratch uploads | `60def30d248898f3c98131cbf3533eaa5612836a` | Paired CPU preparation timing, exact sparse bytes/placement, lifetime/fallback. | assigned |
+| [#715](https://github.com/lobomfz/VIctory-xmem/pull/715) | Direct first shadow fills | `f73e2606eea8558c5e7f66bd2b9c5a434454e7a4` | Paired actual Shadow::take timing, sparse/known-write/dirty-range exactness and unchanged-path gates. | assigned |
