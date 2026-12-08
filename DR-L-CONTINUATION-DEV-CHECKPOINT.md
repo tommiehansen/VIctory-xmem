@@ -42,3 +42,6 @@ Current: 3/6 terminal (1 PASS handed off, 1 ALREADY PRESENT, 1 BLOCKED), 2 hoste
 - #720 CI47999786288/job147251838218 exact, technical success but strict REJECT: no read/no producer -51.541787%, read/no producer +1.484890% (A/A abs 2.215733%), no read/producer -27.683883%, read/producer -33.708599%. New source ceb8fb7f5b195545c07c2c3214f5b7a70127a995 const CLEAR specialization removes overwrite admission from ordinary twin use and returns directly for already-current depth clears, preserving earlier-reader needs, pending write and dirty epoch. Independent CI48001276005 active. Do not waive strict gate.
 - #729 CI47999919516 active. #716 hybrid CI47999725765 hosted Windows export succeeded, private admission waits for older requests; no physical results yet. No duplicate queue work.
 - Batch 10 [completed audit](DEV-BATCH10.md): #723/#585/#728 BLOCKED, #408 REJECT, #322/#568 tooling audits complete; Lead register notified. No new development or physical jobs. Batch 9 remains separately assigned.
+
+## Lead ownership update
+#645 correction is assigned to Dev #2 Batch 9 after Dev's completed read-only audit. Dev must not duplicate this source work. #760 and #761 remain separate Lead decisions. Preserve active Batch 8 work.
