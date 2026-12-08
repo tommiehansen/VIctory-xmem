@@ -1,4 +1,4 @@
-//! Partition ownership by address to bound sparse and dense invalidation work.
+//! Partition ownership by address; aligned slots use a compact bitmap.
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::collections::{HashMap, HashSet, hash_map::Entry};
 
@@ -60,10 +60,89 @@ impl Hasher for DirectHash {
 
 const STRIDE: u64 = 256;
 const PAGE_SHIFT: u32 = 16;
-type Set = HashSet<u64, DirectHashBuilder>;
+const PAGE: u64 = 1 << PAGE_SHIFT;
+
+struct Page {
+    aligned: [u64; 4],
+    exceptional: HashSet<u16, DirectHashBuilder>,
+    len: usize,
+}
+
+impl Page {
+    fn new(seed: DirectHashBuilder) -> Self {
+        Self { aligned: [0; 4], exceptional: HashSet::with_hasher(seed), len: 0 }
+    }
+
+    #[inline]
+    fn aligned_bit(off: u16) -> (usize, u64) {
+        let slot = (off >> 8) as usize;
+        (slot >> 6, 1 << (slot & 63))
+    }
+
+    #[inline]
+    fn contains(&self, off: u16) -> bool {
+        if off & 255 == 0 {
+            let (word, bit) = Self::aligned_bit(off);
+            self.aligned[word] & bit != 0
+        } else {
+            self.exceptional.contains(&off)
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, off: u16) -> bool {
+        let added = if off & 255 == 0 {
+            let (word, bit) = Self::aligned_bit(off);
+            let old = self.aligned[word];
+            self.aligned[word] = old | bit;
+            old & bit == 0
+        } else {
+            self.exceptional.insert(off)
+        };
+        self.len += usize::from(added);
+        added
+    }
+
+    #[inline]
+    fn remove(&mut self, off: u16) -> bool {
+        let removed = if off & 255 == 0 {
+            let (word, bit) = Self::aligned_bit(off);
+            let old = self.aligned[word];
+            self.aligned[word] = old & !bit;
+            old & bit != 0
+        } else {
+            self.exceptional.remove(&off)
+        };
+        self.len -= usize::from(removed);
+        removed
+    }
+
+    fn forget(&mut self, lo: u32, hi: u32) -> usize {
+        let first = ((lo + 255) >> 8) as usize;
+        let last = ((hi + 255) >> 8) as usize;
+        let mut removed = 0;
+        if first < last {
+            for word in first / 64..=(last - 1) / 64 {
+                let from = first.saturating_sub(word * 64);
+                let to = (last - word * 64).min(64);
+                let mask = (u64::MAX << from) & (u64::MAX >> (64 - to));
+                removed += (self.aligned[word] & mask).count_ones() as usize;
+                self.aligned[word] &= !mask;
+            }
+        }
+        let before = self.exceptional.len();
+        self.exceptional.retain(|&off| {
+            let off = u32::from(off);
+            off < lo || off >= hi
+        });
+        removed += before - self.exceptional.len();
+        self.len -= removed;
+        removed
+    }
+}
 
 pub(crate) struct LeanReal {
-    pages: HashMap<u64, Set, DirectHashBuilder>,
+    pages: HashMap<u64, Page, DirectHashBuilder>,
     len: usize,
     seed: DirectHashBuilder,
 }
@@ -71,26 +150,22 @@ pub(crate) struct LeanReal {
 impl Default for LeanReal {
     fn default() -> Self {
         let seed = DirectHashBuilder::seeded();
-        Self {
-            pages: HashMap::with_hasher(seed),
-            len: 0,
-            seed,
-        }
+        Self { pages: HashMap::with_hasher(seed), len: 0, seed }
     }
 }
 
 impl LeanReal {
     #[inline]
     pub(crate) fn contains(&self, key: &u64) -> bool {
-        self.pages.get(&(key >> PAGE_SHIFT)).is_some_and(|page| page.contains(key))
+        self.pages.get(&(key >> PAGE_SHIFT)).is_some_and(|page| page.contains(*key as u16))
     }
 
     #[inline]
     pub(crate) fn insert(&mut self, key: u64) -> bool {
         let seed = self.seed;
         let added = self.pages.entry(key >> PAGE_SHIFT)
-            .or_insert_with(|| HashSet::with_hasher(seed))
-            .insert(key);
+            .or_insert_with(|| Page::new(seed))
+            .insert(key as u16);
         self.len += usize::from(added);
         added
     }
@@ -100,8 +175,8 @@ impl LeanReal {
         let Entry::Occupied(mut entry) = self.pages.entry(key >> PAGE_SHIFT) else {
             return false;
         };
-        let removed = entry.get_mut().remove(key);
-        if entry.get().is_empty() {
+        let removed = entry.get_mut().remove(*key as u16);
+        if entry.get().len == 0 {
             entry.remove();
         }
         self.len -= usize::from(removed);
@@ -118,19 +193,17 @@ impl LeanReal {
         }
         let first = lo >> PAGE_SHIFT;
         let last = (hi - 1) >> PAGE_SHIFT;
-        let width = hi - lo;
         let mut removed = 0;
-        let mut prune = |band: u64, page: &mut Set| {
+        let mut prune = |band: u64, page: &mut Page| {
             let begin = band << PAGE_SHIFT;
-            let end = begin | ((1u64 << PAGE_SHIFT) - 1);
-            let before = page.len();
-            if lo <= begin && end < hi {
-                removed += before;
+            let from = lo.saturating_sub(begin).min(PAGE) as u32;
+            let to = hi.saturating_sub(begin).min(PAGE) as u32;
+            if from == 0 && u64::from(to) == PAGE {
+                removed += page.len;
                 return false;
             }
-            page.retain(|v| v.wrapping_sub(lo) >= width);
-            removed += before - page.len();
-            !page.is_empty()
+            removed += page.forget(from, to);
+            page.len != 0
         };
         if last - first + 1 <= self.pages.len() as u64 {
             for band in first..=last {
@@ -154,7 +227,20 @@ impl LeanReal {
 
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> std::collections::BTreeSet<u64> {
-        self.pages.values().flat_map(|page| page.iter().copied()).collect()
+        let mut result = std::collections::BTreeSet::new();
+        for (&band, page) in &self.pages {
+            let base = band << PAGE_SHIFT;
+            for (word, &bits) in page.aligned.iter().enumerate() {
+                let mut bits = bits;
+                while bits != 0 {
+                    let slot = word as u64 * 64 + u64::from(bits.trailing_zeros());
+                    result.insert(base + slot * STRIDE);
+                    bits &= bits - 1;
+                }
+            }
+            result.extend(page.exceptional.iter().map(|&off| base + u64::from(off)));
+        }
+        result
     }
 }
 
@@ -227,6 +313,25 @@ mod tests {
         assert_eq!(r.forget(131072, u64::MAX), 3);
         assert_eq!(r.snapshot(), BTreeSet::from([0, 65535, u64::MAX]));
         assert_eq!(r.len(), 3);
+    }
+
+    #[test]
+    fn bitmap_partial_word_and_page_edges_match_oracle() {
+        let mut r = LeanReal::default();
+        let mut expected = BTreeSet::new();
+        for n in 0..=512u64 {
+            for key in [n * STRIDE, n * STRIDE + 1] {
+                r.insert(key);
+                expected.insert(key);
+            }
+        }
+        for (lo, hi) in [(255, 257), (63 * STRIDE + 1, 65 * STRIDE), (65535, 65537), (0, 131073)] {
+            let before = expected.len();
+            expected.retain(|&key| key < lo || key >= hi);
+            assert_eq!(r.forget(lo, hi), before - expected.len());
+            assert_eq!(r.snapshot(), expected);
+            assert_eq!(r.len(), expected.len());
+        }
     }
 
     #[test]
