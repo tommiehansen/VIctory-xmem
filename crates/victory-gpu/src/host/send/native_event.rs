@@ -133,6 +133,7 @@ pub(in crate::host) struct Batch(BatchData);
 
 enum BatchData {
     One(Single),
+    Ordered(VecDeque<(u64, Single)>, u64),
     Many(Vec<Single>, Vec<(usize, usize, usize, usize)>),
 }
 
@@ -215,6 +216,26 @@ impl Replica {
             STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             return Ok(Some(Batch(BatchData::One(write))));
         }
+        // Full ordered bursts detach the actual event queue. Do not copy
+        // each Single into a second Vec or allocate a second range plan.
+        // Partial historical cuts and overlapping writes retain the
+        // original overlay path. The packing timer still covers all work.
+        if count == self.pending.len() {
+            let mut end = 0;
+            let ordered = self.pending.iter().all(|(_, write)| {
+                let disjoint = write.at >= end;
+                end = write.at + write.capture.len;
+                disjoint
+            });
+            if ordered {
+                let bytes = self.pending_bytes as u64;
+                let writes = std::mem::take(&mut self.pending);
+                self.pending_bytes = 0;
+                self.consumed = cut.revision;
+                STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                return Ok(Some(Batch(BatchData::Ordered(writes, bytes))));
+            }
+        }
         let mut writes = Vec::new();
         writes.try_reserve_exact(count).map_err(|_| ())?;
         for _ in 0..count {
@@ -269,6 +290,7 @@ impl Batch {
     pub(in crate::host) fn destination(&self) -> &ID3D12Resource {
         match &self.0 {
             BatchData::One(write) => &write.destination,
+            BatchData::Ordered(writes, _) => &writes.front().expect("nonempty ordered batch").1.destination,
             BatchData::Many(writes, _) => &writes[0].destination,
         }
     }
@@ -276,6 +298,7 @@ impl Batch {
     pub(in crate::host) fn counts(&self) -> (u64, u64) {
         match &self.0 {
             BatchData::One(write) => (write.capture.len as u64, 1),
+            BatchData::Ordered(writes, bytes) => (*bytes, writes.len() as u64),
             BatchData::Many(_, ranges) => (ranges.iter().map(|(a, b, _, _)| (b - a) as u64).sum(), ranges.len() as u64),
         }
     }
@@ -284,6 +307,9 @@ impl Batch {
     pub(in crate::host) unsafe fn record(&self, list: &ID3D12GraphicsCommandList) {
         match &self.0 {
             BatchData::One(write) => unsafe { write.record(list); },
+            BatchData::Ordered(writes, _) => {
+                for (_, write) in writes { unsafe { write.record(list); } }
+            }
             BatchData::Many(writes, ranges) => {
                 for &(a, b, i, offset) in ranges {
                     let write = &writes[i];
@@ -297,6 +323,9 @@ impl Batch {
     pub(in crate::host) unsafe fn finish(self) {
         match self.0 {
             BatchData::One(write) => unsafe { write.finish(); },
+            BatchData::Ordered(writes, _) => {
+                for (_, write) in writes { unsafe { write.finish(); } }
+            }
             BatchData::Many(writes, _) => {
                 for write in writes { unsafe { write.finish(); } }
             }
@@ -451,6 +480,26 @@ fn dr15_native_cardplan_exact() {
     assert!(!replica.announce(host, 8191, &[1, 2]));
     assert!(replica.prepare(replica.cut()).is_err());
     assert!(!replica.announce(host, 0, &[1]));
+    // A separate replica proves the ordered path really detaches the
+    // existing queue and never aliases the overlap or singleton plans.
+    let mut ordered = Replica::new(host, &[0; 8192]).unwrap();
+    let seed = ordered.prepare(ordered.cut()).unwrap().unwrap();
+    assert!(matches!(&seed.0, BatchData::One(_)));
+    drop(seed);
+    for i in 0..32 { assert!(ordered.announce(host, i * 128, &[i as u8; 64])); }
+    let cut = ordered.cut();
+    let batch = ordered.prepare(cut).unwrap().unwrap();
+    assert!(matches!(&batch.0, BatchData::Ordered(writes, 2048) if writes.len() == 32));
+    assert_eq!(batch.counts(), (2048,32));
+    assert!(ordered.pending.is_empty());
+    drop(batch);
+    assert!(ordered.announce(host, 256, &[0x81;128]));
+    assert!(ordered.announce(host, 320, &[0x82;128]));
+    let batch = ordered.prepare(ordered.cut()).unwrap().unwrap();
+    assert!(matches!(&batch.0, BatchData::Many(..)));
+    assert_eq!(batch.counts(), (192,2));
+    drop(batch);
+    println!("DR15_NATIVE_ORDERED_EXACT runs=32 bytes=2048 overlay=1");
     println!("DR15_NATIVE_CARDPLAN_EXACT historical=1 overlap=1 foreign_cut=1 future_cut=1 stale_cut=1 poison=1 clean=1");
 }
 
