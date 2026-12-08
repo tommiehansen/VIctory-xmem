@@ -87,15 +87,39 @@ pub(super) fn invalidate<K, V, S>(
     mut removed: impl FnMut(u64, &V, Span),
 ) -> usize {
     let before = map.len();
-    map.retain(|key, value| {
-        let va = address(key);
-        if let Some(span) = spans.containing(va) {
-            removed(va, value, span);
-            false
-        } else {
-            true
+    match spans {
+        &Spans::One(span @ (lo, hi)) => {
+            let width = hi.saturating_sub(lo);
+            map.retain(|key, value| {
+                let va = address(key);
+                if va.wrapping_sub(lo) < width {
+                    removed(va, value, span);
+                    false
+                } else {
+                    true
+                }
+            });
         }
-    });
+        Spans::Joined(ranges) => {
+            // Exclude addresses outside the union's bounds before searching its spans.
+            let (lo, width) = ranges.first().zip(ranges.last())
+                .map_or((0, 0), |(first, last)| (first.0, last.1.saturating_sub(first.0)));
+            map.retain(|key, value| {
+                let va = address(key);
+                if va.wrapping_sub(lo) >= width {
+                    return true;
+                }
+                if let Some(span) = ranges.get(ranges.partition_point(|&(_, hi)| hi <= va))
+                    .copied().filter(|&(lo, _)| lo <= va)
+                {
+                    removed(va, value, span);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
     before - map.len()
 }
 
@@ -155,7 +179,7 @@ fn shards_in(mut mask: u64) -> impl Iterator<Item = usize> {
 }
 
 struct Shard<K, V> {
-    map: HashMap<K, V>,
+    map: DirectMap<K, V>,
     /// Conservative inclusive address bounds. Deletion need not shrink
     /// them; they are reset when the shard gets its next first entry.
     first: u64,
@@ -165,7 +189,7 @@ struct Shard<K, V> {
 impl<K: AddressKey, V> Shard<K, V> {
     fn new() -> Self {
         Self {
-            map: HashMap::new(),
+            map: DirectMap::default(),
             first: 0,
             last: 0,
         }
@@ -213,8 +237,8 @@ impl<K: AddressKey, V> Shard<K, V> {
 pub(super) struct AddressMap<K, V>(Layout<K, V>);
 
 enum Layout<K, V> {
-    Flat(HashMap<K, V>),
-    Learning(HashMap<K, V>),
+    Flat(DirectMap<K, V>),
+    Learning(DirectMap<K, V>),
     Partitioned(Box<Partitions<K, V>>),
 }
 
@@ -224,7 +248,7 @@ const LEARN_KEYS: usize = 12;
 const MAX_FLATTEN_KEYS: usize = 1024;
 const LAYOUT_SAMPLE: usize = 384;
 
-fn concentrated<K: AddressKey, V>(map: &HashMap<K, V>) -> bool {
+fn concentrated<K: AddressKey, V>(map: &DirectMap<K, V>) -> bool {
     // Stop as soon as the sample exceeds the permitted number of distinct
     // bands. The bounded set avoids allocation during layout selection.
     let mut bands = [0u64; LAYOUT_SAMPLE / 8];
@@ -245,11 +269,15 @@ fn concentrated<K: AddressKey, V>(map: &HashMap<K, V>) -> bool {
 
 /// Seeded integer hash for address-partitioned tables. Aligned guest VAs
 /// need entropy in both the bucket bits and the control-byte fingerprint.
-/// Keep the ordinary flat and overflow tables on RandomState.
+/// Use the same seeded hash in all key registries; the overflow directory retains RandomState.
 #[derive(Clone, Copy)]
 struct DirectHashBuilder(u64);
 
 struct DirectHash(u64);
+
+impl Default for DirectHashBuilder {
+    fn default() -> Self { Self(RandomState::new().hash_one(0u64)) }
+}
 
 impl BuildHasher for DirectHashBuilder {
     type Hasher = DirectHash;
@@ -419,7 +447,7 @@ impl<K: AddressKey, V> Partitions<K, V> {
         }
     }
 
-    fn flatten_early(&mut self) -> Option<HashMap<K, V>> {
+    fn flatten_early(&mut self) -> Option<DirectMap<K, V>> {
         let count = self.len();
         if count > MAX_FLATTEN_KEYS {
             return None;
@@ -557,9 +585,9 @@ impl<K: AddressKey, V> Partitions<K, V> {
 impl<K: AddressKey, V> AddressMap<K, V> {
     pub(super) fn new(indexed: bool) -> Self {
         Self(if indexed {
-            Layout::Learning(HashMap::new())
+            Layout::Learning(DirectMap::default())
         } else {
-            Layout::Flat(HashMap::new())
+            Layout::Flat(DirectMap::default())
         })
     }
 
@@ -1313,4 +1341,29 @@ mod tests {
                 .eq((0..LAYOUT_SAMPLE as u64).chain([2 << BAND_SHIFT, 3 << BAND_SHIFT]))
         );
     }
+    #[test]
+    fn seeded_flat_registry_preserves_composite_keys_and_exact_frees() {
+        for indexed in [false, true] {
+            let mut actual = AddressMap::new(indexed);
+            let mut reference = HashMap::new();
+            for i in 0..2048u64 {
+                let key = (i << (BAND_SHIFT + 4), (i % 7) as u32, i as i32);
+                assert_eq!(actual.insert(key, i), reference.insert(key, i));
+                assert_eq!(actual.get(&key), reference.get(&key));
+            }
+            assert!(matches!(actual.0, Layout::Flat(_)));
+            let spans = Spans::joined(vec![(0, 1 << (BAND_SHIFT + 6)), (1 << (BAND_SHIFT + 8), 1 << (BAND_SHIFT + 10))]);
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            assert_eq!(actual.invalidate(&spans, |va, value, span| a.push((va, *value, span))),
+                invalidate(&mut reference, &spans, |key| key.address(), |va, value, span| b.push((va, *value, span))));
+            a.sort_unstable();
+            b.sort_unstable();
+            assert_eq!(a,b);
+            let mut visited = HashMap::new();
+            actual.visit(|key, value| { assert!(visited.insert(*key, *value).is_none()); });
+            assert_eq!(visited, reference);
+        }
+    }
+
 }
