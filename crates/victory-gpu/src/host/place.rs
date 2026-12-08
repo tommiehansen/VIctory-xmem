@@ -715,13 +715,14 @@ impl HostList {
             (None, Some((from, offset, _))) => (from, *offset),
             (None, None) => return PlaceCopy::Deferred,
         };
+        let semantic_copy = to.fed() || own.as_ref().is_some_and(|s| s.fed());
         let same_buf = src_buf.as_raw() == to.buffer.as_raw();
         let len_u64 = len as u64;
         let non_overlapping =
             !same_buf || src_offset + len_u64 <= at || at + len_u64 <= src_offset;
         let self_copy = same_buf && src_offset == at;
         let use_compute = !self_copy
-            && !to.fed() && !own.as_ref().is_some_and(|s|s.fed())
+            && !semantic_copy
             && place_compute_copy()
             && enhanced_barriers(host)
             && crate::waits::precise()
@@ -761,7 +762,14 @@ impl HostList {
         } else {
             // SAFETY (both): an open list; live buffers (the list holds the
             // copies and its scratch memory), ranges inside them.
-            unsafe { wait_before_copy(host, &self.list, ran, dirty, &to.buffer, Some(src_buf)) };
+            unsafe {
+                // semantic replicas use the native piece barrier contract
+                if semantic_copy {
+                    wait_for_all(host, &self.list);
+                } else {
+                    wait_before_copy(host, &self.list, ran, dirty, &to.buffer, Some(src_buf));
+                }
+            };
             if same_buf {
                 let Some(between) = self.between(host, len_u64) else {
                     if to.fed() || own.as_ref().is_some_and(|s|s.fed()){fail(format_args!("semantic GPU copy scratch allocation failed"));}
@@ -775,7 +783,11 @@ impl HostList {
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
-                    wait_copy_to_copy(host, &self.list, &between);
+                    if semantic_copy {
+                        wait_for_all(host, &self.list);
+                    } else {
+                        wait_copy_to_copy(host, &self.list, &between);
+                    }
                     self.list
                         .CopyBufferRegion(&to.buffer, at, &between, 0, len_u64);
                 }
@@ -786,7 +798,13 @@ impl HostList {
                 }
             }
             self.ran(crate::waits::COPIES);
-            unsafe { wait_after_copy(host, &self.list, &to.buffer) };
+            unsafe {
+                if semantic_copy {
+                    wait_for_all(host, &self.list);
+                } else {
+                    wait_after_copy(host, &self.list, &to.buffer);
+                }
+            };
             self.waited_mem(crate::waits::COPIES);
             PlaceCopy::Copy
         };
@@ -848,7 +866,11 @@ impl HostList {
         let (ran, dirty) = self.since_wait();
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            wait_before_copy(host, &self.list, ran, dirty, &from.buffer, Some(&between));
+            if from.fed() {
+                wait_for_all(host, &self.list);
+            } else {
+                wait_before_copy(host, &self.list, ran, dirty, &from.buffer, Some(&between));
+            }
             self.list.CopyBufferRegion(
                 &between,
                 0,
@@ -861,6 +883,9 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
+            if from.fed() {
+                wait_for_all(host, &self.list);
+            }
         }
         self.ran(crate::waits::COPIES);
         Some(between)
