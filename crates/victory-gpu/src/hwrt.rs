@@ -88,6 +88,7 @@ use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
 pub(crate) mod lean_real;
+mod prebuild_cache;
 mod quant24_cpu;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
@@ -5743,6 +5744,7 @@ impl Drop for DecodedIb {
 struct HwRtManager {
     device: ID3D12Device,
     device5: ID3D12Device5,
+    prebuild_cache: Mutex<prebuild_cache::SizeCache<D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO>>,
     /// [`REMAP_HLSL`]: its root signature and program; with `marks`, those
     /// of its second form (`MARKS`).
     remap_root: ID3D12RootSignature,
@@ -6913,6 +6915,7 @@ impl HwRtManager {
         Ok(HwRtManager {
             device: device.clone(),
             device5,
+            prebuild_cache: Mutex::new(prebuild_cache::SizeCache::new(4096)),
             remap_root,
             remap_pso,
             marks,
@@ -7413,22 +7416,57 @@ impl HwRtManager {
         }
     }
 
+    // DXR sizing does not read GPU input bytes. Keep every descriptor field,
+    // including the actual addresses, in the ordered key for the first trial.
+    fn blas_prebuild_info(&self, flags: i32, geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        let enabled = *ENABLED.get_or_init(|| std::env::var_os("VICTORY_HW_RT_PREBUILD_CACHE").is_some_and(|v| v == "1"));
+        let query = || {
+            let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags),
+                NumDescs: geoms.len() as u32,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geoms.as_ptr() },
+            };
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            info
+        };
+        if !enabled || geoms.len() > 32 { return query(); }
+        let mut key = Vec::with_capacity(2 + geoms.len() * 12);
+        key.extend([flags as u32 as u64, geoms.len() as u64]);
+        for g in geoms {
+            key.extend([g.Type.0 as u32 as u64, g.Flags.0 as u32 as u64]);
+            if g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES {
+                let t = unsafe { &g.Anonymous.Triangles };
+                key.extend([
+                    t.Transform3x4, t.IndexFormat.0 as u32 as u64, t.VertexFormat.0 as u32 as u64,
+                    t.IndexCount as u64, t.VertexCount as u64, t.IndexBuffer,
+                    t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes,
+                ]);
+            } else if g.Type == D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS {
+                let a = unsafe { &g.Anonymous.AABBs };
+                key.extend([a.AABBCount, a.AABBs.StartAddress, a.AABBs.StrideInBytes]);
+            } else { return query(); }
+        }
+        if let Some(info) = self.prebuild_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return info;
+        }
+        let info = query();
+        if info.ResultDataMaxSizeInBytes != 0 {
+            self.prebuild_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, info);
+        }
+        info
+    }
+
     /// The bytes a full build of BLAS request `b` with `base_flags` needs at
     /// most ([`HwRtManager::tap_geometry`]).
     fn tap_size(&self, b: &OwnedBuild, base_flags: i32) -> u64 {
         let procedural = b.geometries.iter().any(|g| matches!(g, OwnedGeometry::Aabbs { .. }));
         let geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
             b.geometries.iter().map(|g| self.tap_geometry(g, procedural)).collect();
-        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(base_flags),
-            NumDescs: geoms.len() as u32,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geoms.as_ptr() },
-        };
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: valid inputs and out pointer.
-        unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        let info = self.blas_prebuild_info(base_flags, &geoms);
         info.ResultDataMaxSizeInBytes
     }
 
@@ -8769,21 +8807,7 @@ impl HwRtManager {
                 }
                 why.is_none()
             });
-            let prebuild = |flags: i32| {
-                let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-                    Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                    Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags),
-                    NumDescs: host_geoms.len() as u32,
-                    DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-                    Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                        pGeometryDescs: host_geoms.as_ptr(),
-                    },
-                };
-                let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-                // SAFETY: valid inputs and out pointer.
-                unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-                info
-            };
+            let prebuild = |flags: i32| self.blas_prebuild_info(flags, &host_geoms);
 
             // (A refit's result is as large as a full build of its source's
             // flags at most.)
