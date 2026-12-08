@@ -785,14 +785,15 @@ fn dr15_heap_dedup_warp_exact(){
         assert_eq!(staged,uploaded,"dense snapshot arena activation");
         let inplace=crate::safecopy::INPLACE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-inplace_before;
         if std::is_x86_feature_detected!("avx2"){
-            // Two warm high-density queries per chunk, then exact full
-            // compare for the alternating 100%/50% producer. Only the
-            // second warm update can omit half of each chunk.
-            let compared=if watched{(16*N-N/2) as u64}else{(16*N) as u64};
+            // All alternating 100%/50% updates retain exact journal
+            // selection. Twelve allocation-equivalents are compared
+            // instead of 15.5 after the old half-density bypass.
+            let compared=if watched{(12*N) as u64}else{(16*N) as u64};
             assert_eq!(inplace,compared,"recurring dense events must compare exactly the selected exclusive pages");
             if watched{
                 let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-dense_asks_before;
-                assert_eq!(asks,6,"sustained 50%-100% updates must stop repeated kernel queries");
+                assert_eq!(asks,48,"alternating full and half updates retain exact journal selection");
+                println!("DR15_WATCH_FULL_STREAK_HEAP_EXACT asks={asks} compared={inplace}");
             }
         }
         let parallel=send::PARALLEL_SNAPSHOT_BYTES.load(std::sync::atomic::Ordering::Relaxed)-parallel_before;

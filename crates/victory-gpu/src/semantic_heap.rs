@@ -646,10 +646,11 @@ impl DedupTicket {
             };
             // Count actual changed pages during run construction. A
             // coalesced upload can bridge clean gaps and overstate density.
-            // Two consecutive dense cuts preserve the half-dense warm
-            // update before selecting the existing untracked path.
+            // Bypass only after two completely changed cuts. A half-dense
+            // producer still has exact clean pages that the journal can
+            // omit, even when it alternates full and half updates.
             let (runs,changed)=dedup_mask_runs_counted(&masks,bytes.len());
-            self.watch_dense_streak=if self.watch_cut.is_some() && changed>= (bytes.len()/4096).div_ceil(2){
+            self.watch_dense_streak=if self.watch_cut.is_some() && changed==bytes.len()/4096{
                 self.watch_dense_streak.saturating_add(1).min(2)
             }else{0};
             return Some(DedupCapture{ticket:self,bytes,runs,sparse:false,compact:false});
@@ -2136,8 +2137,37 @@ mod tests {
         assert_eq!(half.bytes.as_slice(),live);
         assert_eq!(crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-before,(n/2) as u64);
         assert!(g.publish_dedup(half));
-        assert_eq!(g.last_sent.back().unwrap().watch_dense_streak,2);
+        assert_eq!(g.last_sent.back().unwrap().watch_dense_streak,0);
         g.take(&proof).unwrap();
+        // Keep the journal armed across full/half alternation, not just
+        // the first two cuts. Compare each selected byte and full result.
+        let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed);
+        let before=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed);
+        for (frame,value) in [0xa1u8,0xa2,0xa3,0xa4].into_iter().enumerate(){
+            let prior=live.to_vec();
+            let len=if frame%2==0{n}else{n/2};
+            live[..len].fill(value);
+            let capture=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("alternating dense capture")).unwrap();
+            assert_eq!(capture.runs,dedup_changed_runs(&prior,live));
+            assert_eq!(capture.runs,[(0,len)]);
+            assert_eq!(capture.bytes.as_slice(),live);
+            assert!(g.publish_dedup(capture));
+            assert_eq!(g.last_sent.back().unwrap().watch_dense_streak,u8::from(frame%2==0));
+            g.take(&proof).unwrap();
+        }
+        assert_eq!(crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed)-asks,4);
+        assert_eq!(crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-before,(3*n) as u64);
+        // Truly full consecutive captures still enter the original
+        // untracked scan and a sparse event re-arms exact watch.
+        for value in [0xb1u8,0xb2]{
+            live.fill(value);
+            let capture=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("dense capture")).unwrap();
+            assert_eq!(capture.runs,[(0,n)]);
+            assert_eq!(capture.bytes.as_slice(),live);
+            assert!(g.publish_dedup(capture));
+            g.take(&proof).unwrap();
+        }
+        assert_eq!(g.last_sent.back().unwrap().watch_dense_streak,2);
         let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed);
         live[17]=0x92;
         let sparse=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("sparse recovery")).unwrap();
@@ -2153,6 +2183,7 @@ mod tests {
         assert!(g.publish_dedup(clean));
         assert_eq!(crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed)-asks,1);
         println!("DR15_WATCH_DENSITY_EXACT spread=1 dense=1 rearmed=1");
+        println!("DR15_WATCH_FULL_STREAK_EXACT alternate=4 compared={} rearmed=1",3*n);
         let cut=g.last_sent.back().unwrap().watch_cut.unwrap();
         {
             let _changing=crate::watch::title_memory_remapping();
