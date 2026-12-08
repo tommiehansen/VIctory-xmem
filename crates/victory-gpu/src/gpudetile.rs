@@ -437,11 +437,20 @@ fn reuse_allocations() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_DETILE_REUSE").is_some_and(|v| v=="1"))
 }
 
+#[cfg(test)]
+fn cold_probe()->Option<std::time::Instant> {
+    std::env::var_os("DEV2_DETILE_COLD_PROBE").is_some().then(std::time::Instant::now)
+}
+
 fn take_allocation(source_bytes:u64, linear_bytes:u64) -> Option<Allocation> {
+    #[cfg(test)]
+    let start=cold_probe();
     if reuse_allocations() {
         if let Ok(mut pool)=IDLE.try_lock() {
             if let Some(i)=pool.iter().position(|a|a.source_bytes==source_bytes && a.linear_bytes==linear_bytes) {
                 REUSED.fetch_add(1,Ordering::Relaxed);
+                #[cfg(test)]
+                if let Some(t)=start {println!("DEV2_ALLOC_REUSED source={source_bytes} linear={linear_bytes} ns={}",t.elapsed().as_nanos());}
                 return Some(pool.swap_remove(i));
             }
         }
@@ -457,8 +466,16 @@ fn take_allocation(source_bytes:u64, linear_bytes:u64) -> Option<Allocation> {
     })?;
     let host=crate::host::host()?;
     // Keep shader input GPU-near; host RAM caused a measured PCIe read regression.
+    #[cfg(test)]
+    let source_start=cold_probe();
     let (source,ptr)=host.upload_buffer(source_bytes)?;
+    #[cfg(test)]
+    let linear_start=cold_probe();
     let linear=host.uav_buffer(linear_bytes)?;
+    #[cfg(test)]
+    if let (Some(t),Some(s),Some(l))=(start,source_start,linear_start) {
+        println!("DEV2_ALLOC_NEW source={source_bytes} linear={linear_bytes} admission_ns={} source_ns={} linear_ns={}",s.duration_since(t).as_nanos(),l.duration_since(s).as_nanos(),l.elapsed().as_nanos());
+    }
     Some(Allocation{source,mapped:ptr as usize,linear,source_bytes,linear_bytes,budget,idle_since:0})
 }
 
@@ -615,10 +632,20 @@ impl Prepared {
     fn prepare_planned(layout: &Layout, tiled: &[u8], constants: DispatchConsts, bytes: u64) -> Option<Self> {
         let host = crate::host::host()?;
         static PIPELINE: OnceLock<Option<DetilerPipeline>> = OnceLock::new();
+        #[cfg(test)]
+        let pipeline_start=cold_probe();
         let pipeline = PIPELINE.get_or_init(|| DetilerPipeline::new(&host.device).ok()).as_ref()?;
+        #[cfg(test)]
+        let alloc_start=cold_probe();
         let allocation=take_allocation(layout.size,bytes)?;
+        #[cfg(test)]
+        let copy_start=cold_probe();
         // SAFETY: exclusively owned allocation, all previous GPU users retired.
         unsafe {copy_tiled_snapshot(allocation.mapped as *mut u8,&tiled[..layout.size as usize]);}
+        #[cfg(test)]
+        if let (Some(p),Some(a),Some(s))=(pipeline_start,alloc_start,copy_start) {
+            println!("DEV2_COLD_PREP source={} linear={bytes} pipeline_ns={} alloc_ns={} copy_ns={}",layout.size,a.duration_since(p).as_nanos(),s.duration_since(a).as_nanos(),s.elapsed().as_nanos());
+        }
         Some(Self { allocation:Some(allocation), constants, pipeline })
     }
 
