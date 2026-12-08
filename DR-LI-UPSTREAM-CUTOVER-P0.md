@@ -1,5 +1,7 @@
 # P0 — Sequential PR reset, 2026-12-08
 
+**HWRT exclusion — mandatory:** Dev and Dev #2 must skip all HWRT-related historical PRs entirely, including direct HWRT dependencies and mixed candidates requiring HWRT changes. HWRT Stack independently owns selection, implementation, qualification and handoff of HWRT work. Do not assign HWRT entries to either Dev or count them toward their three-candidate batches. Coordinate publication with PR #1; no duplicate work.
+
 **LATEST USER DIRECTIVE — supersedes all previous allocations, conflict queues and parallel PR ownership.** Close every user-owned open upstream PR without merging; retain original fork branches, pinned heads, commits, CI and historical evidence. No branch deletion. Never merge old-main or old history into new main. Already-merged historical PRs cannot be unmerged by closing; audit whether their actual changes survive on new main. Original inventory: [historical PR inventory](https://github.com/tommiehansen/VIctory-xmem/blob/fdd422bb009016d226b9a2e6cb05b3ccdfa2273f/PR-RESET-INVENTORY.md) (on-demand only; never load into active context).
 
 ## Clean restart — latest user directive
