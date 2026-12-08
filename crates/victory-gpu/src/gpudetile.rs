@@ -1362,7 +1362,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires explicit native WARP validation"]
-    fn gpudetile_production_prepared_copy_exact_and_paired() {
+    fn b10_detile_production_gpu_screen() {
         use std::time::Instant;
         assert!(enabled(), "run with VICTORY_GPU_DETILE=1");
         let physical = std::env::var("VICTORY_GPU_DETILE_TEST_AMD").as_deref() == Ok("1");
@@ -1377,8 +1377,10 @@ mod tests {
         println!("GPU_DETILE_ADAPTER id={:?} physical={physical}", host.adapter_id());
         let (width,height) = match std::env::var("VICTORY_GPU_DETILE_TEST_SHAPE").as_deref() {
             Ok("2m") | Err(_) => (1024u32,512u32),
+            Ok("4m") => (1024,1024),
             Ok("8m") => (2048,1024),
             Ok("16m") => (2048,2048),
+            Ok("32m") => (4096,2048),
             Ok(other) => panic!("unsupported test shape {other}"),
         };
         println!("GPU_DETILE_SHAPE width={width} height={height} payload={}", u64::from(width)*u64::from(height)*4);
@@ -1410,7 +1412,15 @@ mod tests {
         assert!(plan(&layout, tiled.len(), fp, rows).is_some());
         assert!(plan(&layout, tiled.len()-1, fp, rows).is_none());
         let runs = std::cell::Cell::new(0u8);
-        let run = |mode: u8| -> (u128,u128) {
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        unsafe { host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+            Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
+        }, &mut queries).unwrap(); }
+        let queries = queries.unwrap();
+        let query_back = host.read_back_buffer(16).unwrap();
+        let frequency = host.b10_detile_frequency_and_completion();
+        println!("B10_DETILE_FREQUENCY hz={frequency}");
+        let run = |mode: u8| -> (u128,u128,u64) {
             let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
             let mut tex: Option<ID3D12Resource> = None;
             unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
@@ -1447,6 +1457,7 @@ mod tests {
             // The input can change immediately; the recorded upload must use the snapshot.
             input.fill(0x5a);
             std::hint::black_box(&input);
+            unsafe { list.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
             let buffer = if let Some(p) = &prepared {
                 p.keep(&list);
                 p.record(&list.list)
@@ -1470,6 +1481,8 @@ mod tests {
                 };
                 list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
                 if let Some(p) = &prepared { p.finish(&list.list); }
+                list.list.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.list.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &query_back, 0);
                 list.list.ResourceBarrier(&[transition(&tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                 let rb = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: std::mem::transmute_copy(&readback),
@@ -1485,6 +1498,18 @@ mod tests {
             list.close();
             host.execute(&[&list]);
             let elapsed_ns = start.elapsed().as_nanos();
+            assert_eq!(host.b10_detile_frequency_and_completion(), frequency);
+            let gpu_ns = unsafe {
+                let mut ptr = std::ptr::null_mut();
+                query_back.Map(0, None, Some(&mut ptr)).unwrap();
+                let a = std::ptr::read_volatile(ptr.cast::<u64>());
+                let b = std::ptr::read_volatile(ptr.cast::<u64>().add(1));
+                query_back.Unmap(0,None);
+                assert!(a > 0 && b > a, "invalid GPU timestamp pair {a}/{b}");
+                let ns = u64::try_from(u128::from(b-a)*1_000_000_000/u128::from(frequency)).unwrap();
+                assert!(ns > 0);
+                ns
+            };
             unsafe {
                 host.device.GetDeviceRemovedReason().unwrap();
                 let mut ptr = std::ptr::null_mut();
@@ -1498,7 +1523,7 @@ mod tests {
             }
             list.reset();
             if !reuse_allocations() { assert_eq!(STAGING_LIVE.load(Ordering::Acquire), 0, "reset releases snapshot budget"); }
-            (prep_ns, elapsed_ns)
+            (prep_ns, elapsed_ns, gpu_ns)
         };
         // WARP diagnostic correctness only; do not re-time the known slow GPU route.
         if !physical { run(1); }
@@ -1518,11 +1543,16 @@ mod tests {
         run(0); run(2);
         for block in 0..8 {
             let order = if block % 2 == 0 { [0,2,2,0] } else { [2,0,0,2] };
-            let mut prep = [0u128;4]; let mut total = [0u128;4];
+            let mut prep = [0u128;4]; let mut total = [0u128;4]; let mut gpu = [0u64;4];
             for (i,arm) in order.iter().enumerate() {
-                (prep[i],total[i]) = run(*arm);
+                (prep[i],total[i],gpu[i]) = run(*arm);
             }
-            println!("GPU_DETILE_PRODUCTION block={block} order={order:?} prep_ns={prep:?} total_ns={total:?} oracle=exact physical={physical}");
+            println!("B10_DETILE_PRODUCTION block={block} order={order:?} prep_ns={prep:?} total_ns={total:?} gpu_ns={gpu:?} oracle=exact physical={physical}");
+        }
+        for block in 0..8 {
+            let mut prep = [0u128;4]; let mut total = [0u128;4]; let mut gpu = [0u64;4];
+            for i in 0..4 { (prep[i],total[i],gpu[i]) = run(0); }
+            println!("B10_DETILE_AA block={block} prep_ns={prep:?} total_ns={total:?} gpu_ns={gpu:?} oracle=exact physical={physical}");
         }
         let reused=REUSED.load(Ordering::Relaxed)-before;
         assert_eq!(reused,if physical && reuse_allocations() {16} else {0});

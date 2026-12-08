@@ -4656,6 +4656,17 @@ impl Host {
 
     /// Runs closed lists and waits for them, and with [`Flight`] for
     /// everything sent to the card before them, which is settled first.
+    #[cfg(test)]
+    pub(crate) fn b10_detile_frequency_and_completion(&self) -> u64 {
+        let target = *self.submitted.lock().unwrap();
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        assert_ne!(completed, u64::MAX, "device removed");
+        assert!(completed >= target, "actual queue fence has not completed");
+        let hz = unsafe { self.queue.GetTimestampFrequency().unwrap() };
+        assert!(hz > 0);
+        hz
+    }
+
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
