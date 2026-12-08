@@ -78,13 +78,13 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 
 **Dev #747 — published [#864](https://github.com/lobomfz/VIctory-xmem/pull/864):** [handoff](DEV-BATCH12-747-HANDOFF.md), exact df89ec2e (production a3b1ae3d), 3/3 tests each WARP/RX9060XT, 4 dispatches, 64+64 exact texels and 4 refusals. Original fork commits credited; #665 still uses ordinary binding. No FPS claim.
 
-**#663:** external #870 integration WARP/native 8/8 PASS; physical CI48141481718/job147744018230, exact e97eaf792, recovered fence groups24/samples1/released1, disabled storage uninitialized. Independent disabled timing producer48142196412 pending; no performance qualification or handoff.
+**#663:** external #870 integration WARP/native 8/8 PASS CI48141481718, disabled timing CI48148428681 REJECT (+5.8265% record/+4.0457% total). No handoff.
 
 **#719/#724 baseline barrier legality — published [#866](https://github.com/lobomfz/VIctory-xmem/pull/866):** [qualified correctness handoff](DEV-BATCH12-719-724-HANDOFF.md), exact 0d8af23e (production 6f44383b); one file, WARP and RX9060XT 9/9 exact each, 159744 bytes/backend. Pure correctness; timing not requested, no performance claim. Dev2 may use exact common pin in both #724 arms. Original placement optimizations excluded.
 
 **Latest gates:** #467 scaled/aligned physical REJECT, #663 disabled timing REJECT, #724 guest fallback REJECT. #601 old lookup overlaps new T#. SGM old singleton physical 28/28 PASS, Windows inconclusive and fresh bounded source pending; HWRT old P0 restack Geometry physical PASS, new-main stack requalification required. No qualified handoff.
 
-**Current main:** 12b7860f, 19 commits ahead of 7859d827; 31 own PRs, 24 mergeable / 7 conflicts (#825/#833/#834/#837/#842/#856/#858), 187 total. [Full impact and owner routing](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/MAIN-ADVANCE-12B7860F-PR-AUDIT.md). Prior qualified sources historical; fresh runtime required. #810 remains merged.
+**Current main:** 12b7860f, 19 commits ahead of 7859d827; 31 own PRs, 24 mergeable / 7 conflicts (#825/#833/#834/#837/#842/#856/#858), 187 total. [Exact-source audit and delivery strategy](MAIN-ADVANCE-12B7860F-PR-AUDIT.md). All seven public PR descriptions actually updated; heads/drafts unchanged. Mesa #837/#812 distinct mechanisms absent in main. No force/old-history merge; qualified replacement strategy requires disposition if not fast-forward. Dev requalifies #866; runtime gate mandatory. #810 remains merged.
 
 **Mandatory external ownership gate:** [185 open PRs screened](UPSTREAM-OWNERSHIP-AUDIT-20261208.md) (32 ours,153 external), [inventory 1](UPSTREAM-OPEN-PR-INVENTORY-20261208-P1.md), [inventory 2](UPSTREAM-OPEN-PR-INVENTORY-20261208-P2.md). #760/#645/#778 duplicate external #870/#867/#871; no parallel restoration. Scope holds and disjoint continuation criteria routed to Lead, Dev, Dev2, SGM, HWRT and P0. Before coding/queue/publication recheck exact competing commits. No external closures, no change to published owned PRs.
 
