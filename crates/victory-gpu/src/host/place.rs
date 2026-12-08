@@ -713,10 +713,37 @@ impl HostList {
     /// copies) that holds what shaders wrote there, at this place of the list.
     /// `None` where shaders do not write it.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
-        self.place_source_resolved(src, len, shaders_own(src, len)?)
+        let host = host()?;
+        let from = shaders_own(src, len)?;
+        let between = self.between(host, len as u64)?;
+        if !from.in_place() {
+            from.refresh(self, src as u64, len as u64);
+        }
+        self.keep(&from.buffer);
+        STATS[3].fetch_add(1, Ordering::Relaxed);
+        let (ran, dirty) = self.since_wait();
+        // SAFETY: an open list; live buffers, ranges inside them.
+        unsafe {
+            wait_before_copy(host, &self.list, ran, dirty, &from.buffer, Some(&between));
+            self.list.CopyBufferRegion(
+                &between,
+                0,
+                &from.buffer,
+                from.offset(src as u64),
+                len as u64,
+            );
+            self.list.ResourceBarrier(&[transition(
+                &between,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        self.ran(crate::waits::COPIES);
+        Some(between)
     }
 
-    fn place_source_resolved(&self, src: usize, len: usize, from: std::sync::Arc<Shadow>) -> Option<ID3D12Resource> {
+    #[cfg(test)]
+    fn b10_baseline_staged_source(&self, src: usize, len: usize, from: std::sync::Arc<Shadow>) -> Option<ID3D12Resource> {
         let host = host()?;
         let between = self.between(host, len as u64)?;
         if !from.in_place() {
@@ -1067,7 +1094,7 @@ fn direct_texture_source_paired() {
             let (buffer,offset)=if arm==1 {
                 list.direct_texture_source_resolved(SOURCE+512,len,&tex,0,&guest,(TEXTURE,SIZE),||true,||Some(source.clone())).unwrap()
             } else {
-                (list.place_source_resolved((SOURCE+512) as usize,len as usize,source.clone()).unwrap(),0)
+                (list.b10_baseline_staged_source((SOURCE+512) as usize,len as usize,source.clone()).unwrap(),0)
             };
             let prep=start.elapsed().as_nanos();
             assert_eq!(offset,if arm==1{512}else{0});
@@ -1232,7 +1259,7 @@ fn b10_direct_source_physical_shapes() {
             let activated = selected.is_some();
             assert_eq!(activated, arm == 1 && guest.direct_source_profiled());
             let (buffer,offset)=selected.unwrap_or_else(||
-                (list.place_source_resolved((SOURCE+512) as usize,len as usize,source.clone()).unwrap(),0));
+                (list.b10_baseline_staged_source((SOURCE+512) as usize,len as usize,source.clone()).unwrap(),0));
             let prep=start.elapsed().as_nanos();
             assert_eq!(offset,if activated{512}else{0});
             if activated {
@@ -1418,7 +1445,7 @@ fn b10_direct_source_independent() {
             let activated=selected.is_some();
             assert_eq!(activated, guest.direct_source_profiled());
             let (buffer,offset)=selected.unwrap_or_else(||
-                (list.place_source_resolved((SOURCE+512) as usize,len as usize,source.clone()).unwrap(),0));
+                (list.b10_baseline_staged_source((SOURCE+512) as usize,len as usize,source.clone()).unwrap(),0));
             let prep=start.elapsed().as_nanos();
             assert_eq!(offset,if activated{512}else{0});
             if activated {
