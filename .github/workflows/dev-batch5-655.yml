@@ -1,0 +1,30 @@
+name: Dev batch5 initial linear upload qualification
+on:
+  push:
+    branches: ['dev/batch5-655-linear-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+          cargo test --locked --release -p victory-gpu --lib batch5_linear_refresh_exact --no-run
+          for pair in 0 1 2 3 4 5 6 7; do
+            if (( pair % 2 == 0 )); then modes="0 1"; else modes="1 0"; fi
+            for mode in $modes; do
+              VICTORY_LINEAR_TEXTURE_STREAM=$mode cargo test --locked --release -p victory-gpu --lib batch5_linear_refresh_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "linear-$pair-$mode.log"
+              test "$(grep -c 'BATCH5_TEXTURE width=' "linear-$pair-$mode.log")" -eq 18
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch5-linear-evidence
+          path: linear-*.log
