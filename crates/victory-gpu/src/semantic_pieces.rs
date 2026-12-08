@@ -390,6 +390,7 @@ pub(crate) mod native {
         }
         pub(crate) fn submitted(&self,fence:u64)->bool {self.piece.submitted(fence)}
         pub(crate) fn same_placement(&self,other:&Self)->bool {Arc::ptr_eq(&self.piece,&other.piece)}
+        pub(crate) fn identity(&self)->usize{Arc::as_ptr(&self.piece) as usize}
         pub(crate) fn buffer(&self)->&ID3D12Resource {&self.buffer}
         pub(crate) fn retain(&self,list:&HostList){list.keep_piece(&self.piece,&self.buffer);}
         pub(crate) fn writer(&self,start:usize,len:usize)->PieceWriter{
