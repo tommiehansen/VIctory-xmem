@@ -1,7 +1,7 @@
 name: Batch 3 empty command list qualification
 on:
   push:
-    branches: ['dev/batch3-776-borrowed-bodies-20261208']
+    branches: ['dev/batch3-776-specialized-single-20261208']
 permissions:
   contents: read
 jobs:

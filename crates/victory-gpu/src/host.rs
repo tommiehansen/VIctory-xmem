@@ -4849,11 +4849,11 @@ impl Host {
             // Keep the singleton frame to two slots and enter the shared
             // submission directly, without another call boundary.
             let mut storage=[const{std::mem::MaybeUninit::uninit()};2];
-            self.submit_with_storage(runs,parts,late,&mut storage)
+            self.submit_with_storage::<true>(runs,&[],false,&mut storage)
         } else if inline {
             self.submit_inline_batch(runs,parts,late)
         } else {
-            self.submit_with_storage(runs,parts,late,&mut [])
+            self.submit_with_storage::<false>(runs,parts,late,&mut [])
         }
     }
 
@@ -4862,17 +4862,22 @@ impl Host {
     fn submit_inline_batch<'a>(&'a self,runs:&[&HostList],parts:&[usize],late:bool)
         -> Option<(std::sync::MutexGuard<'a,u64>,Sent)> {
         let mut storage=[const{std::mem::MaybeUninit::uninit()};64];
-        self.submit_with_storage(runs,parts,late,&mut storage)
+        self.submit_with_storage::<false>(runs,parts,late,&mut storage)
     }
 
     #[inline(never)]
-    fn submit_with_storage<'a>(
+    fn submit_with_storage<'a, const SINGLE: bool>(
         &'a self,
         runs: &[&HostList],
         parts: &[usize],
         late: bool,
         storage: &mut [std::mem::MaybeUninit<Option<ID3D12CommandList>>],
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // A synchronous singleton has no cuts, late flight or body omission.
+        // Specialize the existing submission rather than duplicate its ordering.
+        let runs = if SINGLE { std::slice::from_ref(&runs[0]) } else { runs };
+        let parts = if SINGLE { &[][..] } else { parts };
+        let late = !SINGLE && late;
         let called = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -4928,10 +4933,14 @@ impl Host {
         let lock = (started - called).as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
-        let mut lists = SubmissionLists::new(storage, 2 * runs.len());
-        let track_firsts = !parts.is_empty() || cfg!(feature = "diagnostics");
+        let mut lists = if SINGLE {
+            SubmissionLists::Inline { entries:storage, len:0, owned:0, bodies:std::marker::PhantomData }
+        } else {
+            SubmissionLists::new(storage, 2 * runs.len())
+        };
+        let track_firsts = !SINGLE && (!parts.is_empty() || cfg!(feature = "diagnostics"));
         #[cfg(test)]
-        let track_firsts = track_firsts || !DR18_OMIT_EMPTY.get();
+        let track_firsts = track_firsts || (!SINGLE && !DR18_OMIT_EMPTY.get());
         let mut firsts = if track_firsts { Vec::with_capacity(runs.len()) } else { Vec::new() };
         let mut batch = Batch::default();
         let split = Split::begin();
@@ -4978,9 +4987,9 @@ impl Host {
         let mut prev_part = 0usize;
         let mut merged_joints = 0usize;
         let mut pooled = Vec::new();
-        let omit_empty = runs.len() > 1 && parts.is_empty();
+        let omit_empty = !SINGLE && runs.len() > 1 && parts.is_empty();
         #[cfg(test)]
-        let legacy_submit = !DR18_OMIT_EMPTY.get();
+        let legacy_submit = !SINGLE && !DR18_OMIT_EMPTY.get();
         #[cfg(not(test))]
         let legacy_submit = false;
         #[cfg(test)]
@@ -5015,7 +5024,9 @@ impl Host {
             let (body, _empty) = list.list.submission_body(omit_empty);
             #[cfg(any(test, feature = "diagnostics"))]
             { empty_bodies += usize::from(_empty && !legacy_record); }
-            if let Some(body) = body {
+            if SINGLE {
+                lists.push_borrowed(body.expect("singleton body is never omitted"));
+            } else if let Some(body) = body {
                 lists.push_borrowed(body);
             } else {
                 #[cfg(any(test, feature = "diagnostics"))]
@@ -5023,7 +5034,7 @@ impl Host {
             }
         }
         // Preserve queue/fence boundary and every prelude for all-empty runs.
-        if lists.is_empty() && let Some(first) = runs.first() {
+        if !SINGLE && lists.is_empty() && let Some(first) = runs.first() {
             let body = first.list.submission_body(false).0.expect("retained body");
             lists.push_borrowed(body);
             #[cfg(any(test, feature = "diagnostics"))]
