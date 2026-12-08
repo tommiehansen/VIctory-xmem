@@ -5,7 +5,7 @@ out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 name=host::place::b10_direct_source_independent
 for arm in baseline candidate; do
-  if [[ "$arm" == baseline ]]; then pin=8d81d46bed17f1a4748da5e0d36ae0be825bb4fa; expected=0; else pin=2a0586fb1d58aa12255706d6790196708870d273; expected=2; fi
+  if [[ "$arm" == baseline ]]; then pin=8d81d46bed17f1a4748da5e0d36ae0be825bb4fa; expected=0; else pin=569e4aa9a5f06738eca26acd116ba3cb8dd9d709; expected=2; fi
   git init -q "$RUNNER_TEMP/direct-source-independent-$arm"
   cd "$RUNNER_TEMP/direct-source-independent-$arm"
   git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$pin"
