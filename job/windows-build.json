@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "12b7860fdc93180db8d6e084815f3744bb2b7e57",
+  "candidate": "1fbb9370c5f36f5456bb1d1889094784b09301fc",
+  "production": "b27976b0d46b526a00e1410b895498aa57cd10da",
+  "inputs": {
+    "job/windows.ps1": "e24911ffdffa68e9b5b7dd089bbb56b538b922e9",
+    "job/foundation-gates.py": "e63fbaf93a97497c395ad3826f2c960484b77316"
+  }
+}
