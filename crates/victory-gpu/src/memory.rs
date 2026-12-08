@@ -360,6 +360,7 @@ static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 pub(crate) struct Ready {
     pub(crate) directory: u64,
     pub(crate) faults: u64,
+    pub(crate) write_scope:Option<u64>,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
 }
@@ -1962,6 +1963,7 @@ pub(crate) fn ready(
     constants: &[u32],
     use_: Use,
     threads: Option<[u32; 3]>,
+    scoped_writes:bool,
 ) -> Option<Ready> {
     #[cfg(feature = "diagnostics")]
     let waiting = crate::clock::Instant::now();
@@ -1970,6 +1972,7 @@ pub(crate) fn ready(
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    let mut scoped_ranges=Vec::new();
     if crate::semantic_observer::pieces_open(){
         // One reader lease per recorded list, and a slot snapshot only on
         // topology changes. Unknown shader pointers need no per-piece walk.
@@ -1987,6 +1990,10 @@ pub(crate) fn ready(
             if use_==(Use::Builds{back:true}){return None;}
             let view=crate::semantic_observer::piece_tail(at)?;
             if view.read_only || !m.map(at/PAGE){return None;}
+            if scoped_writes && !scoped_ranges.contains(&(at,view.len)){
+                if scoped_ranges.len()==victory_shader::emit::native_write_scope::MAX_RANGES{return None;}
+                scoped_ranges.push((at,view.len));
+            }
             let written=crate::semantic_observer::declare_piece_directory_writer(list,at,view.len)?;
             written.binding.retain(list);
         }
@@ -2264,9 +2271,18 @@ pub(crate) fn ready(
         m.dump.walked(addresses);
     }
     let directory = &m.directory.1;
+    let write_scope=if scoped_writes{
+        let words=victory_shader::emit::native_write_scope::encode(
+            crate::semantic_observer::piece_aperture(),&scoped_ranges)?;
+        let (gpu,data)=list.scratch((words.len()*4) as u64)?;
+        // The scratch allocation is immutable for this recorded dispatch.
+        unsafe{std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(),data,words.len()*4);}
+        Some(gpu)
+    }else{None};
     Some(Ready {
         directory: directory.gpu(directory.span().0),
         faults: m.faults.2,
+        write_scope,
         base,
     })
 }

@@ -140,6 +140,7 @@ pub use node_probe::{
     node_probe, node_probe_matches, node_probe_writer,
 };
 pub use rect::rect_list_gs;
+pub mod native_write_scope;
 pub use sampler::StaticSampler;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_PLACES_AT,

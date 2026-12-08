@@ -318,6 +318,11 @@ pub fn holds_piece(address:u64,len:usize)->bool {
 pub(crate) fn pieces_open()->bool {PIECES_OPEN.load(Ordering::Acquire)}
 
 #[cfg(windows)]
+pub(crate) fn piece_aperture()->Option<(u64,u64)>{
+    pieces_open().then(||(PIECES_BASE.load(Ordering::Relaxed),PIECES_END.load(Ordering::Relaxed)))
+}
+
+#[cfg(windows)]
 pub(crate) fn piece_overlaps(address:u64,len:usize)->bool {
     pieces_open() && len!=0 && address<PIECES_END.load(Ordering::Relaxed)
         && address.saturating_add(len as u64)>PIECES_BASE.load(Ordering::Relaxed)

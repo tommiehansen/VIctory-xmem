@@ -2209,7 +2209,8 @@ pub fn host_settings() -> [u32; 5] {
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
-        u32::from(host_bvh()) | u32::from(super::shader::records_copy()) << 1,
+        u32::from(host_bvh()) | u32::from(super::shader::records_copy()) << 1
+            | u32::from(super::native_write_scope::enabled()) << 2,
     ]
 }
 
@@ -3093,7 +3094,7 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
-            match self.root_memory(&src, off, guard, false) {
+            match self.root_memory(&src, off, guard, 0) {
                 Some((h, byte)) => {
                     off = byte;
                     Some(h)
@@ -4952,8 +4953,8 @@ impl<'a> Lower<'a> {
     /// another block.
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        self.memory_view(lo, hi, guard, store, true, 1)
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, write_bytes: u32) -> (V, V) {
+        self.memory_view(lo, hi, guard, write_bytes, true, 1)
     }
 
     fn memory_view(
@@ -4961,7 +4962,7 @@ impl<'a> Lower<'a> {
         lo: V,
         hi: V,
         guard: Option<V>,
-        store: bool,
+        write_bytes: u32,
         nonuniform: bool,
         notes: usize,
     ) -> (V, V) {
@@ -5049,7 +5050,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let yes = self.s.m.bool(true);
         self.page_there = Some(self.s.m.bin(c, Bin::Xor, empty, yes));
-        let copy = if store {
+        let copy = if write_bytes!=0 {
             // The read-only bit is the sign bit. IMax selects the null
             // slot for those pages and leaves every writable slot intact.
             self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[number, zero])
@@ -5057,6 +5058,20 @@ impl<'a> Lower<'a> {
             let mask = k(self, !MEMORY_READ_ONLY);
             self.s.m.bin(c, Bin::And, number, mask)
         };
+        // A writable 64 KiB page can contain several compact native
+        // placements. Authorize the complete store against this dispatch's
+        // exact declared ranges, not a previous dispatch's page claims.
+        let copy=if write_bytes!=0 && super::native_write_scope::enabled(){
+            let scope=self.s.root_srv_handle(super::native_write_scope::SLOT);
+            let native=super::native_write_scope::in_aperture(&mut self.s,c,scope,page);
+            let nonzero=self.s.m.cmp(c,pred::NE,copy,zero);
+            let check=self.s.m.bin(c,Bin::And,native,nonzero);
+            let at=self.begin_guarded(Some(check));
+            let allowed=super::native_write_scope::allows(&mut self.s,self.cur,scope,lo,hi,write_bytes);
+            let inside=self.s.m.select(self.cur,allowed,copy,zero);
+            self.end_guarded(at,&[(inside,copy)])[0]
+        }else{copy};
+        let c=self.cur;
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         // The builder's threads read what others of the dispatch wrote (a
@@ -5112,7 +5127,7 @@ impl<'a> Lower<'a> {
         src: &Source,
         off: V,
         guard: Option<V>,
-        store: bool,
+        write_bytes: u32,
     ) -> Option<(V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
@@ -5140,7 +5155,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store);
+        let (h, byte) = self.memory(sum, hi, guard, write_bytes);
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -5239,7 +5254,7 @@ impl<'a> Lower<'a> {
         let guard = self.memory_guard(b, i).expect("a proven cluster guard");
         self.root_copy = None;
         let (lo, hi) = self.address_plus(lo, hi, offset);
-        let (handle, start) = self.memory_view(lo, hi, guard, false, true, count);
+        let (handle, start) = self.memory_view(lo, hi, guard, 0, true, count);
         let c = self.cur;
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let loads = &loads[..count];
@@ -5343,7 +5358,7 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let (h, byte) = self.memory(lo, hi, guard, 0);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -5365,7 +5380,7 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
+            let (h, byte) = self.memory(lo, hi, guard, u32::from(n)*4);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
@@ -5398,7 +5413,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
+        let (h, byte) = self.memory(lo, hi, guard, 4);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
@@ -5540,7 +5555,7 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, 1);
+            let (h, byte) = self.memory_view(lo, hi, None, 0, nonuniform, 1);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -10812,7 +10827,7 @@ impl<'a> Lower<'a> {
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
                 && super::builder_bounds();
             let mut root = false;
-            let h = match self.root_memory(src, addr, None, false) {
+            let h = match self.root_memory(src, addr, None, 0) {
                 Some((h, byte)) => {
                     addr = byte;
                     root = true;
@@ -18326,7 +18341,15 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
+            // Typed stores through a spilled pointer have no proven byte
+            // extent in this ABI. Do not silently authorize an approximation.
+            if typed && store && super::native_write_scope::enabled(){
+                return Err("unproved typed store through a native address directory");
+            }
+            let write_bytes=if atomic.is_some(){4}
+                else if store{narrow.map_or(u32::from(count)*4,|(bits,_)|u32::from(bits)/8)}
+                else{0};
+            if let Some((_, byte)) = self.root_memory(src, off, guard, write_bytes) {
                 off = byte;
             }
         }

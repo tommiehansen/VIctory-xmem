@@ -1,0 +1,28 @@
+name: DR XV dispatch-local native write scope
+on:
+  push:
+    branches:
+      - 'dev/dr15-scoped-directory-writes-20261208'
+permissions:
+  contents: read
+jobs:
+  scope:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo check --locked -p victory --features diagnostics
+      - run: cargo test --locked -p victory-shader --lib dr15_native_scope_encoding -- --nocapture
+      - name: Actual emitted DXIL range membership
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-shader --lib dr15_native_scope_shader_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath scope.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path scope.log -Pattern 'DR15_NATIVE_SCOPE_SHADER_EXACT cases=112 carry=1 neighbors=1 width=1' -Quiet)) { exit 1 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-scope
+          path: scope.log

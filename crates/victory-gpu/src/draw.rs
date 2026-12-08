@@ -2084,6 +2084,7 @@ impl State {
         }
         crate::memory::ready(
             list, heap, &addresses, &written, &constants, use_, t.threads,
+            t.host.root_srvs.contains(&victory_shader::emit::native_write_scope::SLOT),
         )
     }
 
@@ -2618,6 +2619,11 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && slot == victory_shader::emit::native_write_scope::SLOT {
+                        let Some(gpu)=memory.as_ref().and_then(|m|m.write_scope)else{return false;};
+                        unsafe{self.sent.set(list,compute,param,Arg::Srv,gpu);}
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
