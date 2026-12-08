@@ -214,6 +214,7 @@ pub(super) struct TableCache<P, R> {
     scratch_named: Vec<usize>,
     scratch_slots: Vec<u32>,
     slot_cooldown: u32,
+    cooldown_edges: Option<(u64, u64)>,
     pub(super) left_out: usize,
     pub(super) stats: RemapStats,
 }
@@ -231,6 +232,7 @@ impl<P, R> Default for TableCache<P, R> {
             scratch_named: Vec::new(),
             scratch_slots: Vec::new(),
             slot_cooldown: 0,
+            cooldown_edges: None,
             left_out: 0,
             stats: RemapStats::default(),
         }
@@ -290,9 +292,19 @@ impl<P, R> TableCache<P, R> {
             }
             self.scratch_slots.clear();
             if self.slot_cooldown!=0 {
+                // A changing boundary is sufficient proof that the next
+                // stable-slot prediction cannot reuse the previous layout.
+                // Keep using the exact original rebuild while churn persists.
+                let edges=self.scratch_live.first().zip(self.scratch_live.last())
+                    .map(|(first,last)|(first.0,last.0));
+                if edges!=self.cooldown_edges {
+                    self.slot_cooldown=64;
+                    self.cooldown_edges=edges;
+                }
                 self.slot_cooldown-=1;
                 build_entries_into(&mut self.entries,cap,&self.scratch_live,&mut self.scratch_named);
             } else if len<=SCRATCH_KEEP_MAX_SLOTS {
+                self.cooldown_edges=None;
                 self.scratch_slots.reserve(len);
                 build_entries_recorded(&mut self.entries,cap,&self.scratch_live,&mut self.scratch_named,
                     |slot|self.scratch_slots.push(slot as u32));
@@ -904,6 +916,29 @@ mod tests {
         }
         assert_eq!(table.slot_cooldown,0);
         assert_eq!(table.scratch_slots.len(),1);
+    }
+
+    #[test]
+    fn stable_slots_do_not_record_again_during_continuous_boundary_churn() {
+        let mut table=TableCache::<(),()>::default();
+        for step in 0..256 {
+            let live=[(256+256*(step%2),4096+step),(1024,8192)];
+            let (entries,named)=table_entries(table_cap(live.len()),&live);
+            assert_eq!(table.build_entries_from_live(|out|{out.extend_from_slice(&live);0}),named.as_slice());
+            assert_eq!(table.entries,entries);
+            if step>0 {
+                assert!(table.scratch_slots.is_empty());
+                assert_eq!(table.slot_cooldown,63);
+            }
+        }
+        let stable=[(512,4351),(1024,8192)];
+        for _ in 0..66 {
+            let (entries,named)=table_entries(table_cap(stable.len()),&stable);
+            assert_eq!(table.build_entries_from_live(|out|{out.extend_from_slice(&stable);0}),named.as_slice());
+            assert_eq!(table.entries,entries);
+        }
+        assert_eq!(table.slot_cooldown,0);
+        assert_eq!(table.scratch_slots.len(),stable.len());
     }
 
     #[test]
