@@ -1991,7 +1991,6 @@ pub(crate) fn ready(
             let view=crate::semantic_observer::piece_tail(at)?;
             if view.read_only || !m.map(at/PAGE){return None;}
             if scoped_writes && !scoped_ranges.contains(&(at,view.len)){
-                if scoped_ranges.len()==victory_shader::emit::native_write_scope::MAX_RANGES{return None;}
                 scoped_ranges.push((at,view.len));
             }
             let written=crate::semantic_observer::declare_piece_directory_writer(list,at,view.len)?;

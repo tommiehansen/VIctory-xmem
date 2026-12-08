@@ -20,7 +20,7 @@ jobs:
         run: |
           cargo test --locked --profile diag -p victory-shader --lib dr15_native_scope_shader_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath scope.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Select-String -Path scope.log -Pattern 'DR15_NATIVE_SCOPE_SHADER_EXACT cases=112 carry=1 neighbors=1 width=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path scope.log -Pattern 'DR15_NATIVE_SCOPE_SHADER_EXACT cases=148 carry=1 neighbors=1 width=1' -Quiet)) { exit 1 }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

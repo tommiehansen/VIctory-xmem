@@ -5067,7 +5067,8 @@ impl<'a> Lower<'a> {
             let nonzero=self.s.m.cmp(c,pred::NE,copy,zero);
             let check=self.s.m.bin(c,Bin::And,native,nonzero);
             let at=self.begin_guarded(Some(check));
-            let allowed=super::native_write_scope::allows(&mut self.s,self.cur,scope,lo,hi,write_bytes);
+            let (allowed,next)=super::native_write_scope::allows(&mut self.s,self.cur,scope,lo,hi,write_bytes);
+            self.cur=next;
             let inside=self.s.m.select(self.cur,allowed,copy,zero);
             self.end_guarded(at,&[(inside,copy)])[0]
         }else{copy};
