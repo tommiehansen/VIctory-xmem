@@ -87,6 +87,10 @@ use windows::core::{Interface, s};
 use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
+pub(crate) mod lean_real;
+mod decoded_cache;
+use decoded_cache::DecodedCache;
+
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
 /// host DXR 1.1 structures too, and the translator lifts the console's
@@ -4330,11 +4334,18 @@ impl<T: Clone> Ledger<T> {
     fn catch_up(&mut self, seq: u64) {
         self.at = seq;
         let n = self.frees.partition_point(|f| f.0 < seq);
-        let due: Vec<(u64, u64, u64)> = self.frees.drain(..n).collect();
-        for (_, lo, hi) in due {
+        if n == 0 { return; }
+        if n >= 16 && n <= 64 && (16..=256).contains(&self.map.len())
+            && self.try_bounded_disjoint_frees(n)
+        {
+            return;
+        }
+        for (_, lo, hi) in self.frees.drain(..n) {
+            let width = hi.saturating_sub(lo);
+            if width == 0 || self.map.is_empty() { continue; }
             let mut blas = false;
             self.map.retain(|&va, p| {
-                let keep = !(lo <= va && va < hi);
+                let keep = va.wrapping_sub(lo) >= width;
                 blas |= !keep && p.blas;
                 keep
             });
@@ -4342,6 +4353,41 @@ impl<T: Clone> Ledger<T> {
                 self.version += 1;
             }
         }
+    }
+
+    // disjoint address-ordered ranges can share one discovery scan.
+    // retain the original free order, per-range version bumps and drop ownership.
+    #[inline(never)]
+    fn try_bounded_disjoint_frees(&mut self, n: usize) -> bool {
+        let due = &self.frees[..n];
+        if due.iter().any(|&(_, lo, hi)| lo >= hi)
+            || due.windows(2).any(|w| w[0].2 > w[1].1)
+        {
+            return false;
+        }
+        let mut keys = [(0usize, 0usize, 0u64); 256];
+        let mut count = 0;
+        for (ordinal, &va) in self.map.keys().enumerate() {
+            let at = due.partition_point(|&(_, lo, _)| lo <= va);
+            if at != 0 && va < due[at - 1].2 {
+                keys[count] = (at - 1, ordinal, va);
+                count += 1;
+            }
+        }
+        keys[..count].sort_unstable();
+        let mut pos = 0;
+        for index in 0..n {
+            let mut blas = false;
+            while pos < count && keys[pos].0 == index {
+                if let Some(placed) = self.map.remove(&keys[pos].2) {
+                    blas |= placed.blas;
+                }
+                pos += 1;
+            }
+            if blas { self.version += 1; }
+        }
+        self.frees.drain(..n);
+        true
     }
 
     /// The events of call `seq`, in their order.
@@ -5328,7 +5374,7 @@ struct HwRtManager {
     /// Decoded title meshlet indices (`(ib, icount, flip)`): a skinned BLAS
     /// is built again every frame from the same ones. (Before, the vertex
     /// count was part of the key: the decoding no longer depends on it.)
-    decoded_ibs: RwLock<HashMap<(u64, u32, bool), Arc<DecodedIb>>>,
+    decoded_ibs: RwLock<DecodedCache<Arc<DecodedIb>>>,
     /// The largest index of a title index buffer seen (a hint only for
     /// widening the vertex view: the indices a build reads are copied on
     /// the card against the count given, and what that changes is counted
@@ -5522,6 +5568,19 @@ pub(crate) fn report_line(frames: f64) {
         tracing::error!("hardware RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
         return;
     };
+    let (cache_stats, expired) = {
+        let mut cache = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+        let expired = cache.trim_idle(now_ms());
+        (cache.stats(), expired)
+    };
+    drop(expired);
+    tracing::info!(
+        entries = cache_stats.entries, charged_bytes = cache_stats.bytes, peak_charged_bytes = cache_stats.peak,
+        budget_bytes = decoded_cache::BUDGET, hits = cache_stats.hits, misses = cache_stats.misses,
+        evicted = cache_stats.evicted, expired = cache_stats.expired, freed = cache_stats.freed,
+        oversized = cache_stats.oversized, stale = cache_stats.stale,
+        "hardware RT decoded meshlet upload cache (cache ownership only; 64 KiB allocation charge)"
+    );
     let (blas, tlas) = {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
         map.values()
@@ -6466,7 +6525,7 @@ impl HwRtManager {
             registry: RwLock::new(HashMap::new()),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
-            decoded_ibs: RwLock::new(HashMap::new()),
+            decoded_ibs: RwLock::new(DecodedCache::new(decoded_cache::BUDGET)),
             validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
@@ -8012,10 +8071,14 @@ impl HwRtManager {
         flip_winding: bool,
     ) -> Result<(u64, u32, u32, ID3D12Resource), &'static str> {
         let key = (ib_va & !3, icount, flip_winding);
-        if let Some(entry) = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            list.keep(&entry.buffer);
-            return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone()));
-        }
+        let epoch = {
+            let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get(&key, now_ms()) {
+                list.keep(&entry.buffer);
+                return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone()));
+            }
+            cache.epoch()
+        };
         let mut bytes = Vec::new();
         let decoded = decode_title_meshlet_ib(ib_va, icount, flip_winding, &mut bytes)?;
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -8027,6 +8090,10 @@ impl HwRtManager {
         let gpu_va = unsafe {
             let mut ptr = std::ptr::null_mut();
             buffer.Map(0, None, Some(&mut ptr)).map_err(|_| NO_MEMORY)?;
+            if ptr.is_null() {
+                buffer.Unmap(0, None);
+                return Err(NO_MEMORY);
+            }
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
             buffer.Unmap(0, None);
             buffer.GetGPUVirtualAddress()
@@ -8034,7 +8101,8 @@ impl HwRtManager {
         let entry = Arc::new(DecodedIb { buffer, gpu_va, icount: decoded.icount, max_index: decoded.max_index });
         list.keep(&entry.buffer);
         let ret = (entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone());
-        self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
+        let evicted = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(epoch, key, entry, width.next_multiple_of(64 << 10), now_ms());
+        drop(evicted);
         STATS[9].fetch_add(1, Ordering::Relaxed);
         Ok(ret)
     }
@@ -9682,8 +9750,10 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
     }
-    let Some(mgr) = manager() else { return };
     let (lo, hi) = (at as u64, (at as u64).saturating_add(len as u64));
+    // lean-builder decisions happen before the HWRT tap
+    crate::builder_lean::title_memory_freed(lo, hi);
+    let Some(mgr) = manager() else { return };
     let inside = |va: u64| lo <= va && va < hi;
     // (Diagnostics: the TLAS addresses among those dropped.)
     let mut tlases = Vec::new();
@@ -9720,7 +9790,8 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
             );
         }
     }
-    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
+    let evicted = mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).forget(lo, hi);
+    drop(evicted);
     mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
     if removed > 0 {
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
@@ -10740,6 +10811,138 @@ mod tests {
         assert_eq!(*blas.writes.lock().unwrap(), Writes { count: 2, most: 1 << 20 });
         assert_eq!(blas.sizing(Want::Write(600 << 10)), (1 << 20, Sizing::Several));
         assert_eq!(buffer_size(1 << 20, Writes { count: 1, most: 1 << 20 }, Want::Write(1)), (256, Sizing::Real));
+    }
+
+    // Exact original Foundation catch-up, without the temporary-allocation optimization.
+    fn collecting_catch_up(ledger: &mut Ledger<u64>, seq: u64) {
+        ledger.at = seq;
+        let n = ledger.frees.partition_point(|f| f.0 < seq);
+        let due: Vec<(u64, u64, u64)> = ledger.frees.drain(..n).collect();
+        for (_, lo, hi) in due {
+            let mut blas = false;
+            ledger.map.retain(|&va, p| {
+                let keep = !(lo <= va && va < hi);
+                blas |= !keep && p.blas;
+                keep
+            });
+            if blas {
+                ledger.version += 1;
+            }
+        }
+    }
+
+    fn drain_fixture(n: usize, hits: bool) -> Ledger<u64> {
+        let mut ledger = Ledger::new();
+        if hits {
+            for i in 0..n {
+                let va = 0x10000 + (i as u64) * 256;
+                ledger.apply(1, &[built(va, i as u64 + 1, i as u64 + 100, FLAG_ALLOW_COMPACT)]);
+            }
+        }
+        // Keep a future free in the queue, including the zero-due control.
+        ledger.free(3, 0x800000, 0x800100);
+        for i in (0..n).rev() {
+            let va = 0x10000 + (i as u64) * 256;
+            ledger.free(2, va, va + 256);
+        }
+        ledger
+    }
+
+    #[test]
+    fn ledger_drain_matches_collecting_oracle() {
+        for n in [0, 1, 8, 64] {
+            for hits in [false, true] {
+                let mut a = drain_fixture(n, hits);
+                let mut b = drain_fixture(n, hits);
+                for seq in [2, 3, 4] {
+                    collecting_catch_up(&mut a, seq);
+                    b.catch_up(seq);
+                    assert_eq!((a.at, a.version, a.map.len(), a.frees.len()),
+                               (b.at, b.version, b.map.len(), b.frees.len()));
+                    assert!(a.map.iter().all(|(key, value)| b.map.get(key).is_some_and(|v| v.serial == value.serial && v.host == value.host)));
+                    assert_eq!(a.frees,b.frees);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_bounded_disjoint_frees_match_original_with_mixed_and_surviving_entries() {
+        for mode in 0..5 {
+            let make = || {
+                let mut ledger = Ledger::new();
+                for i in 0..128u64 {
+                    let va = 0x10000 + i * 128;
+                    let mut placed = Placed::new(i + 1, i + 100, i % 3 != 0, 0, Vec::new());
+                    placed.seq = 1;
+                    ledger.map.insert(va, placed);
+                }
+                for i in (0..32u64).rev() {
+                    let lo = 0x10000 + i * 256;
+                    let hi = lo + if mode == 1 { 384 } else if mode == 2 { 0 } else { 128 };
+                    ledger.free(2, if mode == 3 { 0x20000 - lo } else { lo }, hi);
+                }
+                ledger.free(4, 0x10000, 0x20000);
+                ledger
+            };
+            let mut a = make();
+            let mut b = make();
+            for seq in [3, 5] {
+                collecting_catch_up(&mut a, seq);
+                b.catch_up(seq);
+                assert_eq!((a.at, a.version, a.map.len(), &a.frees),
+                           (b.at, b.version, b.map.len(), &b.frees));
+                assert!(a.map.iter().all(|(k, p)| b.map.get(k).is_some_and(|q|
+                    (p.serial, p.host, p.blas) == (q.serial, q.host, q.blas))));
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_span_specialization_matches_original_bounds_and_layouts() {
+        for (lo,hi) in [(0,0),(u64::MAX,1),(0x10000,0x10100),
+                        (u64::MAX-256,u64::MAX),(0,u64::MAX)] {
+            let make=|| {
+                let mut ledger=Ledger::new();
+                for (i,va) in [0,0x10000,0x10100,u64::MAX-1,u64::MAX].into_iter().enumerate() {
+                    ledger.apply(1,&[built(va,i as u64+1,i as u64+100,FLAG_ALLOW_COMPACT)]);
+                }
+                ledger.free(2,lo,hi);
+                ledger
+            };
+            let mut a=make();
+            let mut b=make();
+            collecting_catch_up(&mut a,3);
+            b.catch_up(3);
+            assert_eq!((a.at,a.version,a.frees,a.map.len()),(b.at,b.version,b.frees,b.map.len()));
+            assert!(a.map.iter().all(|(k,v)|b.map.get(k).is_some_and(|p|p.serial==v.serial&&p.host==v.host)));
+        }
+    }
+
+    #[test]
+    #[ignore = "paired synthetic timing"]
+    fn ledger_drain_paired_bench() {
+        for n in [0, 1, 8, 64] {
+            for hits in [false, true] {
+                for block in 0..16 {
+                    for optimized in if block % 2 == 0 { [false, true, true, false] } else { [true, false, false, true] } {
+                        let mut ledgers: Vec<_> = (0..256).map(|_| drain_fixture(n, hits)).collect();
+                        let start = std::time::Instant::now();
+                        for ledger in &mut ledgers {
+                            let ledger = std::hint::black_box(ledger);
+                            if optimized { ledger.catch_up(3); }
+                            else { collecting_catch_up(ledger, 3); }
+                        }
+                        let ns = start.elapsed().as_nanos();
+                        for ledger in &ledgers {
+                            assert_eq!(ledger.frees.len(), 1);
+                            assert_eq!(ledger.map.len(), 0);
+                        }
+                        println!("LEDGER_DRAIN,{n},{hits},{block},{optimized},{ns}");
+                    }
+                }
+            }
+        }
     }
 
     // --- Compaction of the title's COMPACT copies at a card point ---
