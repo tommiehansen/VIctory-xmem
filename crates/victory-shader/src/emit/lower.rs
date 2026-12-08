@@ -36,6 +36,10 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(test)]
+#[path = "atomic_census.rs"]
+mod atomic_census;
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -19234,6 +19238,27 @@ impl<'a> Lower<'a> {
                 } else {
                     vals[0]
                 };
+                // Test-only closed-dispatch contract; never infer that an
+                // ordinary guest UAV has no external intermediate observer.
+                #[cfg(test)]
+                if !returns && !log_write && name == "buffer_atomic_add"
+                    && !(self.x.native.wave64 && host_max_wave() == 32)
+                    && atomic_census::elected_pilot(self.x) {
+                    self.s.flags |= flags::WAVE_OPS;
+                    let k = self.s.m.i8(0);
+                    let u = self.s.m.i8(1);
+                    let sum = self.s.op(self.cur, "waveActiveOp.i32",
+                        Attr::NoUnwind, i32t, 119, &[x, k, u]);
+                    let first = self.s.op(self.cur, "waveIsFirstLane",
+                        Attr::NoUnwind, self.s.t.i1, 110, &[]);
+                    let elected = self.begin_guarded(Some(first));
+                    args.push(sum);
+                    self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind,
+                        i32t, 78, &args);
+                    self.end_guarded(elected, &[]);
+                    self.end_guarded(at, &[]);
+                    return Ok(());
+                }
                 args.push(x);
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args)
