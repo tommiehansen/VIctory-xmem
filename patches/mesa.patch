@@ -1686,10 +1686,10 @@ index ea78270..7fc41ef 100644
 +      um->bos = bos;
 +      um->bo_capacity = capacity;
 +   }
-+   if (!um->bo_count)
-+      um->bo_owner = ws;
-+   else if (um->bo_owner != ws)
-+      um->bo_owner = NULL;
++   /* common-owner hot path needs only one comparison. */
++   if (um->bo_owner != ws)
++      um->bo_owner = um->bo_count ? NULL : ws;
++
 +   um->bos[um->bo_count++] = bo;
 +   p_atomic_set(&bo->um_listed, true);
 +   bo->um_ws = ws;
