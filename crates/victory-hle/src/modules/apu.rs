@@ -234,8 +234,10 @@ fn decode_threads() -> usize {
 }
 
 /// The decoding threads' queue, started with the first command.
-fn decode_queue() -> &'static Mutex<mpsc::Sender<Job>> {
-    static QUEUE: OnceLock<Mutex<mpsc::Sender<Job>>> = OnceLock::new();
+static READY_JOBS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn decode_queue() -> &'static mpsc::Sender<Job> {
+    static QUEUE: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
     QUEUE.get_or_init(|| {
         let (send, receive) = mpsc::channel::<Job>();
         let receive = Arc::new(Mutex::new(receive));
@@ -250,12 +252,13 @@ fn decode_queue() -> &'static Mutex<mpsc::Sender<Job>> {
                             Ok(job) => job,
                             Err(_) => return,
                         };
+                        READY_JOBS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                         run_ready(job);
                     }
                 })
                 .expect("audio decode thread");
         }
-        Mutex::new(send)
+        send
     })
 }
 
@@ -264,16 +267,28 @@ fn send_ready(job: Job) -> Result<(), Job> {
     if decode_threads() == 0 {
         return Err(job);
     }
-    lock(decode_queue()).send(job).map_err(|e| e.0)
+    READY_JOBS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    decode_queue().send(job).map_err(|e| {
+        READY_JOBS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        e.0
+    })
 }
 
 fn run_ready(mut job: Job) {
+    let mut consecutive = 0usize;
     loop {
         let shared = job.shared.clone();
         let stream = job.id.stream as usize;
         run(job);
         let next = lock(&shared.pending[stream]).next();
         let Some(next) = next else { return };
+        // Continue a short local burst when no other ready stream is queued.
+        // Bound the burst so a newly arriving stream cannot be starved.
+        consecutive += 1;
+        if consecutive < 4 && READY_JOBS.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            job = next;
+            continue;
+        }
         // Requeue the next head so other ready streams also get a turn.
         match send_ready(next) {
             Ok(()) => return,
@@ -540,6 +555,8 @@ pub(crate) extern "system" fn XApuEnqueueCommand(
     if let Some(job) = ready {
         if let Err(job) = send_ready(job) {
             run_ready(job);
+            // In synchronous mode this head has already finished here.
+            if synchronous { return S_OK; }
         }
     }
     if let Some(slot) = sync_slot {
