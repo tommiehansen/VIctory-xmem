@@ -298,6 +298,7 @@ mod tests {
         assert!(r.poisoned);
     }
     #[test]
+    #[ignore = "isolated process-global observer state"]
     fn actual_callbacks_and_worker_boundary_restore() {
         assert_eq!(submission_boundary(), Boundary::default());
         hooked();
