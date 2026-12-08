@@ -468,20 +468,26 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         }
         return 0;
     };
-    static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> =
-        std::sync::Mutex::new(Vec::new());
-    if let Ok(mut seen) = SEEN.lock()
-        && !seen.contains(&std::mem::discriminant(&what))
-    {
-        seen.push(std::mem::discriminant(&what));
-        if what != ConsoleOnly::Ud2 {
-            tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "a console CPU instruction this CPU lacks: emulated (logged once)");
-        }
+    // Each instruction family logs at most once. Already-seen instructions
+    // need only a relaxed load; the first observer claims the bit atomically.
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let bit = 1u64 << match what {
+        ConsoleOnly::Ud2 => return 0,
+        ConsoleOnly::Clwb => 0,
+        ConsoleOnly::Clzero => 1,
+        ConsoleOnly::ClzeroLoop { .. } => 2,
+        ConsoleOnly::Rdpru => 3,
+        ConsoleOnly::Rdpid(_) => 4,
+        ConsoleOnly::Monitorx => 5,
+        ConsoleOnly::Mwaitx => 6,
+        ConsoleOnly::Extrq { .. } => 7,
+        ConsoleOnly::Insertq { .. } => 8,
+    };
+    if SEEN.load(Relaxed) & bit == 0 && SEEN.fetch_or(bit, Relaxed) & bit == 0 {
+        tracing::warn!(instruction = ?what, at = format_args!("{rip:#x}"), "a console CPU instruction this CPU lacks: emulated (logged once)");
     }
     #[cfg(feature = "diagnostics")]
-    if what != ConsoleOnly::Ud2 {
-        sites::count(rip, what);
-    }
+    sites::count(rip, what);
     match what {
         ConsoleOnly::Ud2 => return 0,
         ConsoleOnly::Clwb => {
