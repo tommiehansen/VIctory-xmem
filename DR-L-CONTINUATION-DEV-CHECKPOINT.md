@@ -6,8 +6,8 @@ Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10
 
 | Old PR | Scope | Historical head | Required NEW tests | Status |
 |---|---|---|---|---|
-| [#580](https://github.com/lobomfz/VIctory-xmem/pull/580) | Placeholder classification cache | `de8eeb5ef7083d6d7dad57755ef435456f927f51` | Actual Windows VirtualQuery/guard path, ordered and fragmented runs, allocation boundaries, failed queries, exact held/absent classifications; paired timing and syscall counts. | extracted; native CI pending |
-| [#381](https://github.com/lobomfz/VIctory-xmem/pull/381) | Word-mask clean guard predicate | `628694f5f22b78aa0cdebb4342be27452703c955` | Actual guard calls, 2/64/256 blocks, dirty and remapped aliases, empty and word boundaries, unchanged cases, paired CPU timing. Independent from #580. | extracted; native CI pending |
+| [#580](https://github.com/lobomfz/VIctory-xmem/pull/580) | Placeholder classification cache | `de8eeb5ef7083d6d7dad57755ef435456f927f51` | Actual Windows VirtualQuery/guard path, ordered and fragmented runs, allocation boundaries, failed queries, exact held/absent classifications; paired timing and syscall counts. | PASS; handed off to PR #1 |
+| [#381](https://github.com/lobomfz/VIctory-xmem/pull/381) | Word-mask clean guard predicate | `628694f5f22b78aa0cdebb4342be27452703c955` | Actual guard calls, 2/64/256 blocks, dirty and remapped aliases, empty and word boundaries, unchanged cases, paired CPU timing. Independent from #580. | initial exact PASS; 256 remap confirmation pending |
 | [#565](https://github.com/lobomfz/VIctory-xmem/pull/565) | Packed BMI2 BC7 reconstruction | `11197f46d6d15f407913e741d10f58c41001483c` | Exact BC7 bytes including mode 4/5 rotation, dictionary and no-dictionary, AVX2/BMI2 activation, forced scalar/default-off/ARM64 fallback, paired full decode and packing on supported x86 CPU. Credit ReVIctory #55 and verify license. Extract only bcpack delta. | Windows and ARM64 PASS; private CPU pending |
 
 #580 and #381 share watch.rs; keep separate candidate branches and coordinate PR publication/requalification if either merges first. #565 historical PR diff includes unrelated ancestry: never import it; only extract scoped BC7 source and tests, no HWRT. Do not retry #795. Dev #2 remains on its own batch 1.
@@ -36,3 +36,14 @@ Windows 55 passed/0 failed/9 ignored both default and enabled; ARM64 52/0/8 both
 | Decode | 16384 | false | 9.651 | 6.874 | -28.81% |
 | Decode | 16384 | true | 9.444 | 6.818 | -27.77% |
 Pack range -79.76..-80.43%; decode -27.77..-29.87%. Unaffected BC1 paired +0.097%, A/A median absolute 4.322%. Actual current-main scalar lane decoder unchanged, not prior SIMD baseline. Source format audit [47960360640](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47960360640) succeeded after rustfmt; exact formatted blob c6148b7bae081c097405c90f399ecf6a276acc41 matches CI diff. Optional formatting-only source `3761ef0cc5532545b02f09bb414ba66aa49e28e6`, clean branch dev/batch2-565-delivery-20261208; timed source remains 92b0e134. Private CPU outstanding. All three source commits exactly one ahead/zero behind tested base, no old ancestry. No handoff yet.
+
+## #580 final PASS / handoff
+Windows 47959530036 success, debug/release split/private boundary and failed query exact; normal HLE and diagnostics checks. 80 actual protect_mapped paired samples, exact absent/held/protected/clean sets. Pooled median us, paired percentage and query counts:
+- Ordered 512: 170.300→12.700 (-92.43%), 512→1 calls, 16/16 wins.
+- Fragmented 180 blocks/48 reservations: 94.250→61.600 (-33.96%), 180→48, 16/16.
+- Ordinary 64: 18.750→3.450 (-81.55%), 64→1, 16/16.
+- Mixed 25/private replacement: 13.650→6.400 (-53.67%), 24→2, 15/16.
+- Singleton 1.550→1.500 (paired 0.00%), 1→1; no known regression.
+Artifact batch2-580-evidence. Handoff recorded in PR #1 register commit 4bbd0b45dca7863f385482ec302e957c9e37f062. Live main still 56f83d7a; no upstream publication by Dev.
+## #381 initial evidence, remap confirmation pending
+Windows 47959588791 success: 96 clean arms exact; 24/24 paired blocks won. 2 blocks 42.285→40.894 ns (-3.26%), 64 blocks 72.327→41.626 ns (-42.21%), 256 blocks 167.078→45.654 ns (-72.49%). Boundary/empty and dirty/alias/remap oracles passed. 96 paired dirty/remap tests: dirty 2/64/256 -0.146%, -2.842%, -9.466%; remap +0.159%, -0.255%, +0.584%. 256 remap A/A median absolute variation 0.452%, so positive median not waived. Independent test-only head ba6c691c6acec4f568617ce5a93e8e6752d003c3, [CI 47960915250](https://github.com/tommiehansen/VIctory-xmem/actions/runs/47960915250), 64 ABBA/BAAB and A/A blocks actual 256-remap guard (32 calls per arm) to confirm. Production unchanged. No handoff yet. #565 private CPU still queued; Windows/ARM64 and format audit completed. No HWRT or #795 retry.
