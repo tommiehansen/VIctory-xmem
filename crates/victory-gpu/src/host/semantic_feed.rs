@@ -881,6 +881,12 @@ fn dr15_submission_replay_exact() {
         _=>panic!("invalid native fence control"),
     };
     super::DR15_BLOCKING_FENCE.set(blocking);
+    let late_event=match std::env::var("DR15_REPLAY_LATE_EVENT").as_deref(){
+        Ok("0")=>false,
+        Ok("1")|Err(_)=>true,
+        _=>panic!("invalid completion event control"),
+    };
+    super::DR15_LATE_EVENT.set(late_event);
     let idle_proof=match std::env::var("DR15_REPLAY_IDLE_PROOF").as_deref(){
         Ok("0")=>false,
         Ok("1")|Err(_)=>true,
@@ -1018,8 +1024,10 @@ fn dr15_submission_replay_exact() {
             "native-only submission must not execute empty CPU deferred preparation");
         assert_eq!(super::DR15_BLOCKING_WAITS.swap(0,Ordering::Relaxed),u64::from(semantic && blocking),
             "native synchronous submissions must exercise the blocking D3D12 fence");
-        assert_eq!(super::DR15_EARLY_EVENTS.swap(0,Ordering::Relaxed),u64::from(semantic && !blocking),
-            "native synchronous explicit waits must register exactly one early completion event");
+        assert_eq!(super::DR15_EARLY_EVENTS.swap(0,Ordering::Relaxed),u64::from(semantic && !blocking && !late_event),
+            "early policy must register exactly one completion event");
+        assert_eq!(super::DR15_LATE_EVENTS.swap(0,Ordering::Relaxed),u64::from(semantic && !blocking && late_event),
+            "late policy must observe the exact fence or register one completion event");
         assert_eq!(super::DR15_SHARED_CLOCK.swap(0,Ordering::Relaxed),u64::from(semantic),
             "native-only synchronous consumers must reuse their real completion fence for the clock");
         if semantic {
@@ -1121,6 +1129,7 @@ fn dr15_submission_replay_exact() {
             m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12]);
     }
     println!("DR15_FENCE_CONTROL mode={mode} blocking={} frames={frames}",u8::from(blocking));
+    println!("DR15_LATE_EVENT_CONTROL mode={mode} late={} frames={frames}",u8::from(late_event));
     println!("DR15_IDLE_PROOF_CONTROL mode={mode} enabled={} frames={frames} exact=1",u8::from(idle_proof));
     if semantic && forced_separate.is_none() && !timing_control{
         assert_eq!(policy_counts,[0,0,(frames*3/4) as u64],

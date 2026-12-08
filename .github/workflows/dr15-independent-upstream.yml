@@ -1,10 +1,10 @@
-name: SGM - source-independent upstream replay comparator
+name: SGM - late completion event source-independent qualification
 on:
   push:
     branches:
-      - 'dev/dr15-independent-release-comparator-20261208'
+      - 'dev/dr15-late-fence-event-20261208'
 concurrency:
-  group: sgm-source-independent-replay-${{ github.ref }}
+  group: sgm-late-fence-event-${{ github.ref }}
   cancel-in-progress: true
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if ((git rev-parse 'd1416efbb16102d1ad25e2d7a2b38ae10648a642^').Trim() -ne 'f31bd1a5dbca386a3a3bb755f040b56abc4d49ac') { exit 1 }
           $candidatePaths = @(git diff --name-only f6695acb1ec93c8af5d255490880a2eab084e637 HEAD)
-          if (($candidatePaths -join ',') -ne '.github/workflows/dr15-independent-upstream.yml,validation/sgm-windows-compiler-cache.py') { exit 1 }
+          if (($candidatePaths -join ',') -ne '.github/workflows/dr15-independent-upstream.yml,crates/victory-gpu/src/host.rs,crates/victory-gpu/src/host/semantic_feed.rs,validation/sgm-windows-compiler-cache.py') { exit 1 }
           $paths = @(git diff --name-only 'd1416efbb16102d1ad25e2d7a2b38ae10648a642^' 'd1416efbb16102d1ad25e2d7a2b38ae10648a642')
           if (($paths -join ',') -ne 'crates/victory-gpu/src/host.rs,crates/victory-gpu/src/shadow.rs') { exit 1 }
           git worktree add --detach "$env:RUNNER_TEMP/dr15-baseline" d1416efbb16102d1ad25e2d7a2b38ae10648a642
@@ -120,6 +120,31 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if (-not (Select-String -Path "dr15-control-$i.log" -Pattern 'DR15_REPLAY_EXACT mode=baseline frames=1024 warmup=16 bytes=1048576' -Quiet)) { exit 1 }
           }
+      - name: Same native binary early and late completion control
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $out = Join-Path $env:RUNNER_TEMP 'dr15-binaries'
+          New-Item -ItemType Directory -Force dr15-fence | Out-Null
+          $blocks = @('0','1','1','0','1','0','0','1')
+          $env:DR15_REPLAY_MODE = 'semantic'
+          foreach ($i in 0..7) {
+            $env:DR15_REPLAY_LATE_EVENT = $blocks[$i]
+            $log = "dr15-fence/dr15-replay-$i.log"
+            & "$out/1.exe" host::semantic_feed::dr15_submission_replay_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_LATE_EVENT_CONTROL mode=semantic late=$($blocks[$i]) frames=1024" -Quiet)) { exit 1 }
+          }
+          # Relabel only exact parsed output for the original paired assessor.
+          foreach ($i in 0..7) {
+            if ($blocks[$i] -eq '0') {
+              $log = "dr15-fence/dr15-replay-$i.log"
+              (Get-Content $log -Raw).Replace('mode=semantic','mode=baseline') | Set-Content -Encoding utf8 $log
+            }
+          }
+          python validation/dr15-replay-assess.py --logs dr15-fence --require-no-regression --output dr15-fence/assessment.md
+          exit $LASTEXITCODE
       - name: Strict original timing decisions (separate source evidence)
         if: ${{ !cancelled() }}
         shell: pwsh
@@ -139,4 +164,5 @@ jobs:
             dr15-control-*.log
             dr15-replay-assessment.md
             dr15-aa-control.md
+            dr15-fence/
             windows-output/compiler-cache-report.json

@@ -5711,7 +5711,16 @@ impl Host {
         // it cannot complete before its Signal. This avoids registering a
         // kernel wake after the queue has already begun the consumer.
         // Keep all registration time inside the existing measured interval.
-        let early_event=shared_clock && !blocking_fence;
+        // A prearmed event can make a short synchronous consumer pay
+        // registration before dispatch and increase scheduler tail cost.
+        // Match upstream's post-Signal order; skip registration only
+        // after observing this exact consumer fence already complete.
+        #[cfg(not(test))]
+        let late_event=shared_clock && !blocking_fence;
+        #[cfg(test)]
+        let late_event=shared_clock && !blocking_fence && DR15_LATE_EVENT.get();
+        let early_event=shared_clock && !blocking_fence && !late_event;
+        let mut already_complete=false;
         // SAFETY: closed lists; the fence and event are ours.
         unsafe {
             if early_event{
@@ -5739,7 +5748,17 @@ impl Host {
             let clock_value=signalled.as_ref().ok().map(|_|*submitted);
             let waited=signalled.and_then(|()|{
                 if blocking_fence || early_event {Ok(())}
-                else {self.fence.SetEventOnCompletion(*submitted,self.event)}
+                else if late_event{
+                    #[cfg(test)]
+                    DR15_LATE_EVENTS.fetch_add(1,Ordering::Relaxed);
+                    let completed=self.fence.GetCompletedValue();
+                    if crate::semantic_heap::fence_complete(*submitted,completed){
+                        already_complete=true;
+                        Ok(())
+                    }else{
+                        self.fence.SetEventOnCompletion(*submitted,self.event)
+                    }
+                }else{self.fence.SetEventOnCompletion(*submitted,self.event)}
             });
             #[cfg(all(test,feature="diagnostics"))]
             if let Some(start)=signal_start {stamps::replay_signal(start.elapsed().as_nanos() as u64);}
@@ -5759,7 +5778,7 @@ impl Host {
                         }
                         #[cfg(test)]
                         DR15_BLOCKING_WAITS.fetch_add(1,Ordering::Relaxed);
-                    }else{
+                    }else if !already_complete{
                         WaitForSingleObject(self.event, INFINITE);
                     }
                     #[cfg(all(test,feature="diagnostics"))]
@@ -8112,10 +8131,13 @@ static DR15_SHARED_CLOCK:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU
 #[cfg(test)]
 static DR15_EARLY_EVENTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
+static DR15_LATE_EVENTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
 static DR15_BLOCKING_WAITS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 std::thread_local!{
     static DR15_BLOCKING_FENCE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+    static DR15_LATE_EVENT:std::cell::Cell<bool>=const{std::cell::Cell::new(true)};
 }
 #[cfg(test)]
 static DR15_CLOCK_WATCH_STARTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
