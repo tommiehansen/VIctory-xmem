@@ -10842,6 +10842,81 @@ mod tests {
         assert_eq!(buffer_size(1 << 20, Writes { count: 1, most: 1 << 20 }, Want::Write(1)), (256, Sizing::Real));
     }
 
+    // Compare the original collecting path against the production drain.
+    fn collecting_catch_up(ledger: &mut Ledger<u64>, seq: u64) {
+        ledger.at = seq;
+        let n = ledger.frees.partition_point(|f| f.0 < seq);
+        let due: Vec<_> = ledger.frees.drain(..n).collect();
+        for (_, spans) in due {
+            let mut blas = false;
+            ledger.map.invalidate(&spans, |_, p, _| blas |= p.blas);
+            if blas { ledger.version += 1; }
+        }
+    }
+
+    fn drain_fixture(n: usize, hits: bool) -> Ledger<u64> {
+        let mut ledger = Ledger::new();
+        if hits {
+            for i in 0..n {
+                let va = 0x10000 + (i as u64) * 256;
+                ledger.apply(1, &[built(va, i as u64 + 1, i as u64 + 100, FLAG_ALLOW_COMPACT)]);
+            }
+        }
+        // Keep a future free in the queue, including the zero-due control.
+        ledger.free(3, 0x800000, 0x800100);
+        for i in (0..n).rev() {
+            let va = 0x10000 + (i as u64) * 256;
+            ledger.free(2, va, va + 256);
+        }
+        ledger
+    }
+
+    #[test]
+    fn ledger_drain_matches_collecting_oracle() {
+        for n in [0, 1, 8, 64] {
+            for hits in [false, true] {
+                let mut a = drain_fixture(n, hits);
+                let mut b = drain_fixture(n, hits);
+                for seq in [2, 3, 4] {
+                    collecting_catch_up(&mut a, seq);
+                    b.catch_up(seq);
+                    assert_eq!((a.at, a.version, a.map.len(), a.frees.len()),
+                               (b.at, b.version, b.map.len(), b.frees.len()));
+                    assert!(a.map.iter().all(|(key, value)| b.map.get(key).is_some_and(|v| v.serial == value.serial && v.host == value.host)));
+                    for ((sa, ra), (sb, rb)) in a.frees.iter().zip(&b.frees) {
+                        assert_eq!((sa, ra.as_slice()), (sb, rb.as_slice()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "paired synthetic timing"]
+    fn ledger_drain_paired_bench() {
+        for n in [0, 1, 8, 64] {
+            for hits in [false, true] {
+                for block in 0..16 {
+                    for optimized in if block % 2 == 0 { [false, true, true, false] } else { [true, false, false, true] } {
+                        let mut ledgers: Vec<_> = (0..256).map(|_| drain_fixture(n, hits)).collect();
+                        let start = std::time::Instant::now();
+                        for ledger in &mut ledgers {
+                            let ledger = std::hint::black_box(ledger);
+                            if optimized { ledger.catch_up(3); }
+                            else { collecting_catch_up(ledger, 3); }
+                        }
+                        let ns = start.elapsed().as_nanos();
+                        for ledger in &ledgers {
+                            assert_eq!(ledger.frees.len(), 1);
+                            assert_eq!(ledger.map.len(), 0);
+                        }
+                        println!("LEDGER_DRAIN,{n},{hits},{block},{optimized},{ns}");
+                    }
+                }
+            }
+        }
+    }
+
     // --- Compaction of the title's COMPACT copies at a card point ---
 
     const SRC: u64 = 0x1000;
