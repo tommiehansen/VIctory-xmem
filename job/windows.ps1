@@ -5,7 +5,7 @@ $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $payload | Out-Null
 $specs = @(
     @{ name='baseline'; source='87b44a58beefbb273277cf87ab2192a7126f0d55'; path='crates/victory-gpu/src/host.rs'; blob='40da9d08a7762f6c599d8185c340bca546ecfa93'; fn='dr15_independent_upstream_exact'; end='let host=host()'; test='host::dr15_independent_upstream_exact' },
-    @{ name='semantic'; source='b50935d52966b126334dd6f355c9d7ba853d563c'; path='crates/victory-gpu/src/host.rs'; blob='a5b4edb96125c3cf6f4f45b0ccb397a53ec92661'; fn='dr15_title_native_replay_exact'; end='let host=host()'; test='host::dr15_title_native_replay_exact' }
+    @{ name='semantic'; source='a6e124a440f80b8aa73fd0e25c2653f49d26bc6c'; path='crates/victory-gpu/src/host.rs'; blob='59cc91c2b6f79b8f96d4e7ed6c7c364d491350f2'; fn='dr15_bounded_staging_replay_exact'; end='let host=host()'; test='host::dr15_bounded_staging_replay_exact' }
 )
 foreach ($spec in $specs) {
     $root = Join-Path $env:RUNNER_TEMP "dr15-$($spec.name)"
@@ -27,14 +27,21 @@ foreach ($spec in $specs) {
     $section = $src.Substring($start,$end-$start)
     if ([regex]::Matches($section,[regex]::Escape($old)).Count -ne 1) { throw 'adapter assertion mismatch' }
     $src = $src.Substring(0,$start)+$section.Replace($old,$new)+$src.Substring($end)
+    if ($spec.name -eq 'semantic') {
+        $baseStart = $src.IndexOf('fn dr15_independent_upstream_exact(')
+        $baseEnd = $src.IndexOf('let host=host()',$baseStart)
+        if ($baseStart -lt 0 -or $baseEnd -le $baseStart) { throw 'default-off fixture missing' }
+        $section = $src.Substring($baseStart,$baseEnd-$baseStart)
+        if ([regex]::Matches($section,[regex]::Escape($old)).Count -ne 1) { throw 'default-off adapter assertion mismatch' }
+        $src = $src.Substring(0,$baseStart)+$section.Replace($old,$new)+$src.Substring($baseEnd)
+    }
     [IO.File]::WriteAllText($full,$src,[Text.UTF8Encoding]::new($false))
     $changed = @(git -C $root diff --name-only)
     if ($changed.Count -ne 1 -or $changed[0] -ne $spec.path) { throw 'unexpected source change' }
     git -C $root diff -- $spec.path | Set-Content -Encoding utf8 (Join-Path $payload "$($spec.name)-adapter-only.patch")
     if ($spec.name -eq 'semantic') {
-        if ((git -C $root hash-object crates/victory-gpu/src/host/send/native_event.rs).Trim() -ne '58467d11b288b3ecd529baebc6e6ff12b91cebc4') { throw 'native staging mismatch' }
-        if ((git -C $root hash-object crates/victory-gpu/src/semantic_title.rs).Trim() -ne '055dbd0df00958eb679ca1611900ff531e3c44de') { throw 'title proof mismatch' }
-        if ((git -C $root hash-object crates/victory-gpu/src/shadow.rs).Trim() -ne 'cee8f9abbb9ee9372980b72f8e6571f7df8b77aa') { throw 'shadow mismatch' }
+        if ((git -C $root hash-object crates/victory-gpu/src/host/send.rs).Trim() -ne '0eedfea6f15b7ebb44567eab4997bcf1cc6859e1') { throw 'canonical staging mismatch' }
+        if ((git -C $root hash-object crates/victory-gpu/src/shadow.rs).Trim() -ne '035505b7ec7109538b230521a461c49cd2be9e42') { throw 'shadow mismatch' }
     }
     Push-Location $root
     try {
@@ -54,8 +61,9 @@ foreach ($spec in $specs) {
         $listed = @(& $exe --list)
         if (-not ($listed -contains "$($spec.test): test")) { throw 'test missing' }
         if ($spec.name -eq 'semantic') {
-            if (-not ($listed -contains 'host::dr15_title_native_fallback_and_flight_exact: test')) { throw 'actual fallback and async control missing' }
-            if (-not ($listed -contains 'host::send::native_event::dr15_native_cardplan_exact: test')) { throw 'historical cut and ordered control missing' }
+            if (-not ($listed -contains 'host::dr15_bounded_staging_flight_exact: test')) { throw 'actual fallback and async control missing' }
+            if (-not ($listed -contains 'host::send::dr15_bounded_layout_exact: test')) { throw 'bounded layout control missing' }
+            if (-not ($listed -contains 'host::dr15_independent_upstream_exact: test')) { throw 'default-off fixture missing' }
         }
         $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
         @("source=$($spec.source)","fixture=$($spec.blob)","sha256=$hash") | Set-Content -Encoding utf8 (Join-Path $payload "$($spec.name)-source.txt")
