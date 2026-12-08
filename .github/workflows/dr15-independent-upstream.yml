@@ -1,0 +1,136 @@
+name: SGM - source-independent upstream replay comparator
+on:
+  push:
+    branches:
+      - 'dev/dr15-independent-release-comparator-20261208'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: '1'
+      DR15_REPLAY_FRAMES: '1024'
+      VICTORY_HEAP_DEDUP: '0'
+      VICTORY_HEAP_JOURNAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify source and fetch independent baseline
+        shell: pwsh
+        run: |
+          git fetch --no-tags --depth=2 origin d1416efbb16102d1ad25e2d7a2b38ae10648a642
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ((git rev-parse 'd1416efbb16102d1ad25e2d7a2b38ae10648a642^').Trim() -ne 'f31bd1a5dbca386a3a3bb755f040b56abc4d49ac') { exit 1 }
+          if ((git rev-parse 'HEAD^').Trim() -ne 'f6695acb1ec93c8af5d255490880a2eab084e637') { exit 1 }
+          $paths = @(git diff --name-only 'd1416efbb16102d1ad25e2d7a2b38ae10648a642^' 'd1416efbb16102d1ad25e2d7a2b38ae10648a642')
+          if (($paths -join ',') -ne 'crates/victory-gpu/src/host.rs,crates/victory-gpu/src/shadow.rs') { exit 1 }
+          git worktree add --detach "$env:RUNNER_TEMP/dr15-baseline" d1416efbb16102d1ad25e2d7a2b38ae10648a642
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - run: rustup show
+      - name: Check shared Windows dependency cache
+        id: compiler_cache
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python validation/sgm-windows-compiler-cache.py plan
+      - name: Restore compiled dependencies
+        if: steps.compiler_cache.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.restore_path }}
+          run-id: ${{ steps.compiler_cache.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Start verified compiler object cache
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python validation/sgm-windows-compiler-cache.py start
+      - name: Build both exact source trees before timing
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $out = Join-Path $env:RUNNER_TEMP 'dr15-binaries'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $dirs = @("$env:RUNNER_TEMP/dr15-baseline", "$env:GITHUB_WORKSPACE")
+          foreach ($i in 0..1) {
+            Push-Location $dirs[$i]
+            try {
+              $rows = @(cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib --no-run --message-format=json)
+              $code = $LASTEXITCODE
+              foreach ($line in $rows) {
+                try { $row = $line | ConvertFrom-Json } catch { Write-Host $line; continue }
+                if ($row.reason -eq 'compiler-message') { Write-Host $row.message.rendered }
+              }
+              if ($code -ne 0) { exit $code }
+              $exe = @($rows | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
+              if ($exe.Count -ne 1) { throw 'expected one executable' }
+              Copy-Item $exe[0] "$out/$i.exe"
+              Get-FileHash "$out/$i.exe" -Algorithm SHA256 | Format-List
+            } finally { Pop-Location }
+          }
+      - name: Record compiler cache hits
+        id: compiler_snapshot
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python validation/sgm-windows-compiler-cache.py finish
+      - name: Disable compiler wrapper before timing
+        shell: pwsh
+        run: |
+          "RUSTC_WRAPPER=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Publish compiled dependency snapshot
+        if: steps.compiler_snapshot.outputs.publish == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.snapshot_path }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          include-hidden-files: true
+      - name: True upstream versus semantic replay and matched upstream A/A
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $out = Join-Path $env:RUNNER_TEMP 'dr15-binaries'
+          $blocks = @('baseline','semantic','semantic','baseline','semantic','baseline','baseline','semantic')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = $blocks[$i]
+            $log = "dr15-replay-$i.log"
+            if ($blocks[$i] -eq 'baseline') {
+              & "$out/0.exe" host::dr15_independent_upstream_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            } else {
+              & "$out/1.exe" host::semantic_feed::dr15_submission_replay_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
+            $env:DR15_REPLAY_MODE = 'baseline'
+            & "$out/0.exe" host::dr15_independent_upstream_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath "dr15-control-$i.log"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path "dr15-control-$i.log" -Pattern 'DR15_REPLAY_EXACT mode=baseline frames=1024 warmup=16 bytes=1048576' -Quiet)) { exit 1 }
+          }
+      - name: Strict original timing decisions (separate source evidence)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python validation/dr15-replay-assess.py --aa-control --output dr15-aa-control.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python validation/dr15-replay-assess.py --require-no-regression
+          $status = $LASTEXITCODE
+          if (Test-Path dr15-replay-assessment.md) { Get-Content dr15-replay-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sgm-source-independent-replay
+          path: |
+            dr15-replay-*.log
+            dr15-control-*.log
+            dr15-replay-assessment.md
+            dr15-aa-control.md
+            windows-output/compiler-cache-report.json
