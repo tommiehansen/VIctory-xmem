@@ -1,0 +1,15 @@
+name: Benchmark route startup readiness regression
+on:
+  push:
+    branches: ['fix/787-route-readiness-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-loader --all-targets
+      - run: cargo check --locked -p victory-loader --all-targets --features diagnostics
+      - run: cargo test --locked -p victory-loader --lib bench_route::tests -- --nocapture
+      - run: cargo test --locked -p victory-loader --lib keyboard_events::tests -- --nocapture
+      - run: cargo test --locked -p victory-core --lib bench::tests
