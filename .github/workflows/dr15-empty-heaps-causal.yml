@@ -1,0 +1,46 @@
+name: DR XV native empty descriptor round ablation
+on:
+  push:
+    branches:
+      - 'dev/dr15-empty-heaps-causal-20261208'
+permissions:
+  contents: read
+jobs:
+  causal:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [0, 1]
+    env:
+      VICTORY_D3D12_WARP: '1'
+      DR15_REPLAY_MODE: semantic
+      DR15_REPLAY_FRAMES: '1024'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Matched production route and identical A/A controls
+        shell: pwsh
+        run: |
+          $order = @('0','1','1','0','1','0','0','1')
+          if (${{ matrix.runner }} -eq 1) { [array]::Reverse($order) }
+          foreach ($kind in @('ab','aa')) {
+            New-Item -ItemType Directory -Force $kind | Out-Null
+            for ($i=0; $i -lt $order.Length; $i++) {
+              $env:DR15_REPLAY_EMPTY_HEAPS = if ($kind -eq 'aa') {'0'} else {$order[$i]}
+              $log = "$kind/replay-$i.log"
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+      - name: Strict causal assessment
+        shell: pwsh
+        run: python validation/dr15-empty-heaps-assess.py ${{ matrix.runner }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr15-empty-heaps-${{ matrix.runner }}
+          path: |
+            ab/*.log
+            aa/*.log
+          if-no-files-found: error
