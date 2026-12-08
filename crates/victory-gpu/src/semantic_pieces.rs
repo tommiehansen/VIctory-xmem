@@ -63,7 +63,7 @@ fn give(free: &mut BTreeMap<u32, u32>, mut first: u32, mut n: u32) {
 struct MapRange{start:usize,end:usize,stamp:u64,gpu_stamp:u64}
 
 #[cfg(windows)]
-struct MappedRange{range:MapRange,baseline:Vec<u8>}
+struct MappedRange{range:MapRange,baseline:Vec<u8>,current_stamp:u64,current_gpu_stamp:u64}
 #[cfg(windows)]
 impl std::ops::Deref for MappedRange{
     type Target=MapRange;
@@ -347,6 +347,12 @@ pub(crate) mod native {
     pub(crate) fn maps_active()->bool{ACTIVE_MAPS.load(Ordering::Acquire)!=0}
 
     pub(crate) struct MapLease{piece:Arc<Piece>,range:MapRange}
+    impl MapLease{
+        pub(crate) fn stamp(&self)->Option<u64>{
+            let mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
+            mapped.iter().find(|r|r.range==self.range).map(|r|r.current_stamp)
+        }
+    }
     impl Drop for MapLease{
         fn drop(&mut self){
             let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
@@ -382,7 +388,7 @@ pub(crate) mod native {
             let end=start.checked_add(len)?;
             let mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
             if self.read_stamp()!=Some(stamp) || mapped.iter().any(|r|
-                r.start<end && start<r.end && r.stamp!=stamp){return None;}
+                r.start<end && start<r.end && r.current_stamp!=stamp){return None;}
             let mut at=start;
             let mut gap=None;
             for r in &*mapped{
@@ -403,7 +409,7 @@ pub(crate) mod native {
             if start>=end{return None;}
             let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
             if self.read_stamp()!=Some(stamp) || mapped.iter().any(|r|
-                r.start<end && start<r.end && r.stamp!=stamp){return None;}
+                r.start<end && start<r.end && r.current_stamp!=stamp){return None;}
             let mut at=start;
             for r in &*mapped{
                 if r.end<=at{continue;}
@@ -431,7 +437,7 @@ pub(crate) mod native {
             src:Option<*const u8>,captured:(usize,usize))->Option<MapLease>{
             let end=start.checked_add(len)?;
             let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
-            if self.read_stamp()!=Some(stamp) || mapped.iter().any(|r|r.start<end && start<r.end && r.stamp!=stamp){return None;}
+            if self.read_stamp()!=Some(stamp) || mapped.iter().any(|r|r.start<end && start<r.end && r.current_stamp!=stamp){return None;}
             mapped.try_reserve(1).ok()?;
             if let Some(src)=src{
                 let (from,to)=captured;
@@ -483,13 +489,13 @@ pub(crate) mod native {
                 let from=start.max(old.start);
                 let to=end.min(old.end);
                 if from<to{
-                    if old.gpu_stamp!=gpu_stamp{return None;}
+                    if old.current_gpu_stamp!=gpu_stamp{return None;}
                     baseline[from-start..to-start].copy_from_slice(&old.baseline[from-old.start..to-old.start]);
                 }
             }
             if self.read_stamp()!=Some(stamp) || self.piece.submitted_writers.load(Ordering::Acquire)!=gpu_stamp{return None;}
             let at=mapped.partition_point(|r|r.start<=start);
-            mapped.insert(at,MappedRange{range,baseline});
+            mapped.insert(at,MappedRange{range,baseline,current_stamp:stamp,current_gpu_stamp:gpu_stamp});
             ACTIVE_MAPS.fetch_add(1,Ordering::Release);
             Some(MapLease{piece:self.piece.clone(),range})
         }
@@ -515,7 +521,7 @@ pub(crate) mod native {
                 bytes.resize(r.end-start,0);
                 if !unsafe{crate::safecopy::copy_event(bytes.as_mut_ptr(),start as *const u8,bytes.len())}{return None;}
                 if bytes.as_slice()==baseline{continue;}
-                if r.gpu_stamp!=gpu_stamp{return None;}
+                if r.current_gpu_stamp!=gpu_stamp{return None;}
                 let mut at=0;
                 while at<bytes.len(){
                     let end=(at+4096).min(bytes.len());
@@ -536,6 +542,50 @@ pub(crate) mod native {
             (self.piece.submitted_writers.load(Ordering::Acquire)==gpu_stamp).then_some((gpu_stamp,changes))
         }
 
+        pub(crate) fn synthetic_address(&self)->u64{self.piece.address}
+
+        // Snapshot the union of open scopes after the writer's actual
+        // submission stamp has advanced. Each interval is GPU-readable
+        // in this retained DEFAULT placement; gaps are not read back.
+        pub(crate) fn mapped_readback_plan(&self)->Option<(u64,u64,Vec<crate::semantic_memory::Span>)>{
+            let gpu_stamp=self.piece.submitted_writers.load(Ordering::Acquire);
+            let stamp=self.piece.write_stamp.load(Ordering::Acquire);
+            let mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
+            let mut merged:Vec<(usize,usize)>=Vec::new();
+            for r in mapped.iter(){
+                if r.current_gpu_stamp>=gpu_stamp{continue;}
+                match merged.last_mut(){
+                    Some(last) if r.start<=last.1=>last.1=last.1.max(r.end),
+                    _=>merged.push((r.start,r.end)),
+                }
+            }
+            let spans=merged.into_iter().map(|(a,b)|crate::semantic_memory::Span::new(a,b-a))
+                .collect::<Option<Vec<_>>>()?;
+            Some((gpu_stamp,stamp,spans))
+        }
+
+        // Land only scopes that are still live and have not already seen
+        // this writer. A later mapped generation must never be overwritten.
+        // Called with the live registry and mapping proofs held, after the
+        // fence that follows the separate readback command list.
+        pub(crate) unsafe fn land_mapped_readback(&self,gpu_stamp:u64,stamp:u64,
+            spans:&[(crate::semantic_memory::Span,usize)],src:*const u8)->bool{
+            let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
+            for r in mapped.iter_mut(){
+                if r.current_gpu_stamp>=gpu_stamp{continue;}
+                let Some((span,offset))=spans.iter().find(|(span,_)|span.start()<=r.start && r.end<=span.end())else{continue;};
+                let start=r.start;
+                let len=r.end-start;
+                let Some(offset)=offset.checked_add(start-span.start())else{return false;};
+                let data=unsafe{src.add(offset)};
+                if !unsafe{crate::safecopy::copy_event(start as *mut u8,data,len)}{return false;}
+                r.baseline.copy_from_slice(unsafe{std::slice::from_raw_parts(data,len)});
+                r.current_gpu_stamp=gpu_stamp;
+                r.current_stamp=stamp;
+            }
+            true
+        }
+
         pub(crate) fn mapped_stamp_current(&self,stamp:u64)->bool{
             self.piece.submitted_writers.load(Ordering::Acquire)==stamp
         }
@@ -545,7 +595,7 @@ pub(crate) mod native {
         pub(crate) fn mapped_published(&self,span:crate::semantic_memory::Span,bytes:&[u8]){
             let mut mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
             let stamp=self.piece.submitted_writers.load(Ordering::Acquire);
-            for r in mapped.iter_mut().filter(|r|r.gpu_stamp==stamp){
+            for r in mapped.iter_mut().filter(|r|r.current_gpu_stamp==stamp){
                 let from=span.start().max(r.start);
                 let to=span.end().min(r.end);
                 if from<to{
