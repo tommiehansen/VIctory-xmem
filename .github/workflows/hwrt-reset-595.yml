@@ -1,0 +1,75 @@
+name: HWRT Quant24 fresh qualification
+on:
+  push:
+    branches:
+      - hwrt/reset-595-quant24-f31bd1a5
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6d961a0241105dc185501f2fee917b6af9a105f7
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "6d961a0241105dc185501f2fee917b6af9a105f7"
+          test "$(git hash-object crates/victory-gpu/src/hwrt/quant24_cpu.rs)" = a2086e803588ad94a68b53fafcc3c6db12bce61e
+          test "$(git hash-object crates/victory-gpu/src/hwrt/quant24_cpu_bench.rs)" = 23a0710bcb5305cf4528f2b87cc4dfe99b3d9d22
+          cd crates/victory-gpu/src/hwrt
+          rustc +stable --edition=2024 --test -O quant24_cpu_bench.rs -o /tmp/quant24-cpu
+          /tmp/quant24-cpu --nocapture | tee quant24.log
+          python - <<'PY'
+          import re
+          from collections import defaultdict
+          from statistics import median
+          data=defaultdict(dict)
+          for line in open("quant24.log"):
+              m=re.fullmatch(r"quant24_cpu,(\d+),(\d+),(original|simd),(\d+)\s*",line)
+              if m:
+                  n,block,arm,ns=m.groups()
+                  data["simd",n][int(block),arm]=int(ns)
+              m=re.fullmatch(r"quant24_fallback,(\d+),(\d+),(\d+),(original|candidate),(\d+)\s*",line)
+              if m:
+                  n,stride,block,arm,ns=m.groups()
+                  data["fallback",n+"_"+stride][int(block),arm]=int(ns)
+          assert set(data)=={("simd",str(n)) for n in (128,256,1024,8192,65536)}|{("fallback",s) for s in ("3_8","32_8","127_8","128_12","1024_16")}
+          failures=0
+          for key,rows in sorted(data.items()):
+              arm="simd" if key[0]=="simd" else "candidate"
+              assert set(rows)=={(i,a) for i in range(8) for a in ("original",arm)}
+              assert min(rows.values())>0
+              deltas=[100*(rows[i,arm]/rows[i,"original"]-1) for i in range(8)]
+              print("QUANT24_GATE",key,median(deltas),"wins",sum(x<0 for x in deltas))
+              failures+=median(deltas)>0
+          assert failures==0,("positive timing gates",failures)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quant24-native
+          path: crates/victory-gpu/src/hwrt/quant24.log
+  windows:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6d961a0241105dc185501f2fee917b6af9a105f7
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 305dfcb828b253566b99edf4a9022ff6b87c5271
+          git diff HEAD^ HEAD --check
+          cargo check --locked --release -p victory-gpu -p victory-hle --all-targets --features diagnostics
+          cargo test --locked --release -p victory-gpu --lib hwrt -- --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib quant24_cpu_auto_exact_original_geometry_and_classes -- --nocapture
+          cargo test --locked --release -p victory-hle --lib xboxbvh -- --test-threads=1
