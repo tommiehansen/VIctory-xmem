@@ -4,8 +4,8 @@ $env:CARGO_INCREMENTAL = '0'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $payload | Out-Null
 $specs = @(
-    @{ name='baseline'; source='87b44a58beefbb273277cf87ab2192a7126f0d55'; path='crates/victory-gpu/src/host.rs'; blob='40da9d08a7762f6c599d8185c340bca546ecfa93'; fn='dr15_independent_upstream_exact'; end='let host=host()'; test='host::dr15_independent_upstream_exact' },
-    @{ name='semantic'; source='a6e124a440f80b8aa73fd0e25c2653f49d26bc6c'; path='crates/victory-gpu/src/host.rs'; blob='59cc91c2b6f79b8f96d4e7ed6c7c364d491350f2'; fn='dr15_bounded_staging_replay_exact'; end='let host=host()'; test='host::dr15_bounded_staging_replay_exact' }
+    @{ name='baseline'; source='cb83ae51501cbfcf463d194d273e008b69d8e186'; path='crates/victory-gpu/src/host.rs'; blob='5978ad1a3f60051bf89e6844fced4c8ed3994dc5'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' },
+    @{ name='semantic'; source='f9b2bc09d10968748a844c3e713823d31bc75f97'; path='crates/victory-gpu/src/host.rs'; blob='e10d2e5c252c3016e6d9aae810634751793c17e2'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' }
 )
 foreach ($spec in $specs) {
     $root = Join-Path $env:RUNNER_TEMP "dr15-$($spec.name)"
@@ -16,33 +16,12 @@ foreach ($spec in $specs) {
     git -C $root checkout --detach FETCH_HEAD
     if ((git -C $root rev-parse HEAD).Trim() -ne $spec.source) { throw 'source mismatch' }
     if ((git -C $root hash-object $spec.path).Trim() -ne $spec.blob) { throw 'fixture mismatch' }
-    $full = Join-Path $root $spec.path
-    $src = [IO.File]::ReadAllText($full)
-    $start = $src.IndexOf("fn $($spec.fn)(")
-    if ($start -lt 0) { throw 'test boundary missing' }
-    $end = $src.IndexOf($spec.end,$start)
-    if ($end -le $start) { throw 'host boundary missing' }
-    $old = 'assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));'
-    $new = 'assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("0")); assert_eq!(std::env::var("VICTORY_D3D12_ADAPTER").as_deref(),Ok("RX 9060 XT"));'
-    $section = $src.Substring($start,$end-$start)
-    if ([regex]::Matches($section,[regex]::Escape($old)).Count -ne 1) { throw 'adapter assertion mismatch' }
-    $src = $src.Substring(0,$start)+$section.Replace($old,$new)+$src.Substring($end)
-    if ($spec.name -eq 'semantic') {
-        $baseStart = $src.IndexOf('fn dr15_independent_upstream_exact(')
-        $baseEnd = $src.IndexOf('let host=host()',$baseStart)
-        if ($baseStart -lt 0 -or $baseEnd -le $baseStart) { throw 'default-off fixture missing' }
-        $section = $src.Substring($baseStart,$baseEnd-$baseStart)
-        if ([regex]::Matches($section,[regex]::Escape($old)).Count -ne 1) { throw 'default-off adapter assertion mismatch' }
-        $src = $src.Substring(0,$baseStart)+$section.Replace($old,$new)+$src.Substring($baseEnd)
-    }
-    [IO.File]::WriteAllText($full,$src,[Text.UTF8Encoding]::new($false))
-    $changed = @(git -C $root diff --name-only)
-    if ($changed.Count -ne 1 -or $changed[0] -ne $spec.path) { throw 'unexpected source change' }
-    git -C $root diff -- $spec.path | Set-Content -Encoding utf8 (Join-Path $payload "$($spec.name)-adapter-only.patch")
-    if ($spec.name -eq 'semantic') {
-        if ((git -C $root hash-object crates/victory-gpu/src/host/send.rs).Trim() -ne '0eedfea6f15b7ebb44567eab4997bcf1cc6859e1') { throw 'canonical staging mismatch' }
-        if ((git -C $root hash-object crates/victory-gpu/src/shadow.rs).Trim() -ne '035505b7ec7109538b230521a461c49cd2be9e42') { throw 'shadow mismatch' }
-    }
+    $send = if ($spec.name -eq 'semantic') {'409308d1e8e0e73c1a76d6849c9ee073b270af51'} else {'3a4f6c49bde93615095c0a96726cf0cf35ec5741'}
+    if ((git -C $root hash-object crates/victory-gpu/src/host/send.rs).Trim() -ne $send) { throw 'staging source mismatch' }
+    if ((git -C $root hash-object crates/victory-gpu/src/shadow.rs).Trim() -ne '035505b7ec7109538b230521a461c49cd2be9e42') { throw 'shadow mismatch' }
+    if (@(git -C $root diff --name-only).Count -ne 0) { throw 'unexpected source edit' }
+    # The shared fixture accepts an explicitly selected WARP or physical device.
+    # No adapter patch or second executable build is needed.
     Push-Location $root
     try {
         $PSNativeCommandUseErrorActionPreference = $false
@@ -60,10 +39,10 @@ foreach ($spec in $specs) {
         Copy-Item $targets[0] $exe
         $listed = @(& $exe --list)
         if (-not ($listed -contains "$($spec.test): test")) { throw 'test missing' }
+        if (-not ($listed -contains 'host::dr15_precision_large_screen_exact: test')) { throw 'large screen fixture missing' }
         if ($spec.name -eq 'semantic') {
-            if (-not ($listed -contains 'host::dr15_bounded_staging_flight_exact: test')) { throw 'actual fallback and async control missing' }
-            if (-not ($listed -contains 'host::send::dr15_bounded_layout_exact: test')) { throw 'bounded layout control missing' }
-            if (-not ($listed -contains 'host::dr15_independent_upstream_exact: test')) { throw 'default-off fixture missing' }
+            if (-not ($listed -contains 'host::send::dr15_encoded_layout_exact: test')) { throw 'layout missing' }
+            if (-not ($listed -contains 'host::send::dr15_encoded_snapshot_exact: test')) { throw 'snapshot missing' }
         }
         $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
         @("source=$($spec.source)","fixture=$($spec.blob)","sha256=$hash") | Set-Content -Encoding utf8 (Join-Path $payload "$($spec.name)-source.txt")
