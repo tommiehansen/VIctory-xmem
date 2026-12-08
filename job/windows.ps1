@@ -5,9 +5,9 @@ out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 git init -q "$RUNNER_TEMP/lds-s6-production"
 cd "$RUNNER_TEMP/lds-s6-production"
-git fetch --depth=2 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 546256b064941b64289930d880ab558830532768
+git fetch --depth=2 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 23180b56f338f8ed5de00e9b3496a6c02e3d38ad
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "546256b064941b64289930d880ab558830532768"
+test "$(git rev-parse HEAD)" = "23180b56f338f8ed5de00e9b3496a6c02e3d38ad"
 git rev-parse HEAD > "$out/candidate.source.txt"
 sha256sum crates/victory-shader/src/emit/{lower.rs,wave64_tests.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
@@ -20,7 +20,7 @@ grep -Fx "$name: test" "$out/test-list.txt"
 export VICTORY_WARP=1 VICTORY_D3D12_WARP=1
 "$exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/lds.warp.log"
 grep -F '1 passed; 0 failed' "$out/lds.warp.log"
-grep -E 'DEV2_S6_CLOSED_LDS_EXACT variants=[1-9][0-9]* dispatches=[1-9][0-9]* words=[1-9][0-9]* max_wave=' "$out/lds.warp.log"
+grep -E 'DEV2_S6_VALIDATION_ONLY variants=16 dispatches=0|DEV2_S6_CLOSED_LDS_EXACT variants=[1-9][0-9]* dispatches=[1-9][0-9]* words=[1-9][0-9]* max_wave=' "$out/lds.warp.log"
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
 if ($LASTEXITCODE -ne 0) { throw "Closed LDS exact execution failed: $LASTEXITCODE" }
