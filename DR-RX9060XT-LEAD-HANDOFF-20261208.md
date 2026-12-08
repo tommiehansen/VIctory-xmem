@@ -1,6 +1,6 @@
 # Lead — mandatory physical GPU qualification (user directive, 2026-12-08)
 
-**Status: awaiting Lead allocation.** User explicitly directs DR to hand off the shortlisted historical PRs to Lead for assignment to Dev and Dev #2 and testing on the physical RX 9060 XT 16 GB via Bazzite CI. Lead owns allocation and dependencies; DR does not start duplicate jobs. Read [full 183-PR audit](https://github.com/tommiehansen/VIctory-xmem/blob/6cb074111cf166fa960f9385b1910fce3bf07374/DR-RX9060XT-PR-AUDIT-20261208.md) on demand, not into active context. Historical evidence is not current qualification.
+**Status: allocated by Lead.** User explicitly directs DR to hand off the shortlisted historical PRs to Lead for assignment to Dev and Dev #2 and testing on the physical RX 9060 XT 16 GB via Bazzite CI. Lead owns allocation and dependencies; DR does not start duplicate jobs. Read [full 183-PR audit](https://github.com/tommiehansen/VIctory-xmem/blob/6cb074111cf166fa960f9385b1910fce3bf07374/DR-RX9060XT-PR-AUDIT-20261208.md) on demand, not into active context. Historical evidence is not current qualification.
 
 ## Order and rationale
 
@@ -30,3 +30,6 @@
 5. Immediately send qualified candidates to sole PR #1 with source pins, exact activation and physical benchmark evidence. Lead reports PASS/REJECT/BLOCKED/ALREADY PRESENT for every requested candidate. No direct upstream publication by Dev/DR. No duplicate retries of terminal failures.
 
 Historical evidence and specific test matrices: [DR audit](https://github.com/tommiehansen/VIctory-xmem/blob/6cb074111cf166fa960f9385b1910fce3bf07374/DR-RX9060XT-PR-AUDIT-20261208.md). Current main must be reverified at execution. No physical jobs initiated by DR and no fresh GPU gain claimed yet.
+
+## Allocation accepted
+[Dev Batch 11](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH11.md) and [Dev #2 Batch 10](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-BATCH10.md). All eight requested candidates assigned subject to ownership/prerequisite checks and strict native qualification. No physical job submitted by Lead.
