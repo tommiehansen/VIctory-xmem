@@ -558,6 +558,7 @@ unsafe fn wait_after_compute_copy(
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
+    if let Some(replica)=super::semantic_feed::lookup(src as u64,len as u64) {return Some(replica);}
     if crate::um::placeable(src as u64, len as u64)
         && let Some(placed) = crate::shadow::find(src as u64, len as u64).filter(|s| s.in_place())
     {
@@ -567,6 +568,105 @@ fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
 }
 
 impl HostList {
+    // Reference copy_owned, adapted to the native placement lease rather
+    // than creating a parallel Shadow for a synthetic address.
+    fn piece_copy(&self,host:&Host,dst:usize,src:usize,len:usize)->bool{
+        use crate::semantic_observer as pieces;
+        let native_src=pieces::piece_overlaps(src as u64,len);
+        let native_dst=pieces::piece_overlaps(dst as u64,len);
+        if !(native_src||native_dst){return false;}
+        if len==0 || src==dst{return true;}
+        let (from,at)=if native_src{
+            let view=pieces::piece_view(src as u64,len).expect("exact native copy source");
+            view.binding.retain(self);
+            (view.binding.buffer().clone(),view.offset)
+        }else{
+            let from=crate::shadow::find(src as u64,len as u64).filter(|s|s.left(src as u64)>=len as u64)
+                .expect("exact ordinary source of native copy");
+            from.refresh(self,src as u64,len as u64);
+            self.keep(&from.buffer);
+            (from.buffer.clone(),from.offset(src as u64))
+        };
+        let (to,into)=if native_dst{
+            let view=pieces::declare_piece_writer(self,dst as u64,len).expect("exact native copy destination");
+            view.binding.retain(self);
+            (view.binding.buffer().clone(),view.offset)
+        }else{
+            // The original VIctory shadow only has coherent GPU writeback
+            // for in-place or fed memory. Do not silently leave a CPU
+            // destination stale when the source has no current CPU bytes.
+            let coherent=super::semantic_feed::lookup(dst as u64,len as u64)
+                .or_else(||crate::shadow::find(dst as u64,len as u64).filter(|s|s.in_place()))
+                .filter(|s|s.left(dst as u64)>=len as u64);
+            let Some(to)=coherent else{
+                // CPU-visible destination: land the actual GPU bytes at
+                // the recorded queue position. The title list is cut
+                // immediately after this copy, before any CPU refresh
+                // in the following part can observe the old contents.
+                let back=host.read_back_buffer(len as u64).expect("native CPU copy readback");
+                unsafe{
+                    wait_for_all(host,&self.list);
+                    self.list.CopyBufferRegion(&back,0,&from,at,len as u64);
+                }
+                self.ran(crate::waits::COPIES);
+                self.defer_native_cpu_copy(back,dst,len);
+                self.changed_something();
+                return true;
+            };
+            to.gpu_writes(self,dst as u64,len as u64);
+            self.keep(&to.buffer);
+            (to.buffer.clone(),to.offset(dst as u64))
+        };
+        unsafe{
+            wait_for_all(host,&self.list);
+            if from.as_raw()==to.as_raw(){
+                if at!=into{
+                    let through=self.between(host,len as u64).expect("native overlapping copy scratch");
+                    self.list.CopyBufferRegion(&through,0,&from,at,len as u64);
+                    self.list.ResourceBarrier(&[transition(&through,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    wait_for_all(host,&self.list);
+                    self.list.CopyBufferRegion(&to,into,&through,0,len as u64);
+                }
+            }else{
+                self.list.CopyBufferRegion(&to,into,&from,at,len as u64);
+            }
+            wait_for_all(host,&self.list);
+        }
+        self.ran(crate::waits::COPIES);
+        self.waited_mem(crate::waits::COPIES);
+        self.changed_something();
+        true
+    }
+
+    /// Texture-to-native-buffer readback. The texture copy has already
+    /// written a host-pitched temporary. Copy exact row payloads on the
+    /// GPU; destination padding and neighbouring Pieces are untouched.
+    pub(crate) fn piece_rows(&self,from:&ID3D12Resource,address:u64,row:u64,rows:u64,
+        source_pitch:u64,pitch:u64)->bool{
+        let Some(host)=host()else{return false;};
+        let Some(bytes)=rows.checked_sub(1).and_then(|n|n.checked_mul(pitch)).and_then(|n|n.checked_add(row))else{return false;};
+        let Ok(bytes)=usize::try_from(bytes)else{return false;};
+        if row==0 || source_pitch<row || pitch<row{return false;}
+        let Some(to)=crate::semantic_observer::declare_piece_writer(self,address,bytes)else{return false;};
+        self.keep(from);to.binding.retain(self);
+        unsafe{
+            self.list.ResourceBarrier(&[transition(from,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            wait_for_all(host,&self.list);
+            if row==source_pitch && row==pitch{
+                self.list.CopyBufferRegion(to.binding.buffer(),to.offset,from,0,bytes as u64);
+            }else{
+                for line in 0..rows{
+                    self.list.CopyBufferRegion(to.binding.buffer(),to.offset+line*pitch,from,line*source_pitch,row);
+                }
+            }
+            wait_for_all(host,&self.list);
+        }
+        self.ran(crate::waits::COPIES);
+        self.waited_mem(crate::waits::COPIES);
+        self.changed_something();
+        true
+    }
+
     /// Copies `len` bytes of title memory at `src` to `dst`, at this place of
     /// the list (see the file). [`PlaceCopy::Deferred`] if it is to be done at
     /// submission.
@@ -574,14 +674,21 @@ impl HostList {
         let Some(host) = host() else {
             return PlaceCopy::Deferred;
         };
-        let placed = crate::um::placeable(dst as u64, len as u64)
-            .then(|| crate::shadow::find(dst as u64, len as u64).filter(|s| s.in_place()))
-            .flatten();
-        let Some(to) = placed.or_else(|| crate::shadow::peek(dst as u64, len as u64)) else {
+        if crate::semantic_observer::pieces_open() && self.piece_copy(host,dst,src,len){return PlaceCopy::Copy;}
+        let semantic=super::semantic_feed::lookup(dst as u64,len as u64);
+        let source_gpu_only=super::semantic_feed::gpu_owned_source(src,len);
+        let placed=semantic.or_else(||crate::um::placeable(dst as u64,len as u64)
+            .then(||crate::shadow::find(dst as u64,len as u64).filter(|s|s.in_place())).flatten());
+        let Some(to)=placed.or_else(||crate::shadow::peek(dst as u64,len as u64)) else {
+            if source_gpu_only {fail(format_args!("GPU-owned semantic copy has no destination identity"));}
             return PlaceCopy::Deferred;
         };
-        let card_only = to.in_place();
-        let own = shaders_own(src, len);
+        if to.fed() {super::semantic_feed::gpu_write(dst,len);}
+        let card_only=to.in_place() || to.fed();
+        let own=shaders_own(src,len);
+        if !card_only && own.as_ref().is_some_and(|s|s.fed()) {
+            fail(format_args!("semantic copy into CPU-visible shadow requires explicit readback handoff"));
+        }
         let scratch = match &own {
             Some(_) => None,
             None if len <= MOST => match self.scratch_at(len as u64) {
@@ -608,12 +715,14 @@ impl HostList {
             (None, Some((from, offset, _))) => (from, *offset),
             (None, None) => return PlaceCopy::Deferred,
         };
+        let semantic_copy = to.fed() || own.as_ref().is_some_and(|s| s.fed());
         let same_buf = src_buf.as_raw() == to.buffer.as_raw();
         let len_u64 = len as u64;
         let non_overlapping =
             !same_buf || src_offset + len_u64 <= at || at + len_u64 <= src_offset;
         let self_copy = same_buf && src_offset == at;
         let use_compute = !self_copy
+            && !semantic_copy
             && place_compute_copy()
             && enhanced_barriers(host)
             && crate::waits::precise()
@@ -653,9 +762,17 @@ impl HostList {
         } else {
             // SAFETY (both): an open list; live buffers (the list holds the
             // copies and its scratch memory), ranges inside them.
-            unsafe { wait_before_copy(host, &self.list, ran, dirty, &to.buffer, Some(src_buf)) };
+            unsafe {
+                // semantic replicas use the native piece barrier contract
+                if semantic_copy {
+                    wait_for_all(host, &self.list);
+                } else {
+                    wait_before_copy(host, &self.list, ran, dirty, &to.buffer, Some(src_buf));
+                }
+            };
             if same_buf {
                 let Some(between) = self.between(host, len_u64) else {
+                    if to.fed() || own.as_ref().is_some_and(|s|s.fed()){fail(format_args!("semantic GPU copy scratch allocation failed"));}
                     return PlaceCopy::Deferred;
                 };
                 unsafe {
@@ -666,7 +783,11 @@ impl HostList {
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                     )]);
-                    wait_copy_to_copy(host, &self.list, &between);
+                    if semantic_copy {
+                        wait_for_all(host, &self.list);
+                    } else {
+                        wait_copy_to_copy(host, &self.list, &between);
+                    }
                     self.list
                         .CopyBufferRegion(&to.buffer, at, &between, 0, len_u64);
                 }
@@ -677,7 +798,13 @@ impl HostList {
                 }
             }
             self.ran(crate::waits::COPIES);
-            unsafe { wait_after_copy(host, &self.list, &to.buffer) };
+            unsafe {
+                if semantic_copy {
+                    wait_for_all(host, &self.list);
+                } else {
+                    wait_after_copy(host, &self.list, &to.buffer);
+                }
+            };
             self.waited_mem(crate::waits::COPIES);
             PlaceCopy::Copy
         };
@@ -687,6 +814,10 @@ impl HostList {
         STATS[0].fetch_add(1, Ordering::Relaxed);
         STATS[1].fetch_add(len_u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len_u64);
+        if to.fed() && own.as_ref().is_some_and(|source|source.fed()) {
+            self.changed_something();
+            return outcome;
+        }
         let mut deferred = self.deferred();
         deferred.copies.push(Step::Placed(Placed {
             dst,
@@ -708,8 +839,26 @@ impl HostList {
     /// `None` where shaders do not write it.
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
         let host = host()?;
+        if crate::semantic_observer::piece_overlaps(src as u64,len){
+            let view=crate::semantic_observer::piece_view(src as u64,len).expect("exact native texture source");
+            let between=self.between(host,len as u64).expect("native texture source scratch");
+            view.binding.retain(self);
+            unsafe{
+                wait_for_all(host,&self.list);
+                self.list.CopyBufferRegion(&between,0,view.binding.buffer(),view.offset,len as u64);
+                self.list.ResourceBarrier(&[transition(&between,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                wait_for_all(host,&self.list);
+            }
+            self.ran(crate::waits::COPIES);
+            self.waited_mem(crate::waits::COPIES);
+            return Some(between);
+        }
         let from = shaders_own(src, len)?;
-        let between = self.between(host, len as u64)?;
+        let between=match self.between(host,len as u64){
+            Some(buffer)=>buffer,
+            None if from.fed()=>fail(format_args!("semantic texture source allocation failed")),
+            None=>return None,
+        };
         if !from.in_place() {
             from.refresh(self, src as u64, len as u64);
         }
@@ -718,7 +867,11 @@ impl HostList {
         let (ran, dirty) = self.since_wait();
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
-            wait_before_copy(host, &self.list, ran, dirty, &from.buffer, Some(&between));
+            if from.fed() {
+                wait_for_all(host, &self.list);
+            } else {
+                wait_before_copy(host, &self.list, ran, dirty, &from.buffer, Some(&between));
+            }
             self.list.CopyBufferRegion(
                 &between,
                 0,
@@ -731,6 +884,9 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
+            if from.fed() {
+                wait_for_all(host, &self.list);
+            }
         }
         self.ran(crate::waits::COPIES);
         Some(between)

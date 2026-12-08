@@ -288,6 +288,56 @@ impl Held<'_> {
         self.write[at].note(page, parts, now)
     }
 
+    // Walk the existing ordered notes once per shard, not one tree lookup
+    // for every page. The same locks cover both note publication and masks.
+    #[cfg(test)]
+    fn semantic_masks(&self,first:usize,last:usize,prior:u64)->Vec<u16>{
+        if prior==0{return vec![WHOLE;last-first];}
+        let mut masks=vec![0;last-first];
+        self.semantic_masks_remaining(first,last,prior,&mut masks);
+        masks
+    }
+
+    // Publish the exact same kernel notes under the original held locks.
+    // A freshly written whole page already proves every dirty bit;
+    // neither a second tree traversal nor a per-part hash lookup can
+    // strengthen that proof. Preserve all earlier partial-page history.
+    fn semantic_note_cut(&mut self,first:usize,last:usize,prior:u64,cut:u64,
+        written:&[(usize,u16)])->Vec<u16>{
+        if prior==0{
+            for &(page,parts) in written{self.note(page,parts,cut);}
+            return vec![WHOLE;last-first];
+        }
+        let mut masks=vec![0;last-first];
+        let mut whole=0;
+        for &(page,parts) in written{
+            self.note(page,parts,cut);
+            if cut>prior && parts==WHOLE && first<=page && page<last{
+                let mask=&mut masks[page-first];
+                if *mask!=WHOLE{*mask=WHOLE;whole+=1;}
+            }
+        }
+        if whole!=masks.len(){
+            self.semantic_masks_remaining(first,last,prior,&mut masks);
+        }
+        masks
+    }
+
+    fn semantic_masks_remaining(&self,first:usize,last:usize,prior:u64,masks:&mut[u16]){
+        let mut from=first;
+        let shard_pages=1usize<<SHARD_SHIFT;
+        while from<last{
+            let to=last.min(from.saturating_add(shard_pages-(from&(shard_pages-1))));
+            let shard=self.shard(from);
+            for (&page,&written) in shard.written.range(from..to){
+                if written>prior && masks[page-first]!=WHOLE{
+                    masks[page-first]=shard.parts_since(page,prior);
+                }
+            }
+            from=to;
+        }
+    }
+
     /// The notes of pages `[first, last)` in page order; their parts held.
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         match pieces(first, last) {
@@ -572,6 +622,15 @@ impl Asking {
         Asking(first, last)
     }
 
+    // Optional event acceleration must not stall a producer behind a
+    // refresh asking. A competing holder simply keeps the full compare.
+    fn try_hold(first:usize,last:usize)->Option<Asking>{
+        let mut held=ASKING.0.try_lock().ok()?;
+        if held.iter().any(|&(a,b)|a<last && first<b){return None;}
+        held.push((first,last));
+        Some(Asking(first,last))
+    }
+
     /// Everything: an asking for a whole submission.
     fn hold_all() -> Asking {
         Asking::hold(0, usize::MAX)
@@ -653,6 +712,66 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         }
         Some(pages)
     })
+}
+
+#[cfg(test)]
+pub(crate) static SEMANTIC_EVENT_ASKS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+/// Fresh exact 4 KiB dirty masks for an immutable event snapshot.
+/// Share the existing reset authority and page journal; another refresh
+/// may have reset the kernel's bits since the snapshot. Its journal
+/// records must therefore participate in the proof. A failed or standing
+/// asking supplies no proof, and the caller compares every byte.
+pub(crate) fn semantic_event_cut(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u16>)>{
+    if start>=end || start%PAGE!=0 || end%PAGE!=0{return None;}
+    stable_mapping(||semantic_event_cut_inner(start,end,prior)).flatten()
+}
+
+// GetWriteWatch alone proves a reservation has dirty bits, not that the
+// skipped pages are still committed and readable. Reject incomplete,
+// aliased, lazy, protected and kernel-owned regions before using a cut.
+// The caller's immutable event contract and registry epoch still govern
+// publication after the mapping gate is released.
+fn semantic_event_cut_inner(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u16>)>{
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery,MEMORY_BASIC_INFORMATION,MEM_COMMIT,MEM_PRIVATE,PAGE_READWRITE,
+    };
+    if refused_as_view(start,end) || crate::um::lazy::touches(start,end-start) ||
+        crate::inplace::shown_bytes(start,end-start).is_some(){return None;}
+    let mut at=start;
+    let mut allocation=None;
+    while at<end{
+        let mut info:MEMORY_BASIC_INFORMATION=unsafe{std::mem::zeroed()};
+        if unsafe{VirtualQuery(at as *const _,&mut info,size_of_val(&info))}==0 ||
+            info.State!=MEM_COMMIT || info.Type!=MEM_PRIVATE || info.Protect!=PAGE_READWRITE{return None;}
+        let base=info.AllocationBase as usize;
+        if allocation.is_some_and(|old|old!=base){return None;}
+        allocation=Some(base);
+        let next=(info.BaseAddress as usize).checked_add(info.RegionSize)?;
+        if next<=at{return None;}
+        at=next;
+    }
+    {
+        let g=GUARDS.try_read().ok()?;
+        let (first,last)=(start/BLOCK,end.div_ceil(BLOCK));
+        if g.kernel.iter().chain(&g.changing).any(|&(a,b)|a<last && first<b){return None;}
+    }
+    let (first,last)=(start/PAGE,end/PAGE);
+    let _asking=Asking::try_hold(first,last)?;
+    // Do not change the answer to an existing ahead asking, even if it
+    // was made for a different CPU copy of the same memory.
+    {
+        let j=journal();
+        if j.kept || j.ahead.ranges.iter().any(|&(a,b)|a<last && first<b){return None;}
+    }
+    #[cfg(test)]
+    SEMANTIC_EVENT_ASKS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    let written=kernel_written(first,last)?;
+    let j=journal();
+    let mut held=j.notes.hold(shards_of(first,last)|shards_of_pages(written.iter().map(|w|w.0)),true);
+    let cut=next_asking();
+    let masks=held.semantic_note_cut(first,last,prior,cut,&written);
+    Some((cut,masks))
 }
 
 /// Ranges of one submission closer than this are asked about together:
@@ -1941,6 +2060,10 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    // A successful host allocation may reuse an old address. XMem records
+    // its fresh reservation proof after this notification.
+    crate::semantic_observer::remapped(at, len);
+    crate::texback::raw_memory_replaced(at,len);
     if len == 0 {
         return;
     }
@@ -2841,6 +2964,11 @@ fn unguard(g: &Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::semantic_observer::invalidated(at, len);
+    writing_inner(at,len);
+}
+
+fn writing_inner(at:usize,len:usize){
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if PROTECTED.any(at / BLOCK, last) {
@@ -2895,6 +3023,13 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::semantic_observer::invalidated(at, len);
+    kernel_writing_inner(at,len)
+}
+
+pub(crate) fn piece_readback_writing(at:usize,len:usize)->KernelWrite{kernel_writing_inner(at,len)}
+
+fn kernel_writing_inner(at:usize,len:usize)->KernelWrite{
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut made = 0;
     crate::um::lazy::each_pending(at, len, |page| {
@@ -2958,6 +3093,47 @@ pub(crate) fn card_wrote(at: usize, len: usize) {
         }
     }
     crate::descriptor::host::remapped(at, len);
+}
+
+thread_local! {
+    static NATIVE_STREAM_RANGE:std::cell::Cell<Option<(usize,usize)>>=const{std::cell::Cell::new(None)};
+}
+
+/// Reopen a direct-storage retry without losing the exact native lifetime.
+pub fn stream_retry(at:usize,len:usize){
+    let known=NATIVE_STREAM_RANGE.get().is_some_and(|(start,end)|
+        at>=start && at.checked_add(len).is_some_and(|last|last<=end));
+    if known{writing_inner(at,len);}else{writing(at,len);}
+}
+
+pub struct NativeStreamWrite{
+    at:usize,
+    len:usize,
+    _kernel:KernelWrite,
+    piece:Option<crate::semantic_observer::PieceStorage>,
+}
+
+/// Only for a direct destination held from enqueue to completion.
+pub fn begin_native_stream_write(at:usize,len:usize)->Result<Option<NativeStreamWrite>,()>{
+    if NATIVE_STREAM_RANGE.get().is_some(){return Err(());}
+    let Some(piece)=crate::semantic_observer::begin_piece_storage(at,len)?else{return Ok(None);};
+    let end=at.checked_add(len).ok_or(())?;
+    let kernel=kernel_writing_inner(at,len);
+    NATIVE_STREAM_RANGE.set(Some((at,end)));
+    Ok(Some(NativeStreamWrite{at,len,_kernel:kernel,piece:Some(piece)}))
+}
+
+impl NativeStreamWrite{
+    pub fn finish(mut self)->bool{
+        let ok=self.piece.take().unwrap().finish();
+        writing_inner(self.at,self.len);
+        crate::inplace::texture_write(self.at,self.len,"storage");
+        ok
+    }
+}
+
+impl Drop for NativeStreamWrite{
+    fn drop(&mut self){NATIVE_STREAM_RANGE.set(None);}
 }
 
 pub fn stream_completed(at: usize, len: usize) {
@@ -3359,6 +3535,15 @@ pub fn title_memory_remapping() -> Remapping {
     Remapping(changing)
 }
 
+/// Classify only while the existing remap gate is stable. A competing
+/// remap or a callback inside that remap conservatively declines admission,
+/// rather than blocking a fault or acquiring locks in the reverse order.
+pub(crate) fn stable_mapping<T>(f:impl FnOnce()->T)->Option<T>{
+    if CHANGING.get().0{return None;}
+    let _stable=MAPPING.try_lock().ok()?;
+    Some(f())
+}
+
 /// The runtime mapped title memory `[at, at + len)`: what it shows is new,
 /// so it is no longer guarded (nor known unmapped), and read-write.
 ///
@@ -3370,6 +3555,7 @@ pub fn title_memory_remapping() -> Remapping {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::semantic_observer::remapped(at, len);
     crate::texback::remapped(at, len);
     open(
         &mut title_memory_changed(at, len),
@@ -3385,6 +3571,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::semantic_observer::remapped(at, len);
     crate::texback::remapped(at, len);
     forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     let mut g = title_memory_changed(at, len);
@@ -3553,6 +3740,14 @@ pub fn title_memory_mapped_batch(runs: &[(usize, usize, usize, u64, bool)]) {
 }
 
 pub fn title_memory_freed(at: usize, len: usize) {
+    // Invalidate before the actual free, including whole-allocation
+    // releases whose caller supplies a zero size.
+    if crate::texback::raw_writes_tracked(){
+        let end=if len==0{allocation_end(at,at)}else{at.saturating_add(len)};
+        if end>at{crate::texback::raw_memory_replaced(at,end-at);}
+        else{crate::texback::raw_unknown_free();}
+    }
+    crate::semantic_observer::freed(at, len);
     if len != 0 {
         crate::descriptor::host::remapped(at, len);
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3662,7 +3857,9 @@ fn title_memory_changed(
 
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
-pub(crate) fn install() {
+pub(crate) fn install() {let _=try_install();}
+
+pub(crate) fn try_install()->bool {
     use windows_sys::Win32::Foundation::{
         EXCEPTION_ACCESS_VIOLATION, NTSTATUS, STATUS_GUARD_PAGE_VIOLATION,
     };
@@ -3671,11 +3868,23 @@ pub(crate) fn install() {
         EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
-        let _fault = crate::timeline::span("a fault looked at");
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
+        // An event capture holds the ownership lock. Like Larp copy_known,
+        // fail directly instead of entering lazy materialization/guard lock
+        // paths. Preserve the guard bit as for the ordinary safe copier.
+        if let Some(exit)=crate::safecopy::event_failure(r.ExceptionAddress as usize) {
+            if r.ExceptionCode==STATUS_GUARD_PAGE_VIOLATION {
+                rearm_guard((r.NumberParameters>=2).then(||r.ExceptionInformation[1]));
+            }
+            unsafe {(*(*info).ContextRecord).Rip=exit as u64;}
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        // Event failures returned above must not enter timeline or
+        // ordinary watch paths while the ownership registry is locked.
+        let _fault = crate::timeline::span("a fault looked at");
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
             && crate::um::lazy::pending(r.ExceptionInformation[1])
@@ -3781,11 +3990,11 @@ pub(crate) fn install() {
             None => EXCEPTION_CONTINUE_SEARCH,
         }
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // SAFETY: the handler only touches our guard state and protections.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_write));
-    });
+    *INSTALLED.get_or_init(|| unsafe {
+        !AddVectoredExceptionHandler(1, Some(on_write)).is_null()
+    })
 }
 
 /// Sets the guard flag again on the page holding `at` (the address the fault
@@ -5536,6 +5745,84 @@ mod port7_tests {
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         (*seed >> 33) as usize % n.max(1)
+    }
+
+    #[test]
+    fn dr15_semantic_journal_range_masks_exact(){
+        const P:usize=1<<SHARD_SHIFT;
+        let notes=Notes::new();
+        let mut seed=0x5e123_u64;
+        let centers=[0,P,2*P,63*P,64*P,65*P,129*P];
+        for &center in &centers{
+            let start=center.saturating_sub(96);
+            let end=center+96;
+            let mut held=notes.hold(shards_of(start,end),true);
+            // Include partial/whole notes and out-of-order publication.
+            for _ in 0..768{
+                let page=start+rng(&mut seed,end-start);
+                let parts=match rng(&mut seed,4){0=>WHOLE,_=>1u16<<rng(&mut seed,16)};
+                let revision=1+rng(&mut seed,128) as u64;
+                held.note(page,parts,revision);
+            }
+        }
+        let mut cases=0;
+        for &center in &centers{
+            for _ in 0..1024{
+                let first=center.saturating_sub(rng(&mut seed,96));
+                let last=first+rng(&mut seed,192);
+                let prior=rng(&mut seed,144) as u64;
+                let held=notes.hold(shards_of(first,last),false);
+                let expected:Vec<u16>=(first..last).map(|page|{
+                    let shard=held.shard(page);
+                    if prior==0{WHOLE}
+                    else if shard.written.get(&page).is_some_and(|&w|w>prior){shard.parts_since(page,prior)}
+                    else{0}
+                }).collect();
+                assert_eq!(held.semantic_masks(first,last,prior),expected);
+                cases+=1;
+            }
+        }
+        assert_eq!(cases,7168);
+        println!("DR15_SEMANTIC_JOURNAL_RANGE_EXACT cases={cases}");
+    }
+
+    #[test]
+    fn dr15_semantic_whole_cut_exact(){
+        const P:usize=1<<SHARD_SHIFT;
+        let mut seed=0x5ca1ab1eu64;
+        let mut cases=0;
+        for center in [P,63*P,64*P,129*P]{
+            let first=center-32;
+            let last=center+32;
+            let notes=Notes::new();
+            let oracle=Notes::new();
+            let mut actual=notes.hold(shards_of(first,last),true);
+            let mut reference=oracle.hold(shards_of(first,last),true);
+            for cut in 1..=1024u64{
+                let prior=if cut%11==0{cut+1}else{cut.saturating_sub(rng(&mut seed,32) as u64)};
+                let mut writes=Vec::new();
+                for page in first..last{
+                    let choose=rng(&mut seed,5);
+                    if cut%4==0 || choose==0{
+                        writes.push((page,WHOLE));
+                        if choose==0{writes.push((page,WHOLE));}
+                    }else if choose<3{
+                        writes.push((page,1u16<<rng(&mut seed,16)));
+                    }
+                }
+                for &(page,parts) in &writes{reference.note(page,parts,cut);}
+                let expected=reference.semantic_masks(first,last,prior);
+                assert_eq!(actual.semantic_note_cut(first,last,prior,cut,&writes),expected);
+                for page in first..last{
+                    let a=actual.shard(page);let b=reference.shard(page);
+                    assert_eq!(a.written.get(&page),b.written.get(&page));
+                    assert_eq!(a.parts.get(&page),b.parts.get(&page));
+                }
+                cases+=1;
+            }
+        }
+        println!("DR15_SEMANTIC_WHOLE_CUT_EXACT cases={cases}");
+        assert_eq!(cases,4096);
     }
 
     /// The parts of a range, its pieces, and what is read of it a part at a

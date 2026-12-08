@@ -446,6 +446,8 @@ pub(crate) fn covers(at: u64, len: u64) -> bool {
 }
 
 pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
+    // These callers still require title-memory identity, not a copied GPU address.
+    crate::host::semantic_feed::reject_legacy_overlap(at,len.max(1));
     if !covers(at, len) {
         return None;
     }
@@ -465,6 +467,8 @@ pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
 }
 
 pub(crate) fn mirror_at(at: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+    // These callers still require title-memory identity, not a copied GPU address.
+    crate::host::semantic_feed::reject_legacy_overlap(at,len.max(1));
     if !covers(at, len) {
         return None;
     }
@@ -837,7 +841,7 @@ fn get() -> Option<&'static Um> {
     UM.get_or_init(load).as_ref()
 }
 
-#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn active() -> bool {
     get().is_some()
 }
@@ -2088,6 +2092,8 @@ fn mirrored(chunk: usize) -> Option<(ID3D12Heap, ID3D12Resource, u64)> {
 }
 
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    // These callers still require title-memory identity, not a copied GPU address.
+    crate::host::semantic_feed::reject_legacy_overlap(start,len.max(1));
     if cpu_ask(start, len, "placed buffer") {
         return None;
     }

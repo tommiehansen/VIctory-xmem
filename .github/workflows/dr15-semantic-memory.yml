@@ -1,0 +1,552 @@
+name: DR XV semantic memory qualification
+on:
+  # An open DR XV PR already receives synchronize on every branch push.
+  # Keep manual dispatch for pre-PR branches; do not duplicate the full suite.
+  pull_request:
+    paths:
+      - 'crates/victory-loader/**'
+      - 'crates/victory-gpu/**'
+      - 'crates/victory-hle/**'
+      - 'apps/victory/**'
+      - '.github/workflows/dr15-semantic-memory.yml'
+      - 'validation/dr15-*'
+      - 'validation/dr15-*/**'
+  push:
+    branches:
+      - 'dev/dr15-semantic-final-20261208'
+  workflow_dispatch:
+permissions:
+  contents: read
+# Only supersede older revisions of this DR XV qualification workflow.
+concurrency:
+  group: dr15-semantic-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      # Upstream's native loader contains unconditional Win32 modules.
+      # Compile the exact portable production sources in isolation on Linux.
+      - run: cargo test --manifest-path validation/dr15-portable/Cargo.toml
+      - run: python3 validation/dr15-replay-assess.py --self-test
+      - run: python3 -m py_compile validation/dr15-replay-diagnostics.py
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: cargo test --locked -p victory-loader --lib semantic_detour::tests
+      - run: cargo test --locked -p victory-loader --lib root_sizes::tests
+      - run: cargo test --locked -p victory-loader --lib semantic_events::tests
+      - run: cargo test --locked -p victory-loader --lib heap_events::tests
+      - run: cargo test --locked -p victory-loader --lib semantic_pager::tests
+      - run: cargo test --locked -p victory-gpu --lib rootsize::tests
+      - run: cargo test --locked -p victory-gpu --lib semantic_memory::tests
+      - run: cargo test --locked -p victory-gpu --lib concurrent_ownership_tests
+      - run: cargo test --locked -p victory-gpu --lib semantic_observer::tests
+      - run: cargo check --locked -p victory
+      - run: cargo check --locked -p victory --features diagnostics
+      - run: cargo test --locked -p victory-gpu --lib semantic_ranges::tests
+      - run: cargo test --locked -p victory-gpu --lib semantic_heap::tests
+      - run: cargo test --locked -p victory-gpu --lib dr15_semantic_journal_range_masks_exact -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib dr15_semantic_whole_cut_exact -- --nocapture
+      - run: cargo test --locked -p victory-gpu --lib queue::behind::tests -- --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib dr15_fused_event_compare_exact_and_fault_safe -- --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib dr15_sparse_capture_late_mismatch_and_dense_fallback_exact -- --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib dr15_sparse_quad_scan_exact_every_vector_boundary -- --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib dr15_inplace_snapshot_exact_every_vector_boundary -- --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib dr15_inplace_snapshot_dense_exact_and_fault_safe -- --test-threads=1 --nocapture
+      - run: cargo test --locked -p victory-gpu --lib semantic_pager::tests
+      - run: cargo test --locked -p victory-gpu --lib dr15_event_capture_concurrent_writes_guards_and_remaps -- --test-threads=1
+      - run: cargo test --locked -p victory-gpu --lib semantic_pieces::tests
+      - run: cargo test --locked -p victory-hle --lib pager_front::native_activation_tests
+      - run: cargo test --locked -p victory-hle --lib stream_dest::tests
+      - run: cargo test --locked -p victory-hle --lib modules::dstorage::tests
+      - name: WARP persistent native piece exact binding
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_native_piece_binding_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-piece-warp.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-piece-warp.log -Pattern 'DR15_NATIVE_PIECE_WARP_EXACT bytes=4096' -Quiet)) { exit 1 }
+      - name: WARP queued Pieces uploads via shared COPY lane
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_queued_piece_upload_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-piece-uploads.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-piece-uploads.log -Pattern 'DR15_QUEUED_PIECES_WARP_EXACT uploads=6 bytes=4206848' -Quiet)) { exit 1 }
+      - name: WARP atomic cross-Piece fill and stale-generation rejection
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_multi_piece_fill_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-multi-piece-fill.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-multi-piece-fill.log -Pattern 'DR15_MULTI_PIECE_FILL_EXACT bytes=8192 filled=512 stale_batch_rejected=1' -Quiet)) { exit 1 }
+      - name: WARP RT directory native piece and two-phase retirement
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_piece_directory_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-piece-directory.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-piece-directory.log -Pattern 'DR15_PIECE_DIRECTORY_WARP_EXACT bytes=4096' -Quiet)) { exit 1 }
+      - name: Native scoped nested buffer Map/Unmap WARP
+        shell: pwsh
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_scoped_piece_map_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-piece-map.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-piece-map.log -Pattern 'DR15_SCOPED_PIECE_MAP_EXACT bytes=4096 nested=2 written=128 pending_writer_rejected=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-piece-map.log -Pattern 'DR15_NATIVE_WAIT_READBACK_ELISION_EXACT polls=65 readbacks=1 replay_invalidated=1 width_exact=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-piece-map.log -Pattern 'DR15_SCOPED_ALIAS_MAP_EXACT bytes=64 generation_advance=1 nested=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-piece-map.log -Pattern 'DR15_MAP_OVERLAP_PRESERVED_EXACT dirty=32 uncovered=3840' -Quiet)) { exit 1 }
+      - name: Direct linear texture readback at producer submission
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_direct_texture_readback_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-direct-texture.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-direct-texture.log -Pattern 'DR15_DIRECT_TEXTURE_READBACK_EXACT bytes=1024 late_request=1 closed_writer=1 read_only_skipped=1' -Quiet)) { exit 1 }
+      - name: Native item readback exact WARP
+        shell: pwsh
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_native_item_readback_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-item-warp.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-item-warp.log -Pattern 'DR15_NATIVE_ITEM_READBACK_EXACT mips=2 bytes=320' -Quiet)) { exit 1 }
+      - name: Native Piece GPU ownership exact WARP
+        shell: pwsh
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_gpu_written_piece_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-piece-owner.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-piece-owner.log -Pattern 'DR15_GPU_WRITTEN_PIECE_EXACT bytes=4096' -Quiet)) { exit 1 }
+      - name: Native GPU-to-CPU copy boundary exact WARP
+        shell: pwsh
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_native_cpu_copy_boundary_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-cpu-copy-boundary.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-cpu-copy-boundary.log -Pattern 'DR15_NATIVE_CPU_COPY_BOUNDARY_EXACT bytes=512' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-cpu-copy-boundary.log -Pattern 'DR15_NATIVE_CPU_COPY_LIFETIME_EXACT republished=4096 replaced=4096' -Quiet)) { exit 1 }
+      - name: Native padded CBV exact WARP
+        shell: pwsh
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_native_padded_cbv_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-padded-cbv.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-padded-cbv.log -Pattern 'DR15_NATIVE_PADDED_CBV_EXACT bytes=768' -Quiet)) { exit 1 }
+      - name: Native indirect and unaligned root CBV exact WARP
+        shell: pwsh
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_native_indirect_cbv_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-indirect-cbv.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-indirect-cbv.log -Pattern 'DR15_NATIVE_INDIRECT_CBV_EXACT bytes=280' -Quiet)) { exit 1 }
+      - name: WARP mixed semantic and legacy texture submission
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_mixed_native_legacy_texture_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-mixed-warp.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-mixed-warp.log -Pattern 'DR15_MIXED_NATIVE_LEGACY_EXACT frames=4 bytes=8192' -Quiet)) { exit 1 }
+      - name: WARP same-resource concurrent statements and remap
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_same_resource_concurrent_remap_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-same-resource-warp.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-same-resource-warp.log -Pattern 'DR15_SAME_RESOURCE_REMAP_EXACT frames=32 bytes=16384' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-same-resource-warp.log -Pattern 'DR18_EXACT_COALESCE events=5 copies=2 bytes=320 gap=64' -Quiet)) { exit 1 }
+      - name: WARP ordered unlocked capture and contention A/B
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr18_unlocked_capture_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr18-unlocked-warp.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr18-unlocked-warp.log -Pattern 'DR18_UNLOCKED_CAPTURE_EXACT frames=96 bytes=262144 producers=4' -Quiet)) { exit 1 }
+          if (@(Select-String -Path dr18-unlocked-warp.log -Pattern 'DR18_UNLOCKED_AB mode=').Count -ne 8) { exit 1 }
+      - name: WARP event-time staging exact consumer
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_event_upload_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-warp.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-warp.log -Pattern 'DR15_EVENT_UPLOAD_WARP_EXACT bytes=8192 excluded=1024' -Quiet)) { exit 1 }
+      - name: WARP persistent graphics replica exact consumer
+        env:
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_graphics_replica_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-graphics-warp.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-graphics-warp.log -Pattern 'DR15_GRAPHICS_REPLICA_WARP_EXACT bytes=8192 gpu_owned=1024 clean_uploads=0' -Quiet)) { exit 1 }
+
+  replay:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Warmed native replay ABBA and BAAB (optimized diagnostics build)
+        shell: pwsh
+        env:
+          DR15_REPLAY_FRAMES: '1024'
+        run: |
+          $blocks = @('baseline','semantic','semantic','baseline','semantic','baseline','baseline','semantic')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = $blocks[$i]
+            $log = "dr15-replay-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
+            if (@(Select-String -Path $log -Pattern 'DR15_REPLAY mode=.* exact=1').Count -ne 4) { exit 1 }
+          }
+      - name: Exact write-watch snapshot with intervening ordinary refresh resets
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_watched_dedup_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-watched-exact.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-watched-exact.log -Pattern 'DR15_WATCHED_DEDUP_EXACT bytes=1048576 compared=12288 uploaded=8192 clean_compared=0 journal_reset=1' -Quiet)) { exit 1 }
+          if (-not (Select-String -Path dr15-watched-exact.log -Pattern 'DR15_WATCH_BACKING_EXACT remap=1 kernel=1 protected=1 decommitted=1' -Quiet)) { exit 1 }
+      - name: Watched snapshot strict capture timing ABBA and BAAB
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_watched_dedup_timing -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-watched-timing.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (@(Select-String -Path dr15-watched-timing.log -Pattern 'DR15_WATCH_TIMING_DECISION.*qualified=1').Count -ne 4) { exit 1 }
+      - name: Exact sparse dense and concurrent HeapFeed dedup ABBA and BAAB
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $blocks = @('0','1','1','0','1','0','0','1')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:VICTORY_HEAP_DEDUP = $blocks[$i]
+            $log = "dr15-dedup-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_heap_dedup_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_HEAP_DEDUP_EXACT enabled=$($blocks[$i]) frames=16" -Quiet)) { exit 1 }
+          }
+          Remove-Item Env:VICTORY_HEAP_DEDUP -ErrorAction SilentlyContinue
+      - name: Assess paired HeapFeed dedup regression evidence
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python validation/dr15-replay-assess.py --dedup --require-no-regression --output dr15-dedup-assessment.md
+          $status = $LASTEXITCODE
+          if (Test-Path dr15-dedup-assessment.md) { Get-Content dr15-dedup-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
+          exit $status
+      - name: Exact production-reservation watched HeapFeed ABBA and BAAB
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dr15-watched-warp | Out-Null
+          $env:DR15_WATCHED_HEAP = '1'
+          $blocks = @('0','1','1','0','1','0','0','1')
+          try {
+            for ($i=0; $i -lt $blocks.Length; $i++) {
+              $env:VICTORY_HEAP_DEDUP = $blocks[$i]
+              $log = "dr15-watched-warp/dr15-dedup-$i.log"
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_heap_dedup_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $marker = if ($blocks[$i] -eq '1') { 'enabled=1 asks=48 compared=147456 exact=1' } else { 'enabled=0 asks=0 compared=0 exact=1' }
+              if (-not (Select-String -Path $log -Pattern "DR15_WATCHED_HEAP_ACTIVATION $marker" -Quiet)) { exit 1 }
+            }
+          } finally {
+            Remove-Item Env:DR15_WATCHED_HEAP -ErrorAction SilentlyContinue
+            Remove-Item Env:VICTORY_HEAP_DEDUP -ErrorAction SilentlyContinue
+          }
+      - name: Assess paired watched HeapFeed regression evidence
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python validation/dr15-replay-assess.py --dedup --logs dr15-watched-warp --require-no-regression --output dr15-watched-warp/assessment.md
+          $status = $LASTEXITCODE
+          if (Test-Path dr15-watched-warp/assessment.md) { Get-Content dr15-watched-warp/assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
+          exit $status
+      - name: Assess paired replay regression evidence
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python validation/dr15-replay-assess.py --self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python validation/dr15-replay-assess.py --require-no-regression
+          $status = $LASTEXITCODE
+          if (Test-Path dr15-replay-assessment.md) { Get-Content dr15-replay-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
+          exit $status
+      - name: Isolate HeapFeed callback phase costs (diagnostic only)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        env:
+          DR15_DEDUP_PROFILE: '1'
+        run: |
+          $blocks = @('0','1','1','0')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:VICTORY_HEAP_DEDUP = $blocks[$i]
+            $log = "dr15-dedup-profile-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_heap_dedup_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (@(Select-String -Path $log -Pattern 'DR15_DEDUP_PROFILE enabled=').Count -ne 3) { exit 1 }
+          }
+          Remove-Item Env:VICTORY_HEAP_DEDUP -ErrorAction SilentlyContinue
+      - name: Same native route, blocking versus explicit fence wait ABBA and BAAB
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:DR15_REPLAY_MODE = 'semantic'
+          $blocks = @('0','1','1','0','1','0','0','1')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_BLOCKING = $blocks[$i]
+            $log = "dr15-fence-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_FENCE_CONTROL mode=semantic blocking=$($blocks[$i]) frames=256" -Quiet)) { exit 1 }
+            if (@(Select-String -Path $log -Pattern 'DR15_SAMPLE mode=semantic').Count -ne 256) { exit 1 }
+          }
+          Remove-Item Env:DR15_REPLAY_BLOCKING -ErrorAction SilentlyContinue
+      - name: Isolate native idle publication scan ABBA and BAAB
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:DR15_REPLAY_MODE = 'semantic'
+          $blocks = @('0','1','1','0','1','0','0','1')
+          try {
+            for ($i=0; $i -lt $blocks.Length; $i++) {
+              $env:DR15_REPLAY_IDLE_PROOF = $blocks[$i]
+              $log = "dr15-idle-proof-$i.log"
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if (-not (Select-String -Path $log -Pattern "DR15_IDLE_PROOF_CONTROL mode=semantic enabled=$($blocks[$i]) frames=256 exact=1" -Quiet)) { exit 1 }
+              if (@(Select-String -Path $log -Pattern 'DR15_SAMPLE mode=semantic').Count -ne 256) { exit 1 }
+            }
+          } finally {
+            Remove-Item Env:DR15_REPLAY_IDLE_PROOF -ErrorAction SilentlyContinue
+          }
+      - name: Separate queue timestamps and CPU fence wait (diagnostic ABBA)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:DR15_REPLAY_TIMESTAMPS = '1'
+          $blocks = @('baseline','semantic','semantic','baseline')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = $blocks[$i]
+            $log = "dr15-timing-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (@(Select-String -Path $log -Pattern 'DR15_GPU_SAMPLE mode=').Count -ne 256) { exit 1 }
+          }
+      - name: Same-runner semantic queue A/B and baseline A/A
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Remove-Item Env:DR15_REPLAY_TIMESTAMPS -ErrorAction SilentlyContinue
+          $blocks = @('1','0','0','1','0','1','1','0')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = 'semantic'
+            $env:DR15_REPLAY_SEPARATE = $blocks[$i]
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath "dr15-queue-$i.log"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $env:DR15_REPLAY_MODE = 'baseline'
+          $env:DR15_REPLAY_SEPARATE = '0'
+          for ($i=0; $i -lt 4; $i++) {
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath "dr15-aa-$i.log"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Queue timestamps and CPU phase comparison (same-call and separate-call)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:DR15_REPLAY_TIMESTAMPS = '1'
+          $env:DR15_REPLAY_MODE = 'semantic'
+          $blocks = @('1','0','0','1')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_SEPARATE = $blocks[$i]
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath "dr15-queue-timing-$i.log"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (@(Select-String -Path "dr15-queue-timing-$i.log" -Pattern 'DR15_GPU_SAMPLE mode=').Count -ne 256) { exit 1 }
+          }
+      - name: Large exact replay at 64 and 256 MiB
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Remove-Item Env:DR15_REPLAY_TIMESTAMPS -ErrorAction SilentlyContinue
+          Remove-Item Env:DR15_REPLAY_SEPARATE -ErrorAction SilentlyContinue
+          foreach ($mib in @(64,256)) {
+            $env:DR15_REPLAY_MIB = "$mib"
+            $blocks = @('baseline','semantic','semantic','baseline')
+            for ($i=0; $i -lt $blocks.Length; $i++) {
+              $env:DR15_REPLAY_MODE = $blocks[$i]
+              $log = "dr15-large-$mib-$i.log"
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $bytes = $mib * 1048576
+              if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=32 warmup=16 bytes=$bytes" -Quiet)) { exit 1 }
+            }
+          }
+      - name: Two and four sent-ahead consumers with exact version readbacks
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          Remove-Item Env:DR15_REPLAY_TIMESTAMPS -ErrorAction SilentlyContinue
+          Remove-Item Env:DR15_REPLAY_MIB -ErrorAction SilentlyContinue
+          $env:DR15_REPLAY_SEPARATE = '0'
+          foreach ($mode in @('baseline','semantic','semantic','baseline')) {
+            $env:DR15_REPLAY_MODE = $mode
+            $log = "dr15-async-$mode-$([guid]::NewGuid().ToString('N')).log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_async_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (@(Select-String -Path $log -Pattern 'DR15_ASYNC_EXACT mode=').Count -ne 2) { exit 1 }
+          }
+      - name: Report tails, sensitivity, A/A and matched queue diagnostics
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python validation/dr15-replay-diagnostics.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content dr15-replay-diagnostics.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Retain native replay evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dr15-native-replay
+          path: |
+            dr15-replay-*.log
+            dr15-dedup-*.log
+            dr15-dedup-assessment.md
+            dr15-watched-*.log
+            dr15-watched-warp/**
+            dr15-fence-*.log
+            dr15-idle-proof-*.log
+            dr15-timing-*.log
+            dr15-replay-assessment.md
+            dr15-queue-*.log
+            dr15-aa-*.log
+            dr15-large-*.log
+            dr15-async-*.log
+            dr15-replay-diagnostics.md
+          if-no-files-found: warn
+
+  # Independent runner, not extra samples inside the original eight blocks.
+  # Both strict replay jobs must pass; no selecting a favorable runner.
+  replay-independent:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VICTORY_D3D12_WARP: '1'
+      DR15_REPLAY_FRAMES: '1024'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Independent ABBA/BAAB and matched baseline A/A
+        shell: pwsh
+        run: |
+          $blocks = @('baseline','semantic','semantic','baseline','semantic','baseline','baseline','semantic')
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = $blocks[$i]
+            $log = "dr15-replay-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
+            $env:DR15_REPLAY_MODE = 'baseline'
+            $log = "dr15-control-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern 'DR15_REPLAY_EXACT mode=baseline frames=1024 warmup=16 bytes=1048576' -Quiet)) { exit 1 }
+          }
+      - name: Preserve strict independent decision and report A/A
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          python validation/dr15-replay-assess.py --aa-control --output dr15-aa-control.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content dr15-aa-control.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          python validation/dr15-replay-assess.py --require-no-regression
+          $status = $LASTEXITCODE
+          if (Test-Path dr15-replay-assessment.md) { Get-Content dr15-replay-assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8 }
+          exit $status
+      - name: Retain every independent block
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dr15-independent-replay
+          path: |
+            dr15-replay-*.log
+            dr15-control-*.log
+            dr15-replay-assessment.md
+            dr15-aa-control.md
+          if-no-files-found: warn
+
+  replay-confidence:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Predeclared independent replay blocks for 90 percent paired confidence
+        shell: pwsh
+        env:
+          DR15_REPLAY_FRAMES: '1024'
+        run: |
+          New-Item -ItemType Directory -Force dr15-confidence-replay | Out-Null
+          $blocks = @('baseline','semantic','semantic','baseline','semantic','baseline','baseline','semantic') * 4
+          for ($i=0; $i -lt $blocks.Length; $i++) {
+            $env:DR15_REPLAY_MODE = $blocks[$i]
+            $log = "dr15-confidence-replay/dr15-replay-$i.log"
+            cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($blocks[$i]) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
+          }
+          python validation/dr15-replay-assess.py --paired-confidence --logs dr15-confidence-replay --output dr15-confidence-replay/assessment.md
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content dr15-confidence-replay/assessment.md | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+      - name: Predeclared watched and untracked HeapFeed confidence blocks
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $blocks = @('0','1','1','0','1','0','0','1') * 4
+          foreach ($kind in @('untracked','watched')) {
+            $dir = "dr15-confidence-$kind"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            $env:DR15_WATCHED_HEAP = if ($kind -eq 'watched') {'1'} else {'0'}
+            for ($i=0; $i -lt $blocks.Length; $i++) {
+              $env:VICTORY_HEAP_DEDUP = $blocks[$i]
+              $log = "$dir/dr15-dedup-$i.log"
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_heap_dedup_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if (-not (Select-String -Path $log -Pattern "DR15_HEAP_DEDUP_EXACT enabled=$($blocks[$i]) frames=16" -Quiet)) { exit 1 }
+            }
+            python validation/dr15-replay-assess.py --dedup --paired-confidence --logs $dir --output "$dir/assessment.md"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Get-Content "$dir/assessment.md" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+      - name: Retain every confidence block
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dr15-confidence
+          path: dr15-confidence-*/**
+          if-no-files-found: warn

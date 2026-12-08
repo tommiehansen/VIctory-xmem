@@ -1141,6 +1141,19 @@ enum Backing {
     Address(*mut u8),
     #[cfg(windows)]
     Viewed(*mut u8),
+    #[cfg(windows)]
+    Piece { address:u64, view:crate::semantic_pieces::native::View,
+        mapped:std::sync::Mutex<Option<Box<PieceMap>>> },
+}
+
+// Scope belongs to the resource object; the registry remains the sole
+// authority on placement and generation. No state is allocated until Map.
+#[cfg(windows)]
+struct PieceMap {
+    view:crate::semantic_pieces::native::View,
+    stamp:u64,
+    depth:u32,
+    _lease:crate::semantic_pieces::native::MapLease,
 }
 
 impl Drop for Backing {
@@ -1175,6 +1188,10 @@ struct Resource {
 pub(crate) struct HostTexture {
     pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     pub(crate) state: std::sync::atomic::AtomicU32,
+    // Optional direct CPU readback for exact linear water/region targets.
+    // No native buffer or mapping is allocated for ordinary textures.
+    pub(crate) direct_readback:std::sync::OnceLock<Option<crate::semantic_copyback::DirectTexture>>,
+    pub(crate) direct_written:std::sync::atomic::AtomicBool,
     /// The bytes the host gives it.
     bytes: u64,
     /// Whether its contents come from title memory ([`fills`]): counted in
@@ -1918,6 +1935,18 @@ fn fills(desc: &ResourceDesc) -> bool {
 }
 
 /// Whether the title fills texture `this` itself ([`fills`]).
+#[cfg(windows)]
+pub(crate) fn direct_readback_source(this:This,copy:&HostTexture)->bool{
+    if this.is_null() || copy.filled || copy.piece.is_some() || copy.base!=0{return false;}
+    let r=resource(this);
+    // Exact format and shape; do not expose substituted layouts through
+    // a title pointer. Non-title-filled targets cannot be idle-evicted.
+    let d=unsafe{copy.texture.GetDesc()};
+    !fills(&r.desc) && r.desc.dimension==3 && r.desc.mip_levels==1
+        && r.desc.depth_or_array_size==1 && r.desc.sample_count==1
+        && d.Format.0 as u32==r.desc.format && d.Width==r.desc.width && d.Height==r.desc.height
+}
+
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
@@ -4316,6 +4345,8 @@ impl HostTexture {
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
+            direct_readback:Default::default(),
+            direct_written:Default::default(),
             bytes,
             filled: false,
             base: 0,
@@ -4783,13 +4814,34 @@ pub(crate) fn placed_size(desc: &[u32; 14]) -> Option<(u64, u32)> {
     (d.dimension != BUFFER).then_some((d.width, d.height))
 }
 
-/// A buffer's host memory and size; `None` for textures.
+/// Buffer identity does not depend on CPU ownership or current mapping.
+#[cfg(windows)]
+pub(crate) fn is_buffer_resource(this:This)->bool {
+    !this.is_null() && resource(this).desc.dimension==BUFFER
+}
+
+/// A CPU-readable buffer's host memory and size; `None` for textures
+/// or native buffers whose system copy is not current.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
         return None;
     }
     let r = resource(this);
-    (r.desc.dimension == BUFFER).then(|| (r.data(), r.desc.width))
+    if r.desc.dimension!=BUFFER{return None;}
+    #[cfg(windows)]
+    if let Backing::Piece{address,view,..}=&r.backing{
+        let current=crate::semantic_observer::piece_view(*address,usize::try_from(r.desc.width).ok()?)?;
+        if !current.cpu_current || !current.same_view(view){return None;}
+        return Some((current.system as *mut u8,r.desc.width));
+    }
+    Some((r.data(),r.desc.width))
+}
+
+#[cfg(windows)]
+pub(crate) fn buffer_gpu_extent(this:This)->Option<(u64,u64)> {
+    if this.is_null(){return None;}
+    let r=resource(this);
+    (r.desc.dimension==BUFFER).then(||(gpu_address(this),r.desc.width))
 }
 
 /// Whether `this` is a texture that may be bound as a CB/DB render or depth
@@ -4831,6 +4883,8 @@ impl Resource {
             Backing::Address(at) => at,
             #[cfg(windows)]
             Backing::Viewed(at) => at,
+            #[cfg(windows)]
+            Backing::Piece{ref view,..}=>view.system as *mut u8,
         }
     }
 }
@@ -4918,7 +4972,7 @@ fn hand_out_resource_castable(
         }
     }
     #[cfg(windows)]
-    if desc.dimension == BUFFER {
+    if desc.dimension == BUFFER && !matches!(&resource.backing,Backing::Piece{..}) {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
@@ -4984,7 +5038,7 @@ impl Drop for Resource {
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        if self.desc.dimension == BUFFER {
+        if self.desc.dimension == BUFFER && !matches!(&self.backing,Backing::Piece{..}) {
             crate::shadow::unregister(
                 std::ptr::from_ref::<Resource>(self) as usize,
                 self.data() as u64,
@@ -5151,6 +5205,14 @@ pub(crate) extern "system" fn create_at_address(
         layout,
         "resource at an address"
     );
+    #[cfg(windows)]
+    if crate::semantic_observer::piece_overlaps(address,usize::try_from(desc.width).unwrap_or(usize::MAX).max(1)) {
+        if desc.dimension!=BUFFER {return E_INVALIDARG;}
+        let Ok(len)=usize::try_from(desc.width) else{return E_INVALIDARG;};
+        let Some(view)=crate::semantic_observer::piece_view(address,len) else{return E_INVALIDARG;};
+        if desc.flags & 4 !=0 && view.read_only{return E_INVALIDARG;}
+        return hand_out_at(desc,Backing::Piece{address,view,mapped:Default::default()},clear,iid,out);
+    }
     hand_out_at(desc, Backing::Address(address as *mut u8), clear, iid, out)
 }
 
@@ -5589,13 +5651,70 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(windows)]
+    if let Backing::Piece{address,view,mapped}=&resource(this).backing{
+        if !out.is_null(){unsafe{out.write(std::ptr::null_mut());}}
+        if _sub!=0 || map_range(_read,view.len).is_none(){return E_INVALIDARG;}
+        // A null output is a residency query, not permission to expose
+        // a retired placement or to acquire a CPU mapping without a pointer.
+        // Do not wait, allocate or change the scoped Map depth here.
+        if out.is_null(){
+            return if crate::semantic_observer::piece_view(*address,view.len)
+                .is_some_and(|current|current.same_view(view)){S_OK}else{E_INVALIDARG};
+        }
+        let len=view.len;
+        let mut state=mapped.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(active)=state.as_mut(){
+            if !crate::semantic_observer::mapped_piece_current(*address,len,&active.view,active.stamp){
+                return E_INVALIDARG;
+            }
+            let Some(depth)=active.depth.checked_add(1)else{return E_INVALIDARG;};
+            active.depth=depth;
+            unsafe{out.write(active.view.system as *mut u8);}
+        }else{
+            let Some((snapshot,stamp,lease))=(unsafe{
+                crate::semantic_observer::map_piece_snapshot(*address,len,view)
+            })else{return E_INVALIDARG;};
+            let data=snapshot.system as *mut u8;
+            *state=Some(Box::new(PieceMap{view:snapshot,stamp,depth:1,_lease:lease}));
+            unsafe{out.write(data);}
+        }
+        return S_OK;
+    }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
     }
     S_OK
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+
+// D3D12_RANGE is two SIZE_T fields. A null written range means the whole
+// mapped subresource; an empty range means no CPU writes.
+#[cfg(windows)]
+fn map_range(range:*const c_void,len:usize)->Option<(usize,usize)>{
+    if range.is_null(){return Some((0,len));}
+    let [from,to]=unsafe{range.cast::<[usize;2]>().read_unaligned()};
+    (from<=to && to<=len).then_some((from,to))
+}
+
+extern "system" fn unmap(_this: This, _sub: u32, _written: *const c_void) {
+    #[cfg(windows)]
+    if let Backing::Piece{address,view,mapped}=&resource(_this).backing{
+        let mut state=mapped.lock().unwrap_or_else(|e|e.into_inner());
+        let Some(active)=state.as_mut()else{return;};
+        let Some((from,to))=map_range(_written,view.len).filter(|_|_sub==0)else{
+            crate::host::fail(format_args!("invalid native Piece Unmap range"));
+        };
+        if from!=to{
+            let Some(next)=crate::semantic_observer::unmap_piece_written(
+                *address,view.len,&active.view,active.stamp,from,to
+            )else{crate::host::fail(format_args!("native Piece Unmap lost its mapped generation"));};
+            active.view=next;
+        }
+        active.depth-=1;
+        if active.depth==0{*state=None;}
+    }
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.
@@ -5639,6 +5758,8 @@ pub(crate) extern "system" fn custom_heap_properties(
 
 extern "system" fn gpu_address(this: This) -> u64 {
     let r = resource(this);
+    #[cfg(windows)]
+    if let Backing::Piece{address,..}=&r.backing{return *address;}
     let at = r.data() as u64;
     // The console's GPU addresses fit in 40 bits; its ray-tracing builder
     // refuses others (diagnostics: which memory breaks that).
@@ -5651,6 +5772,8 @@ extern "system" fn gpu_address(this: This) -> u64 {
             Backing::Address(_) => "at a title address".into(),
             #[cfg(windows)]
             Backing::Viewed(_) => "a view of title memory".into(),
+            #[cfg(windows)]
+            Backing::Piece{..}=>"native semantic piece".into(),
         };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
             tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")
@@ -6267,6 +6390,471 @@ mod tests {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
         }
+    }
+
+    // Run in a separate process: semantic admission is process-lifetime.
+    #[cfg(all(windows,feature="diagnostics"))]
+    #[test]
+    #[ignore="explicit WARP adapter"]
+    fn dr15_mixed_native_legacy_texture_exact() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        use crate::semantic_observer as events;
+        use crate::semantic_memory::Span;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=crate::host::host().expect("WARP");
+        let null=std::ptr::null();
+        let mut image=null;
+        assert_eq!(create_committed(null,&PROPERTIES,0,&texture(8,8,28,1),
+            0x400,null.cast(),&RESOURCE_IIDS[0],&mut image),S_OK);
+        let host_image=host_resource(image).unwrap();
+        let (memory,desc)=texture_memory(image).unwrap();
+        let size=footprint(&desc).unwrap().size as usize;
+        const N:usize=8192;
+        let mut title=vec![0x31u8;N];
+        let base=title.as_ptr() as usize;
+        events::hooked();events::graphics_hooked();
+        events::reserved(base,N,0,0x27,0);events::graphics_cards_own(&[]);
+        let card=host.uav_buffer(N as u64).unwrap();
+        let replica=unsafe{crate::host::semantic_feed::admit(Span::new(base,N).unwrap(),
+            card,false,false)}.expect("isolated semantic resource");
+        let back=host.read_back_buffer(N as u64).unwrap();
+        let image_back=host.read_back_buffer(2048).unwrap();
+        let list=host.new_list().unwrap();
+        let legacy=host.new_list().unwrap();
+        for (frame,split) in [false,true,false,true].into_iter().enumerate() {
+            if frame!=0 {list.reset();legacy.reset();}
+            let a=0x40+frame as u8;let b=0x80+frame as u8;
+            title.fill(a);
+            events::graphics_written(base,N,0);
+            unsafe{memory.cast_mut().write_bytes(b,size);}
+            crate::watch::wrote(memory as usize,size);
+            let tex_list=if split{&legacy}else{&list};
+            crate::texture::upload(tex_list,image,&host_image);
+            assert!(tex_list.dr15_has_texture_step(),"actual legacy texture upload");
+            replica.shadow.refresh(&list,base as u64,N as u64);
+            list.keep(&replica.shadow.buffer);list.keep(&back);
+            unsafe{list.list.CopyBufferRegion(&back,0,&replica.shadow.buffer,0,N as u64);}
+            list.close();
+            crate::host::dr15_take_empty_skips();
+            legacy.close();
+            if split {host.execute(&[&list,&legacy]);}
+            else {host.execute(&[&list]);}
+            assert_eq!(crate::host::dr15_take_empty_skips(),(0,0),"mixed submission cannot skip legacy work");
+            unsafe{
+                let mut mapped=std::ptr::null_mut();
+                back.Map(0,None,Some(&mut mapped)).unwrap();
+                assert_eq!(std::slice::from_raw_parts(mapped.cast::<u8>(),N),title.as_slice());
+                back.Unmap(0,None);
+            }
+            // Read the real texture separately after its deferred prelude.
+            #[repr(C)]
+            struct Location{resource:This,kind:u32,footprint:PlacedFootprint}
+            let read=host.new_list().unwrap();
+            let from=Location{resource:host_image.as_raw().cast_const().cast(),kind:0,
+                footprint:PlacedFootprint{offset:0,format:28,width:8,height:8,depth:1,row_pitch:256}};
+            let to=Location{resource:image_back.as_raw().cast_const().cast(),kind:1,
+                footprint:PlacedFootprint{offset:0,format:28,width:8,height:8,depth:1,row_pitch:256}};
+            unsafe{
+                if let Some((_,before))=host_transition(image,0x800) {
+                    read.list.ResourceBarrier(&[crate::host::transition(&host_image,
+                        D3D12_RESOURCE_STATES(before as i32),D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                read.list.CopyTextureRegion((&raw const to).cast(),0,0,0,(&raw const from).cast(),None);
+                read.close();host.execute(&[&read]);
+                let mut data=std::ptr::null_mut();image_back.Map(0,None,Some(&mut data)).unwrap();
+                let bytes=std::slice::from_raw_parts(data.cast::<u8>(),2048);
+                for row in 0..8 {assert!(bytes[row*256..row*256+32].iter().all(|&x|x==b));}
+                image_back.Unmap(0,None);
+            }
+        }
+        println!("DR15_MIXED_NATIVE_LEGACY_EXACT frames=4 bytes=8192");
+    }
+
+    #[cfg(all(windows,feature="diagnostics"))]
+    #[test]
+    #[ignore="requires WARP and an isolated process"]
+    fn dr15_scoped_piece_map_warp_exact(){
+        use crate::semantic_observer as events;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=crate::host::host().expect("WARP");
+        events::hooked();
+        assert!(unsafe{events::open_pieces(1<<36,1)});
+        let mut system=vec![0x31u8;4096];
+        let address=unsafe{events::test_allocate_piece(1,&system)}.unwrap();
+        let null=std::ptr::null();
+        let mut object=null;
+        assert_eq!(create_at_address(null,address,&buffer(4096),u32::MAX,null.cast(),&RESOURCE_IIDS[0],&mut object),S_OK);
+        let writer=host.new_list().unwrap();
+        let view=events::declare_piece_writer(&writer,address+256,512).unwrap();
+        let (upload,into)=host.upload_buffer(512).unwrap();
+        unsafe{into.write_bytes(0xb7,512);}
+        writer.keep(&upload);
+        unsafe{writer.list.CopyBufferRegion(view.binding.buffer(),view.offset,&upload,0,512);}
+        // Native GPU ownership must not turn a buffer descriptor into
+        // a texture descriptor or expose stale system bytes.
+        assert!(is_buffer_resource(object));
+        assert!(buffer_bytes(object).is_none());
+        assert!(crate::descriptor::View::Shader(object as usize,None).is_buffer());
+        assert!(crate::descriptor::View::Unordered(object as usize,0,None).is_buffer());
+        assert!(!is_buffer_resource(null));
+        assert_eq!(events::native_wait_value(address+256,8,view.version.lifetime,false),None);
+        assert_eq!(events::native_wait_value(address+256,8,view.version.lifetime,true),None);
+        // A later recorded GPU writer must not prevent a queue from
+        // observing the previous submitted value. No system writeback.
+        let before=events::test_wait_readbacks();
+        assert_eq!(events::native_queue_wait_value(address+256,8,view.version.lifetime),Some(0x3131_3131_3131_3131));
+        assert!(crate::queue::test_native_wait_probe(address+256,0x3131_3131_3131_3131));
+        assert!(!crate::queue::test_native_wait_probe(address+256,0xb7b7_b7b7_b7b7_b7b7));
+        assert_eq!(events::test_wait_readbacks()-before,3,"pending writer observations cannot be reused");
+        assert_eq!(&system[256..264],&[0x31;8]);
+        let mut mapped=std::ptr::null_mut();
+        let read=[0usize,4096];
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),E_INVALIDARG);
+        assert!(mapped.is_null(),"unsubmitted writer cannot expose stale CPU bytes");
+        // Residency-only requests never acquire a scope or land the
+        // pending writer. Invalid subresource/range still must be rejected.
+        assert_eq!(map(object,0,read.as_ptr().cast(),std::ptr::null_mut()),S_OK);
+        assert_eq!(map(object,1,read.as_ptr().cast(),std::ptr::null_mut()),E_INVALIDARG);
+        assert!(mapped.is_null());
+        writer.close();host.execute(&[&writer]);
+        let before=events::test_wait_readbacks();
+        assert!(crate::queue::test_native_wait_probe(address+256,0xb7b7_b7b7_b7b7_b7b7));
+        for _ in 0..64{
+            assert!(!crate::queue::test_native_wait_probe(address+256,0x3131_3131_3131_3131));
+        }
+        assert_eq!(events::test_wait_readbacks()-before,1,"64 stable unmet polls must not submit another GPU readback");
+        // Replaying the same closed writer changes its stamp, even if
+        // the ownership version and native placement do not change.
+        let prior=events::piece_view(address+256,8).unwrap();
+        unsafe{into.write_bytes(0xd4,8);}
+        host.execute(&[&writer]);
+        let current=events::piece_view(address+256,8).unwrap();
+        assert_eq!(current.version,prior.version);
+        assert!(current.same_view(&prior));
+        assert!(crate::queue::test_native_wait_probe(address+256,0xd4d4_d4d4_d4d4_d4d4));
+        assert_eq!(events::test_wait_readbacks()-before,2);
+        assert_eq!(events::native_queue_wait_value(address+256,4,view.version.lifetime),Some(0xd4d4_d4d4));
+        assert_eq!(events::test_wait_readbacks()-before,3,"width is part of the proof");
+        unsafe{into.write_bytes(0xb7,8);}
+        host.execute(&[&writer]);
+        assert!(crate::queue::test_native_wait_probe(address+256,0xb7b7_b7b7_b7b7_b7b7));
+        assert_eq!(events::test_wait_readbacks()-before,4);
+        println!("DR15_NATIVE_WAIT_READBACK_ELISION_EXACT polls=65 readbacks=1 replay_invalidated=1 width_exact=1");
+        assert_eq!(map(object,1,read.as_ptr().cast(),&mut mapped),E_INVALIDARG);
+        let invalid=[0usize,4097];
+        assert_eq!(map(object,0,invalid.as_ptr().cast(),&mut mapped),E_INVALIDARG);
+        assert_eq!(map(object,0,invalid.as_ptr().cast(),std::ptr::null_mut()),E_INVALIDARG);
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        assert_eq!(mapped,system.as_mut_ptr());
+        let mut expected=vec![0x31u8;4096];
+        expected[256..768].fill(0xb7);
+        assert_eq!(system,expected);
+        let empty=[0usize,0];
+        let mut nested=std::ptr::null_mut();
+        unsafe{mapped.add(128).write_bytes(0x67,64);}
+        assert_eq!(map(object,0,empty.as_ptr().cast(),&mut nested),S_OK);
+        assert_eq!(nested,mapped);
+        assert_eq!(&system[128..192],&[0x67;64]);
+        // A distinct resource with the complete interval already mapped
+        // must reuse its live CPU bytes, including unannounced writes.
+        let mut covered=null;
+        assert_eq!(create_at_address(null,address+128,&buffer(256),u32::MAX,null.cast(),&RESOURCE_IIDS[0],&mut covered),S_OK);
+        let count=events::test_piece_map_readbacks();
+        let mut covered_data=std::ptr::null_mut();
+        let covered_read=[0usize,256];
+        assert_eq!(map(covered,0,covered_read.as_ptr().cast(),&mut covered_data),S_OK);
+        assert_eq!(covered_data,unsafe{mapped.add(128)});
+        assert_eq!(unsafe{std::slice::from_raw_parts(covered_data,64)},&[0x67;64]);
+        assert_eq!(events::test_piece_map_readbacks(),count);
+        unmap(covered,0,empty.as_ptr().cast());
+        assert_eq!(resource_release(covered),0);
+        let first=[128usize,192];
+        unmap(object,0,first.as_ptr().cast());
+        expected[128..192].fill(0x67);
+        unsafe{mapped.add(640).write_bytes(0x92,64);}
+        let second=[640usize,704];
+        unmap(object,0,second.as_ptr().cast());
+        expected[640..704].fill(0x92);
+        // Two CPU scopes can refer to the same native placement. A
+        // disjoint exact Unmap advances the shared CPU generation, not
+        // the GPU writer stamp or either pointer's lifetime.
+        let mut alias=null;
+        assert_eq!(create_at_address(null,address+1024,&buffer(256),u32::MAX,null.cast(),&RESOURCE_IIDS[0],&mut alias),S_OK);
+        let mut alias_data=std::ptr::null_mut();
+        let alias_read=[0usize,256];
+        // Map the narrow alias, write before the larger overlapping Map,
+        // and require GPU landing to preserve the dirty overlap exactly.
+        assert_eq!(map(alias,0,alias_read.as_ptr().cast(),&mut alias_data),S_OK);
+        unsafe{alias_data.add(16).write_bytes(0x6e,32);}
+        let count=events::test_piece_map_readbacks();
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        assert_eq!(events::test_piece_map_readbacks()-count,1,"partially covered Map must still read the uncovered GPU bytes");
+        assert_eq!(alias_data,unsafe{mapped.add(1024)});
+        assert_eq!(unsafe{std::slice::from_raw_parts(alias_data.add(16),32)},&[0x6e;32]);
+        assert_eq!(unsafe{std::slice::from_raw_parts(mapped.add(256),8)},&[0xb7;8]);
+        unsafe{mapped.add(192).write_bytes(0x5d,32);}
+        let alias_prior=events::piece_view(address+1024,256).unwrap();
+        let alias_stamp=alias_prior.binding.read_stamp().unwrap();
+        let full_write=[192usize,224];
+        unmap(object,0,full_write.as_ptr().cast());
+        let next=events::piece_view(address+1024,256).unwrap();
+        assert_ne!(next.version.generation,alias_prior.version.generation);
+        assert!(next.same_view(&alias_prior));
+        assert_eq!(next.binding.read_stamp(),Some(alias_stamp));
+        let mut again=std::ptr::null_mut();
+        assert_eq!(map(alias,0,empty.as_ptr().cast(),&mut again),S_OK);
+        assert_eq!(again,alias_data);
+        assert_eq!(unsafe{std::slice::from_raw_parts(again.add(16),32)},&[0x6e;32]);
+        unmap(alias,0,empty.as_ptr().cast());
+        let alias_write=[16usize,48];
+        unmap(alias,0,alias_write.as_ptr().cast());
+        expected[192..224].fill(0x5d);
+        expected[1040..1072].fill(0x6e);
+        assert_eq!(resource_release(alias),0);
+        let current=events::piece_view(address,4096).unwrap();
+        assert!(current.binding.same_placement(&view.binding));
+        let back=host.read_back_buffer(4096).unwrap();
+        let list=host.new_list().unwrap();
+        current.binding.retain(&list);list.keep(&back);
+        unsafe{list.list.CopyBufferRegion(&back,0,current.binding.buffer(),current.offset,4096);}
+        list.close();host.execute(&[&list]);
+        unsafe{
+            let mut p=std::ptr::null_mut();
+            back.Map(0,None,Some(&mut p)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(),4096),expected.as_slice());
+            back.Unmap(0,None);
+        }
+        // Prefix scope owns CPU bytes; a wider view needs only the
+        // uncovered suffix from GPU. The actual recorded copy is smaller.
+        let mut prefix=null;
+        assert_eq!(create_at_address(null,address,&buffer(2048),u32::MAX,null.cast(),&RESOURCE_IIDS[0],&mut prefix),S_OK);
+        let mut prefix_data=std::ptr::null_mut();
+        let prefix_read=[0usize,2048];
+        assert_eq!(map(prefix,0,prefix_read.as_ptr().cast(),&mut prefix_data),S_OK);
+        unsafe{prefix_data.add(64).write_bytes(0x71,32);}
+        let count=events::test_piece_map_readbacks();
+        let bytes=events::test_piece_map_readback_bytes();
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        assert_eq!(events::test_piece_map_readbacks()-count,1);
+        assert_eq!(events::test_piece_map_readback_bytes()-bytes,2048);
+        assert_eq!(unsafe{std::slice::from_raw_parts(mapped.add(64),32)},&[0x71;32]);
+        assert_eq!(unsafe{std::slice::from_raw_parts(mapped.add(2048),2048)},&expected[2048..]);
+        unmap(object,0,empty.as_ptr().cast());
+        let prefix_write=[64usize,96];
+        unmap(prefix,0,prefix_write.as_ptr().cast());
+        expected[64..96].fill(0x71);
+        assert_eq!(resource_release(prefix),0);
+        // Closing the covering scope after planning must reject incomplete
+        // readback before modifying any byte, not land uninitialized gaps.
+        let live=events::piece_view(address,4096).unwrap();
+        let stamp=live.binding.read_stamp().unwrap();
+        let scope=unsafe{live.binding.map_scope(live.system,2048,stamp,None)}.unwrap();
+        let gap=live.binding.map_single_gap(live.system,4096,stamp).unwrap();
+        assert_eq!(gap,(2048,4096));
+        drop(scope);
+        let unchanged=system.clone();
+        let partial=vec![0x99u8;4096];
+        assert!(unsafe{live.binding.map_scope_captured(live.system,4096,stamp,Some(partial.as_ptr()),gap)}.is_none());
+        assert_eq!(system,unchanged);
+        let prior=live.version;
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        unmap(object,0,empty.as_ptr().cast());
+        assert_eq!(events::piece_view(address,4096).unwrap().version,prior);
+        // Keep a read-only CPU mapping open while a later writer is
+        // recorded. A new Map must refuse the stale snapshot, not increment
+        // nesting or return the old bytes as if they were current.
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        let later=host.new_list().unwrap();
+        let latest=events::declare_piece_writer(&later,address,64).unwrap();
+        let (source,ptr)=host.upload_buffer(64).unwrap();
+        unsafe{ptr.write_bytes(0x43,64);}
+        later.keep(&source);
+        unsafe{later.list.CopyBufferRegion(latest.binding.buffer(),latest.offset,&source,0,64);}
+        let mut stale=std::ptr::null_mut();
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut stale),E_INVALIDARG);
+        assert!(stale.is_null());
+        unmap(object,0,empty.as_ptr().cast());
+        later.close();host.execute(&[&later]);
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        assert_eq!(&system[..64],&[0x43;64]);
+        unmap(object,0,empty.as_ptr().cast());
+
+        // Bottom-of-pipe values/query results must land even when the
+        // destination's CPU copy was stale. Reuse the same native
+        // placement and publish the exact bytes for its next consumer.
+        let values=host.new_list().unwrap();
+        let value=0x1234_5678_9abc_def0u64;
+        let low=0x7654_3210u32;
+        let lifetime=events::piece_view(address,4096).unwrap().version.lifetime;
+        let raw=system.as_ptr() as u64;
+        assert_eq!(events::native_value_address(raw+132,4),Ok(Some((address+132,lifetime))));
+        assert_eq!(events::native_value_address(address+132,4),Ok(Some((address+132,lifetime))));
+        assert_eq!(events::native_value_address(raw+4094,4),Err(()));
+        assert_eq!(events::native_value_address(address+4094,4),Err(()));
+        let (gpu,recorded)=events::native_value_address(raw+132,4).unwrap().unwrap();
+        assert!(values.defer_native_piece_value(address+128,lifetime,crate::queue::Written::Value(value),8));
+        assert!(values.defer_native_piece_value(gpu,recorded,crate::queue::Written::Value(u64::from(low)),4));
+        assert!(!values.defer_native_piece_value(address+4094,lifetime,crate::queue::Written::Value(1),4));
+        assert!(!values.defer_native_piece_value(address+128,lifetime+1,crate::queue::Written::Value(1),8));
+        assert!(values.needs_native_cpu_boundary());
+        values.close();host.execute(&[&values]);
+        assert_eq!(&system[128..132],&value.to_le_bytes()[..4]);
+        assert_eq!(&system[132..136],&low.to_le_bytes());
+        expected[..64].fill(0x43);
+        expected[128..132].copy_from_slice(&value.to_le_bytes()[..4]);
+        expected[132..136].copy_from_slice(&low.to_le_bytes());
+        let current=events::piece_view(address,4096).unwrap();
+        // The original writer is a 512-byte view at +256, not the
+        // full 4096-byte resource. Prove placement and offset identity
+        // explicitly instead of comparing different view extents.
+        assert!(current.binding.same_placement(&view.binding));
+        assert_eq!(current.version.lifetime,view.version.lifetime);
+        assert_eq!(current.offset+256,view.offset);
+        assert_eq!(current.system+256,view.system);
+        assert_eq!(current.len,4096);
+        assert_eq!(view.len,512);
+        let consumer=host.new_list().unwrap();
+        current.binding.retain(&consumer);consumer.keep(&back);
+        unsafe{consumer.list.CopyBufferRegion(&back,0,current.binding.buffer(),current.offset,4096);}
+        consumer.close();host.execute(&[&consumer]);
+        unsafe{
+            let mut p=std::ptr::null_mut();
+            back.Map(0,None,Some(&mut p)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(),4096),expected.as_slice());
+            back.Unmap(0,None);
+        }
+        let value_expected=u64::from_le_bytes(expected[128..136].try_into().unwrap());
+        assert_eq!(events::native_wait_value(address+128,8,current.version.lifetime,true),Some(value_expected));
+        assert_eq!(events::native_wait_value(address+128,8,current.version.lifetime+1,true),None);
+        assert_eq!(resource_release(object),0);
+        println!("DR15_NATIVE_DEFERRED_VALUE_EXACT bytes=8 overlap=4 boundary=1 native_wait=1");
+        println!("DR15_SCOPED_PIECE_MAP_EXACT bytes=4096 nested=2 written=128 pending_writer_rejected=1");
+        println!("DR15_SCOPED_ALIAS_MAP_EXACT bytes=64 generation_advance=1 nested=1");
+        println!("DR15_MAP_OVERLAP_PRESERVED_EXACT dirty=32 uncovered=3840");
+    }
+
+    #[cfg(all(windows,feature="diagnostics"))]
+    #[test]
+    #[ignore="requires WARP and an isolated process"]
+    fn dr15_direct_texture_readback_warp_exact(){
+        use crate::semantic_copyback as readback;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use std::sync::atomic::Ordering;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=crate::host::host().expect("WARP");
+        crate::semantic_observer::hooked();
+        assert!(unsafe{crate::semantic_observer::open_pieces(1<<36,1)});
+        let null=std::ptr::null();
+        let create=|layout:u32|{
+            let mut image=null;
+            let desc=ResourceDesc{flags:4,layout,..texture(64,4,41,1)};
+            assert_eq!(create_committed(null,&PROPERTIES,0,&desc,0x400,
+                null.cast(),&RESOURCE_IIDS[0],&mut image),S_OK);
+            image
+        };
+        let writer=|image:This,value:u8|{
+            let copy=host_copy(image).unwrap();
+            let list=host.new_list().unwrap();
+            let (upload,data)=host.upload_buffer(1024).unwrap();
+            unsafe{data.write_bytes(value,1024);}
+            list.keep(&upload);
+            list.settle(&copy,0x400);
+            unsafe{
+                let from=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&upload),
+                    Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                        Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{
+                            Format:copy.texture.GetDesc().Format,Width:64,Height:4,Depth:1,RowPitch:256
+                        }
+                    }}};
+                let to=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&copy.texture),
+                    Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+                list.list.CopyTextureRegion(&to,0,0,0,&from,None);
+            }
+            // Final state is read-only, but the earlier write must remain
+            // represented in the existing state book.
+            list.settle(&copy,0x800);
+            list.close();
+            list
+        };
+        let image=create(0x100);
+        let recorded=writer(image,0x53);
+        let cpu=readback::direct_texture_buffer(image as usize).expect("exact linear mapped target");
+        assert!(unsafe{std::slice::from_raw_parts(cpu as *const u8,1024)}.iter().all(|&b|b==0));
+        let before=readback::DIRECT_COPIES.load(Ordering::Relaxed);
+        host.execute(&[&recorded]);
+        assert_eq!(readback::DIRECT_COPIES.load(Ordering::Relaxed),before+1);
+        assert!(unsafe{std::slice::from_raw_parts(cpu as *const u8,1024)}.iter().all(|&b|b==0x53));
+        assert_eq!(readback::direct_texture_buffer(image as usize),Some(cpu));
+        let reader=host.new_list().unwrap();
+        reader.settle(&host_copy(image).unwrap(),0x800);
+        reader.close();host.execute(&[&reader]);
+        assert_eq!(readback::DIRECT_COPIES.load(Ordering::Relaxed),before+1,"read-only body must not copy");
+        let later=writer(image,0xb7);
+        host.execute(&[&later]);
+        assert!(unsafe{std::slice::from_raw_parts(cpu as *const u8,1024)}.iter().all(|&b|b==0xb7));
+        let second=create(0x100);
+        let prior=writer(second,0x92);
+        host.execute(&[&prior]);
+        let cpu2=readback::direct_texture_buffer(second as usize).expect("late first read");
+        assert!(unsafe{std::slice::from_raw_parts(cpu2 as *const u8,1024)}.iter().all(|&b|b==0x92));
+        let tiled=create(0);
+        assert!(readback::direct_texture_buffer(tiled as usize).is_none());
+        assert_eq!(resource_release(tiled),0);
+        assert_eq!(resource_release(second),0);
+        assert_eq!(resource_release(image),0);
+        println!("DR15_DIRECT_TEXTURE_READBACK_EXACT bytes=1024 late_request=1 closed_writer=1 read_only_skipped=1");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires WARP"]
+    fn dr15_native_item_readback_warp_exact(){
+        use crate::semantic_copyback as items;
+        use windows::Win32::Graphics::Direct3D12::*;
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+        let host=crate::host::host().expect("WARP");
+        let null=std::ptr::null();
+        let mut image=null;
+        assert_eq!(create_committed(null,&PROPERTIES,0,&texture(8,8,28,2),
+            0x400,null.cast(),&RESOURCE_IIDS[0],&mut image),S_OK);
+        let (memory,desc)=texture_memory(image).unwrap();
+        let size=footprint(&desc).unwrap().size as usize;
+        unsafe{memory.cast_mut().write_bytes(0x73,size);}
+        crate::watch::wrote(memory as usize,size);
+        let upload=host.new_list().unwrap();
+        let copy=host_copy(image).unwrap();
+        crate::texture::upload(&upload,image,&copy.texture);
+        upload.close();
+        host.execute(&[&upload]);
+        assert!(items::item_block(image as usize,0,0,32,2048).is_none());
+        assert!(items::item_block(image as usize,2,0,256,2048).is_none());
+        let a=items::item_block(image as usize,0,0,256,2048).expect("mip 0");
+        let b=items::item_block(image as usize,1,0,512,2048).expect("mip 1");
+        assert_ne!(a,b);
+        let list=host.new_list().unwrap();
+        let first=items::record_for_test(&list,a).unwrap();
+        let second=items::record_for_test(&list,b).unwrap();
+        assert!(items::item_free(a));
+        assert!(items::item_free(b));
+        assert!(!items::item_free(a));
+        assert!(!items::owns(b));
+        assert_eq!(resource_release(image),0);
+        list.close();host.execute(&[&list]);
+        for (buffer,rows,pitch,row) in [(first,8usize,256usize,32usize),(second,4,512,16)]{
+            unsafe{
+                let mut mapped=std::ptr::null_mut();
+                buffer.Map(0,None,Some(&mut mapped)).unwrap();
+                for y in 0..rows{
+                    let bytes=std::slice::from_raw_parts(mapped.cast::<u8>().add(y*pitch),row);
+                    assert!(bytes.iter().all(|&x|x==0x73),"mip row {y}");
+                }
+                buffer.Unmap(0,None);
+            }
+        }
+        println!("DR15_NATIVE_ITEM_READBACK_EXACT mips=2 bytes=320");
     }
 
     /// What the host GPU copied into a texture stays, level by level, when

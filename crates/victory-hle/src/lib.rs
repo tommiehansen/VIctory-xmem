@@ -21,6 +21,11 @@ pub use victory_gpu::node_probe;
 
 pub mod modules;
 pub mod rainrange;
+mod stream_dest;
+#[cfg(windows)]
+pub mod pager_front;
+#[cfg(windows)]
+pub mod pieces_front;
 mod registry;
 pub mod runtime;
 
@@ -35,6 +40,10 @@ pub use victory_gpu::pipeline::known as known_pipelines;
 /// Renderer port #2's switch and marks, for the launcher.
 #[cfg(windows)]
 pub use victory_gpu::port_descriptors;
+#[cfg(windows)]
+pub use victory_gpu::rootsize;
+#[cfg(windows)]
+pub use victory_gpu::semantic_observer;
 #[cfg(windows)]
 pub use victory_gpu::um::require as require_unified_memory;
 
