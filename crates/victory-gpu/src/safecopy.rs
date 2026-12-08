@@ -67,6 +67,44 @@ std::arch::global_asm!(
     "mov rsi, r10",
     "mov rdi, r11",
     "ret",
+    // Streaming stores avoid read-for-ownership on an exclusive cold mapped snapshot.
+    // Windows x64 volatile registers only; the event handler discards faults.
+    ".globl victory_event_stream",
+    ".globl victory_event_stream_at",
+    ".globl victory_event_stream_after",
+    ".globl victory_event_stream_failed",
+    "victory_event_stream:",
+    "victory_event_stream_at:",
+    "vmovdqu ymm0, ymmword ptr [rdx + 0]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 32]",
+    "vmovdqu ymm2, ymmword ptr [rdx + 64]",
+    "vmovdqu ymm3, ymmword ptr [rdx + 96]",
+    "vmovdqu ymm4, ymmword ptr [rdx + 128]",
+    "vmovdqu ymm5, ymmword ptr [rdx + 160]",
+    "vmovntdq ymmword ptr [rcx + 0], ymm0",
+    "vmovntdq ymmword ptr [rcx + 32], ymm1",
+    "vmovntdq ymmword ptr [rcx + 64], ymm2",
+    "vmovntdq ymmword ptr [rcx + 96], ymm3",
+    "vmovntdq ymmword ptr [rcx + 128], ymm4",
+    "vmovntdq ymmword ptr [rcx + 160], ymm5",
+    "vmovdqu ymm0, ymmword ptr [rdx + 192]",
+    "vmovdqu ymm1, ymmword ptr [rdx + 224]",
+    "vmovntdq ymmword ptr [rcx + 192], ymm0",
+    "vmovntdq ymmword ptr [rcx + 224], ymm1",
+    "add rcx, 256",
+    "add rdx, 256",
+    "sub r8, 256",
+    "jnz victory_event_stream_at",
+    "victory_event_stream_after:",
+    "sfence",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    "victory_event_stream_failed:",
+    "sfence",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
     // Fused immutable event snapshot and exact changed-page detection.
     // rcx dst, rdx src, r8 prior, r9 pages (1..=16). Bit 63 means
     // the source faulted; the caller discards the whole partial capture.
@@ -412,6 +450,10 @@ unsafe extern "system" {
     fn victory_event_copy_at();
     fn victory_event_copy_after();
     fn victory_event_copy_failed();
+    fn victory_event_stream(dst:*mut u8,src:*const u8,len:usize)->u32;
+    fn victory_event_stream_at();
+    fn victory_event_stream_after();
+    fn victory_event_stream_failed();
     fn victory_event_compare(dst:*mut u8,src:*const u8,prior:*const u8,pages:usize)->u64;
     fn victory_event_compare_at();
     fn victory_event_compare_after();
@@ -452,6 +494,24 @@ pub(crate) fn on() -> bool {
 pub(crate) unsafe fn copy_event(dst:*mut u8,src:*const u8,len:usize)->bool {
     unsafe {victory_event_copy(dst,src,len)!=0}
 }
+
+/// Copy an exclusive, aligned, write-back snapshot without allocating
+/// destination cache lines on the producer core. Never used for WC arenas.
+/// SAFETY: identical to copy_event; caller owns the mapped destination.
+pub(crate) unsafe fn copy_event_mapped(dst:*mut u8,src:*const u8,len:usize)->bool{
+    if len>=1<<20 && len%256==0 && (dst as usize)%64==0 &&
+        std::is_x86_feature_detected!("avx2"){
+        let ok=unsafe{victory_event_stream(dst,src,len)!=0};
+        #[cfg(test)]
+        if ok{STREAM_EVENT_BYTES.fetch_add(len as u64,Ordering::Relaxed);}
+        ok
+    }else{
+        unsafe{copy_event(dst,src,len)}
+    }
+}
+
+#[cfg(test)]
+pub(crate) static STREAM_EVENT_BYTES:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 
 /// Capture and compare ordinary owned CPU memory in one traversal.
 /// None means the source faulted or this CPU/length is unsupported.
@@ -642,6 +702,9 @@ pub(crate) fn compare_event_inplace_watched(bytes:&mut[u8],src:usize,dirty:&[u16
 }
 
 pub(crate) fn event_failure(at:usize)->Option<usize> {
+    if (victory_event_stream_at as *const () as usize..victory_event_stream_after as *const () as usize).contains(&at){
+        return Some(victory_event_stream_failed as *const () as usize);
+    }
     if (victory_event_inplace_at as *const () as usize..victory_event_inplace_after as *const () as usize).contains(&at){
         return Some(victory_event_inplace_failed as *const () as usize);
     }
@@ -1002,6 +1065,36 @@ mod tests {
         }
         assert_eq!(compare_event(&mut out,src.0 as usize,&old),Some(vec![0,0]));
         assert_eq!(out,old);
+    }
+
+    #[test]
+    fn dr15_stream_event_exact_and_fault_safe(){
+        if !std::is_x86_feature_detected!("avx2"){return;}
+        assert!(on());
+        let n=1<<20;
+        let src=Pages::new(n+4096);
+        let dst=Pages::new(n+4096);
+        let mut protection=0;
+        unsafe{
+            for i in 0..n+4096{src.0.add(i).write((i.wrapping_mul(17)^(i>>11)) as u8);}
+            dst.0.write_bytes(0x71,n+4096);
+            let before=STREAM_EVENT_BYTES.load(Ordering::Relaxed);
+            assert!(copy_event_mapped(dst.0,src.0.add(17),n));
+            assert_eq!(std::slice::from_raw_parts(dst.0,n),std::slice::from_raw_parts(src.0.add(17),n));
+            assert!(std::slice::from_raw_parts(dst.0.add(n),4096).iter().all(|&b|b==0x71));
+            assert_eq!(STREAM_EVENT_BYTES.load(Ordering::Relaxed)-before,n as u64);
+            for offset in [0,4096,n-4096]{
+                assert_ne!(VirtualProtect(src.0.add(offset).cast(),4096,PAGE_NOACCESS,&mut protection),0);
+                assert!(!copy_event_mapped(dst.0,src.0,n));
+                assert_ne!(VirtualProtect(src.0.add(offset).cast(),4096,PAGE_READWRITE,&mut protection),0);
+                assert!(copy_event_mapped(dst.0,src.0,n));
+                assert_eq!(std::slice::from_raw_parts(dst.0,n),std::slice::from_raw_parts(src.0,n));
+            }
+            // Unaligned output uses the original exact copier.
+            assert!(copy_event_mapped(dst.0.add(1),src.0,n));
+            assert_eq!(std::slice::from_raw_parts(dst.0.add(1),n),std::slice::from_raw_parts(src.0,n));
+        }
+        println!("DR15_STREAM_EVENT_EXACT unaligned_source=1 unaligned_fallback=1 faults=3");
     }
 
     #[test]

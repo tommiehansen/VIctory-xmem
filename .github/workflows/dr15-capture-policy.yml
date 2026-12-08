@@ -1,4 +1,4 @@
-name: SGM - deferred immutable mapped comparison qualification
+name: SGM - streaming immutable mapped capture qualification
 on:
   push:
     branches:
@@ -14,6 +14,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup show
+      - name: Exact mapped streaming copy and fault recovery
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_stream_event_exact_and_fault_safe -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-stream-exact.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-stream-exact.log -Pattern 'DR15_STREAM_EVENT_EXACT unaligned_source=1 unaligned_fallback=1 faults=3' -Quiet)) { exit 1 }
       - name: Exact write-watch snapshot with intervening ordinary refresh resets
         shell: pwsh
         run: |

@@ -685,7 +685,7 @@ impl DedupTicket {
                 let src=self.span.start() as *const u8;
                 // Copy the entire live announcement once, before return.
                 // An incomplete copy is discarded, never published.
-                if unsafe{bytes.overwrite_exact(len,|dst,n|crate::safecopy::copy_event(dst,src,n))}{
+                if unsafe{bytes.overwrite_exact(len,|dst,n|crate::safecopy::copy_event_mapped(dst,src,n))}{
                     return Some(DedupCapture{ticket:self,bytes,runs:vec![(0,len)],sparse:false,compact:false});
                 }
                 return None;
