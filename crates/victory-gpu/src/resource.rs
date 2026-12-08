@@ -6752,6 +6752,16 @@ mod tests {
         expected[512..576].fill(0xe4);
         host.test_map_execute_late(&live_writer);
         assert_eq!(system,expected,"sent-ahead GPU write must land before host completion");
+        let ranges=events::persistent_map_read_ranges(None).unwrap();
+        assert!(ranges.iter().any(|&(from,to)|from<=mapped as usize && to>=mapped as usize+4096));
+        unsafe{ptr.write_bytes(0xf5,64);}
+        expected[512..576].fill(0xf5);
+        // No explicit settle between the writer and the next consumer.
+        // Preparation must order its Map snapshot after the prior landing.
+        host.test_map_execute_late_then(&live_writer,&consumer);
+        assert_eq!(system,expected);
+        verify(&expected);
+        println!("DR15_PERSISTENT_MAP_FLIGHT_DEPENDENCY_EXACT writer_then_consumer=1");
         unsafe{mapped.add(1200).write_bytes(0x6a,16);}
         expected[1200..1216].fill(0x6a);
         host.execute(&[&consumer]);verify(&expected);
