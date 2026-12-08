@@ -2088,7 +2088,15 @@ fn mirrored(chunk: usize) -> Option<(ID3D12Heap, ID3D12Resource, u64)> {
 }
 
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
+    #[cfg(test)]
+    let report = |reason: &str| {
+        if std::env::var_os("DEV2_724_UM_AMD").is_some() {
+            println!("DEV2_724_PLACE_FOR reason={reason} start={start:#x} len={len} window={window}");
+        }
+    };
     if cpu_ask(start, len, "placed buffer") {
+        #[cfg(test)]
+        report("cpu_ask");
         return None;
     }
     if !REFUSED.load(Ordering::Acquire) && covers(start, len) {
@@ -2100,6 +2108,8 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             let bias = start - base as u64;
             crate::inplace::counted(window, len);
             STATS[6].fetch_add(1, Ordering::Relaxed);
+            #[cfg(test)]
+            report("existing_mirror");
             return Some(Placed {
                 buffer,
                 heap,
@@ -2108,12 +2118,20 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             });
         }
     }
-    let um = get()?;
+    let um = get().or_else(|| {
+        #[cfg(test)]
+        report("um_unavailable");
+        None
+    })?;
     let mut state = um.state();
     if state.refused {
+        #[cfg(test)]
+        report("state_refused");
         return None;
     }
     if !covered(&state, start as usize, (start + len.max(1)) as usize) {
+        #[cfg(test)]
+        report("full_registered_range_not_covered");
         if len >= K64 as u64 {
             let n = STATS[7].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
@@ -2139,6 +2157,8 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     let base = SPACE.0 + chunk * STRIDE;
     let bytes = CHUNK.min(SPACE.1 - base);
     if start + len.max(1) > (base + bytes) as u64 {
+        #[cfg(test)]
+        report("crosses_mirror_chunk");
         let n = STATS[7].fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 32 || n.is_power_of_two() {
             tracing::info!(
@@ -2150,8 +2170,18 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         }
         return None;
     }
-    mirror(&mut state, chunk)?;
-    let (heap, buffer, gpu) = state.mirrors.get(&chunk)?;
+    mirror(&mut state, chunk).or_else(|| {
+        #[cfg(test)]
+        report("mirror_creation_failed");
+        None
+    })?;
+    let (heap, buffer, gpu) = state.mirrors.get(&chunk).or_else(|| {
+        #[cfg(test)]
+        report("mirror_missing_after_creation");
+        None
+    })?;
+    #[cfg(test)]
+    report("new_mirror");
     let bias = start - base as u64;
     crate::inplace::counted(window, len);
     STATS[6].fetch_add(1, Ordering::Relaxed);

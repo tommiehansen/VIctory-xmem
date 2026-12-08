@@ -45,6 +45,9 @@ const MOST: usize = 8 << 20;
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 5] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 
+#[cfg(test)]
+pub(super) static DEV2_STAGED_TEXTURE_SOURCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Whether aligned non-overlapping placed buffer copies up to 4 MiB use a
 /// compute copy shader instead of `CopyBufferRegion` (`VICTORY_PLACE_COMPUTE_COPY=0`
 /// disables; on by default). Avoids `VK_ACCESS_2_TRANSFER_WRITE_BIT` CB/DB/CB_META
@@ -377,9 +380,15 @@ unsafe fn wait_before_copy(
         } else {
             D3D12_BARRIER_SYNC_COMPUTE_SHADING | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT
         };
-        let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS;
+        let mut access_before = D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+            | D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+            | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT;
+        if (ran | dirty) & crate::waits::DRAWS != 0 {
+            access_before |= D3D12_BARRIER_ACCESS_INDEX_BUFFER;
+        }
         if (ran | dirty) & crate::waits::COPIES != 0 {
             sync_before |= D3D12_BARRIER_SYNC_COPY;
+            access_before |= D3D12_BARRIER_ACCESS_COPY_SOURCE;
         }
         if dirty & crate::waits::COPIES != 0 {
             access_before |= D3D12_BARRIER_ACCESS_COPY_DEST;
@@ -733,6 +742,8 @@ impl HostList {
             )]);
         }
         self.ran(crate::waits::COPIES);
+        #[cfg(test)]
+        DEV2_STAGED_TEXTURE_SOURCE.fetch_add(1, Ordering::Relaxed);
         Some(between)
     }
 
