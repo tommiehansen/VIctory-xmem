@@ -1,9 +1,8 @@
-//! Lean builder ownership uses disjoint aligned and exceptional-address
-//! stores. Small frees probe aligned slots and exceptional pages directly;
-//! neither store assumes alignment for correctness.
+//! Lean builder ownership uses one seeded set. Aligned sparse frees probe
+//! keys directly; mixed-address frees preserve exact half-open semantics.
 use std::hash::{BuildHasher, Hasher, RandomState};
+use std::collections::HashSet;
 
-// identical seeded hash from the historical HWRT registry; kept local for independent qualification
 #[derive(Clone, Copy)]
 struct DirectHashBuilder(u64);
 
@@ -60,147 +59,19 @@ impl Hasher for DirectHash {
 }
 
 
-use std::collections::{HashSet, HashMap, hash_map::Entry};
 const STRIDE: u64 = 256;
-const PAGE_SHIFT: u32 = 12;
-const PAGE: u64 = 1 << PAGE_SHIFT;
 type Set = HashSet<u64, DirectHashBuilder>;
 
-enum Bucket {
-    One(u16),
-    Many(Vec<u16>),
-}
-
-impl Bucket {
-    fn contains(&self, off: u16) -> bool {
-        match self {
-            Self::One(v) => *v == off,
-            Self::Many(v) => v.binary_search(&off).is_ok(),
-        }
-    }
-
-    fn insert(&mut self, off: u16) -> bool {
-        match self {
-            Self::One(v) if *v == off => false,
-            Self::One(v) => {
-                let (a,b) = ((*v).min(off), (*v).max(off));
-                *self = Self::Many(vec![a,b]);
-                true
-            }
-            Self::Many(v) => match v.binary_search(&off) {
-                Ok(_) => false,
-                Err(i) => { v.insert(i,off); true }
-            },
-        }
-    }
-
-    fn forget(&mut self, lo: u16, hi: u16) -> (usize,bool) {
-        match self {
-            Self::One(v) => {
-                let removed = lo <= *v && *v < hi;
-                (usize::from(removed),removed)
-            }
-            Self::Many(v) => {
-                let first = v.partition_point(|x| *x < lo);
-                let last = v.partition_point(|x| *x < hi);
-                let n = last - first;
-                v.drain(first..last);
-                let empty = v.is_empty();
-                if v.len() == 1 { *self = Self::One(v[0]); }
-                (n,empty)
-            }
-        }
-    }
-
-    #[cfg(test)]
-    fn visit(&self, mut f: impl FnMut(u16)) {
-        match self { Self::One(v)=>f(*v), Self::Many(v)=>v.iter().copied().for_each(f) }
-    }
-}
-
-struct Exceptional {
-    pages: HashMap<u64, Bucket, DirectHashBuilder>,
-    len: usize,
-}
-
-impl Default for Exceptional {
-    fn default() -> Self {
-        Self { pages: HashMap::with_hasher(DirectHashBuilder::seeded()), len: 0 }
-    }
-}
-
-impl Exceptional {
-    #[inline]
-    fn split(key: u64) -> (u64,u16) {
-        (key >> PAGE_SHIFT, (key & (PAGE - 1)) as u16)
-    }
-
-    fn contains(&self, key: u64) -> bool {
-        let (page,off) = Self::split(key);
-        self.pages.get(&page).is_some_and(|b| b.contains(off))
-    }
-
-    fn insert(&mut self, key: u64) -> bool {
-        let (page,off) = Self::split(key);
-        let added = match self.pages.entry(page) {
-            Entry::Vacant(e) => { e.insert(Bucket::One(off)); true }
-            Entry::Occupied(mut e) => e.get_mut().insert(off),
-        };
-        self.len += usize::from(added);
-        added
-    }
-
-    fn remove(&mut self, key: u64) -> bool {
-        let (page,off) = Self::split(key);
-        let Entry::Occupied(mut e) = self.pages.entry(page) else { return false };
-        let (n,empty) = e.get_mut().forget(off,off+1);
-        if empty { e.remove(); }
-        self.len -= n;
-        n != 0
-    }
-
-    fn forget(&mut self, lo: u64, hi: u64) -> usize {
-        if self.len == 0 { return 0; }
-        let first = lo >> PAGE_SHIFT;
-        let last = (hi - 1) >> PAGE_SHIFT;
-        let bounds = |page: u64| {
-            let base = page << PAGE_SHIFT;
-            (lo.saturating_sub(base).min(PAGE) as u16, hi.saturating_sub(base).min(PAGE) as u16)
-        };
-        let mut removed=0;
-        if last-first+1 <= (self.pages.len() as u64/2).max(16) {
-            for page in first..=last {
-                if let Entry::Occupied(mut e) = self.pages.entry(page) {
-                    let (lo,hi)=bounds(page);
-                    let (n,empty)=e.get_mut().forget(lo,hi);
-                    removed+=n;
-                    if empty {e.remove();}
-                }
-            }
-        } else {
-            self.pages.retain(|&page,b| {
-                if page<first || page>last {return true;}
-                let (lo,hi)=bounds(page);
-                let (n,empty)=b.forget(lo,hi);
-                removed+=n;
-                !empty
-            });
-        }
-        self.len-=removed;
-        removed
-    }
-}
-
 pub(crate) struct LeanReal {
-    aligned: Set,
-    unaligned: Exceptional,
+    keys: Set,
+    unaligned: usize,
 }
 
 impl Default for LeanReal {
     fn default() -> Self {
         Self {
-            aligned: HashSet::with_hasher(DirectHashBuilder::seeded()),
-            unaligned: Exceptional::default(),
+            keys: HashSet::with_hasher(DirectHashBuilder::seeded()),
+            unaligned: 0,
         }
     }
 }
@@ -208,46 +79,66 @@ impl Default for LeanReal {
 impl LeanReal {
     #[inline]
     pub(crate) fn contains(&self, key: &u64) -> bool {
-        if key & (STRIDE-1)==0 {self.aligned.contains(key)} else {self.unaligned.contains(*key)}
+        self.keys.contains(key)
     }
 
     #[inline]
     pub(crate) fn insert(&mut self, key: u64) -> bool {
-        if key & (STRIDE-1)==0 {self.aligned.insert(key)} else {self.unaligned.insert(key)}
+        let added = self.keys.insert(key);
+        self.unaligned += usize::from(added && key & (STRIDE - 1) != 0);
+        added
     }
 
     #[inline]
     pub(crate) fn remove(&mut self, key: &u64) -> bool {
-        if key & (STRIDE-1)==0 {self.aligned.remove(key)} else {self.unaligned.remove(*key)}
+        let removed = self.keys.remove(key);
+        self.unaligned -= usize::from(removed && key & (STRIDE - 1) != 0);
+        removed
     }
 
-    pub(crate) fn len(&self) -> usize { self.aligned.len()+self.unaligned.len }
+    pub(crate) fn len(&self) -> usize {
+        self.keys.len()
+    }
 
     pub(crate) fn forget(&mut self, lo: u64, hi: u64) -> usize {
-        if lo >= hi {return 0;}
-        let before=self.len();
-        if let Some(first)=lo.checked_next_multiple_of(STRIDE).filter(|first|*first<hi) {
-            let count=(hi-1-first)/STRIDE+1;
-            if count <= (self.aligned.len() as u64/2).max(16) {
-                for i in 0..count {self.aligned.remove(&(first+i*STRIDE));}
-            } else {self.aligned.retain(|v|*v<lo||*v>=hi);}
+        if lo >= hi || self.keys.is_empty() {
+            return 0;
         }
-        self.unaligned.forget(lo,hi);
-        before-self.len()
+        let before = self.keys.len();
+        if self.unaligned == 0 {
+            let Some(first) = lo.checked_next_multiple_of(STRIDE).filter(|first| *first < hi) else {
+                return 0;
+            };
+            let count = (hi - 1 - first) / STRIDE + 1;
+            if count <= (before as u64 / 2).max(16) {
+                for i in 0..count {
+                    self.keys.remove(&(first + i * STRIDE));
+                }
+                return before - self.keys.len();
+            }
+        }
+        let width = hi - lo;
+        let mut removed_unaligned = 0;
+        self.keys.retain(|v| {
+            let keep = v.wrapping_sub(lo) >= width;
+            removed_unaligned += usize::from(!keep && v & (STRIDE - 1) != 0);
+            keep
+        });
+        self.unaligned -= removed_unaligned;
+        before - self.keys.len()
     }
 
     #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool { self.len()==0 }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
 
     #[cfg(test)]
     pub(crate) fn snapshot(&self) -> std::collections::BTreeSet<u64> {
-        let mut out:std::collections::BTreeSet<_>=self.aligned.iter().copied().collect();
-        for (&page,b) in &self.unaligned.pages {
-            b.visit(|off|{out.insert((page<<PAGE_SHIFT)+u64::from(off));});
-        }
-        out
+        self.keys.iter().copied().collect()
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
