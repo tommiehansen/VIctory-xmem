@@ -94,7 +94,6 @@ use meshlet_cache::MeshletCache;
 use meshlet_upload::{MeshletUpload, MeshletUploads};
 pub(crate) mod lean_real;
 mod remap;
-use freed::AddressMap;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
@@ -1746,8 +1745,9 @@ pub fn title_prebuild(inputs: *const XboxBuildInputs, info: *const u64) {
 /// The addresses of `live` inside the `size` bytes a build at `dest` was
 /// given, but for `dest` itself (its own structure, kept or made anew by
 /// the build).
-fn inside_build<V>(live: &AddressMap<u64, V>, dest: u64, size: u64) -> Vec<u64> {
-    live.keys_in((dest.saturating_add(1), dest.saturating_add(size)))
+fn inside_build(live: impl Iterator<Item = u64>, dest: u64, size: u64) -> Vec<u64> {
+    let end = dest.saturating_add(size);
+    live.filter(|&va| dest < va && va < end).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -4099,7 +4099,7 @@ fn copy_need(src: &HostAs) -> u64 {
 /// there before (`Some(kind)` or `Some(None)`).
 #[allow(clippy::too_many_arguments)]
 fn tap_take(
-    registry: &RwLock<AddressMap<u64, TapEntry>>,
+    registry: &RwLock<HashMap<u64, TapEntry>>,
     va: u64,
     kind: AsKind,
     need: u64,
@@ -4289,12 +4289,12 @@ enum Event<T> {
 /// lists were translated in. `T` is the host structure (a plain number in
 /// the tests).
 struct Ledger<T> {
-    map: AddressMap<u64, Placed<T>>,
+    map: HashMap<u64, Placed<T>>,
     /// Raised whenever the host BLAS of a console BLAS changes or goes.
     version: u64,
     /// Frees of title memory not applied yet, in their order: their place
     /// among the tap's calls ([`next_seq`]) and the range.
-    frees: Vec<(u64, freed::Spans)>,
+    frees: Vec<(u64, u64, u64)>,
     /// Writes that came after one of a newer host structure at the same
     /// address (the title's order of making them is not the card's).
     out_of_order: u64,
@@ -4314,7 +4314,7 @@ struct Ledger<T> {
 impl<T: Clone> Ledger<T> {
     fn new() -> Self {
         Self {
-            map: AddressMap::new(freed_index_on()),
+            map: HashMap::new(),
             version: 1,
             frees: Vec::new(),
             out_of_order: 0,
@@ -4329,12 +4329,8 @@ impl<T: Clone> Ledger<T> {
     /// calls: what is there goes before the first event of a later call
     /// ([`Ledger::catch_up`]); lists of earlier calls still find it.
     fn free(&mut self, seq: u64, lo: u64, hi: u64) {
-        self.free_spans(seq, freed::Spans::One((lo, hi)));
-    }
-
-    fn free_spans(&mut self, seq: u64, spans: freed::Spans) {
         let at = self.frees.partition_point(|f| f.0 < seq);
-        self.frees.insert(at, (seq, spans));
+        self.frees.insert(at, (seq, lo, hi));
     }
 
     /// The frees made before call `seq`, applied; the events after are
@@ -4343,9 +4339,16 @@ impl<T: Clone> Ledger<T> {
         self.at = seq;
         let n = self.frees.partition_point(|f| f.0 < seq);
         if n == 0 { return; }
-        // Apply due frees directly; their order is already established.
-        for (_, spans) in self.frees.drain(..n) {
-            if self.map.invalidate_ledger(&spans, |p| p.blas) {
+        for (_, lo, hi) in self.frees.drain(..n) {
+            let width = hi.saturating_sub(lo);
+            if width == 0 || self.map.is_empty() { continue; }
+            let mut blas = false;
+            self.map.retain(|&va, p| {
+                let keep = va.wrapping_sub(lo) >= width;
+                blas |= !keep && p.blas;
+                keep
+            });
+            if blas {
                 self.version += 1;
             }
         }
@@ -4704,19 +4707,12 @@ impl Reuse {
     }
 
     /// Title memory `[lo, hi)` was freed: nothing is noted there.
-    #[cfg(test)]
     fn forget(&mut self, lo: u64, hi: u64) {
-        self.forget_spans(&freed::Spans::One((lo, hi)));
-    }
-
-    fn forget_spans(&mut self, spans: &freed::Spans) {
-        for &(lo, hi) in spans.as_slice() {
-            let gone: Vec<u64> = self.spans.range(lo..hi).map(|(&a, _)| a).collect();
-            for a in gone {
-                self.spans.remove(&a);
-            }
+        let gone: Vec<u64> = self.spans.range(lo..hi).map(|(&a, _)| a).collect();
+        for a in gone {
+            self.spans.remove(&a);
         }
-        self.dropped.retain(|&a, _| spans.containing(a).is_none());
+        self.dropped.retain(|&a, _| !(lo <= a && a < hi));
     }
 }
 
@@ -4730,7 +4726,6 @@ pub(crate) fn reuse_step() {
     if !reuse_on() {
         return;
     }
-    let _rt = rt_activity();
     let Some(mgr) = manager() else { return };
     let heads = std::mem::take(&mut *mgr.heads.lock().unwrap_or_else(|e| e.into_inner()));
     if heads.is_empty() {
@@ -5341,7 +5336,7 @@ struct HwRtManager {
     tables: Mutex<LeasePool<(RemapBuf, u64, usize)>>,
     /// The tap's map: console address to host structure, as the title's
     /// calls come ([`TapEntry`]).
-    registry: RwLock<AddressMap<u64, TapEntry>>,
+    registry: RwLock<HashMap<u64, TapEntry>>,
     /// The card's map ([`Ledger`]), changed by the lists' steps only.
     ledger: Mutex<Ledger<Arc<HostAs>>>,
     blas_table: Mutex<CachedBlasTable>,
@@ -5355,7 +5350,7 @@ struct HwRtManager {
     /// widening the vertex view: the indices a build reads are copied on
     /// the card against the count given, and what that changes is counted
     /// as a loss).
-    validated_ibs: RwLock<AddressMap<(u64, u32, i32), u32>>,
+    validated_ibs: RwLock<HashMap<(u64, u32, i32), u32>>,
     pool: Mutex<ScratchPool>,
     /// The armed compaction of each console address ([`Ticket`]: a
     /// `COMPACT` copy's or a rehydrate's), decided at the next card point
@@ -5533,7 +5528,6 @@ pub(crate) fn report_line(frames: f64) {
     if !requested() {
         return;
     }
-    let _rt = rt_activity();
     crate::builder_lean::report(frames);
     let [whole, partly, none] = PROGRAMS.each_ref().map(|c| c.load(Ordering::Relaxed));
     let [dw, dp, dn] = DISPATCHES.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames.max(1.0));
@@ -6063,7 +6057,7 @@ pub(crate) fn report_line(frames: f64) {
                 Some(e.host.mem().map_or(0, |m| m.size))
             };
             let (mut known, mut unknown) = ((0u64, 0u64), (0u64, 0u64));
-            for (va, _) in registry.iter() {
+            for va in registry.keys() {
                 let Some(bytes) = bytes(va) else { continue };
                 let by = if book_known.contains(va) { &mut known } else { &mut unknown };
                 by.0 += 1;
@@ -6533,13 +6527,13 @@ impl HwRtManager {
             remap_sig,
             zero_table,
             tables: Mutex::new(LeasePool::aging(demote_on())),
-            registry: RwLock::new(AddressMap::new(freed_index_on())),
+            registry: RwLock::new(HashMap::new()),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
             named_blas_table: Mutex::new(NamedBlasTable::default()),
             decoded_ibs: RwLock::new(MeshletCache::new_packed(freed_index_on(), meshlet_cache::BUDGET)),
             meshlet_uploads: MeshletUploads::new(device),
-            validated_ibs: RwLock::new(AddressMap::new(freed_index_on())),
+            validated_ibs: RwLock::new(HashMap::new()),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
             heads: Mutex::new(Vec::new()),
@@ -6989,7 +6983,7 @@ impl HwRtManager {
             };
             count(2, 1);
             let mut map = self.registry.write().unwrap_or_else(|e| e.into_inner());
-            let inside = inside_build(&map, b.dest_va, size);
+            let inside = inside_build(map.keys().copied(), b.dest_va, size);
             if inside.is_empty() {
                 continue;
             }
@@ -7234,8 +7228,7 @@ impl HwRtManager {
     /// here, allowing compaction and no update: at the ledger's generation
     /// of it now ([`arm_generation`]).
     fn apply_events(&self, seq: u64, events: &[Event<Arc<HostAs>>], tickets: &[(u64, Arc<Ticket>)]) {
-        let _rt = rt_activity();
-        let armed: Vec<Option<u64>> = {
+            let armed: Vec<Option<u64>> = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.apply_with(seq, events, say_wrong_source);
             tickets.iter().map(|(va, t)| arm_generation(ledger.map.get(va), t.clone.serial)).collect()
@@ -7336,7 +7329,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &mut HashMap<u64, Arc<Ticket>>,
-        registry: &mut AddressMap<u64, TapEntry>,
+        registry: &mut HashMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         now: u64,
     ) -> usize {
@@ -7344,18 +7337,18 @@ impl HwRtManager {
         DEMOTE_SCANNED.store(now, Ordering::Relaxed);
         let mut left = [(0u64, 0u64); UNCAPTURED + 1];
         let mut idle = Vec::new();
-        registry.visit(|&va, e| {
+        for (&va, e) in registry.iter() {
             let host = &e.host;
             let updatable = e.made.as_ref().is_some_and(|m| m.base_flags & FLAG_ALLOW_UPDATE != 0);
-            let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas && updatable) else { return };
+            let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas && updatable) else { continue };
             let used = host.used();
             if now.saturating_sub(used) < demote_after(host.demotions.load(Ordering::Relaxed)) {
-                return;
+                continue;
             }
             let i = match demote_verdict(host.serial, e.last_seq, ledger.map.get(&va)) {
                 Demote::Go => {
                     idle.push((va, mem.size, used));
-                    return;
+                    continue;
                 }
                 Demote::Postpone => 0,
                 Demote::NotThere => 1,
@@ -7363,7 +7356,7 @@ impl HwRtManager {
             };
             left[i].0 += 1;
             left[i].1 += mem.size;
-        });
+        }
         let (due, due_bytes) = (idle.len() as u64, idle.iter().map(|i| i.1).sum::<u64>());
         let (mut done, mut done_bytes) = (0u64, 0u64);
         for va in demote_pick(idle, DEMOTE_BYTES) {
@@ -7403,7 +7396,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &mut HashMap<u64, Arc<Ticket>>,
-        registry: &mut AddressMap<u64, TapEntry>,
+        registry: &mut HashMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         va: u64,
     ) -> Option<u64> {
@@ -7540,7 +7533,7 @@ impl HwRtManager {
         &self,
         l: &ID3D12GraphicsCommandList4,
         tickets: &HashMap<u64, Arc<Ticket>>,
-        registry: &mut AddressMap<u64, TapEntry>,
+        registry: &mut HashMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         now: u64,
     ) -> usize {
@@ -7550,13 +7543,13 @@ impl HwRtManager {
         let mut left = [(0u64, 0u64); MOVE_LEFT];
         let mut due = Vec::new();
         if !marked.is_empty() {
-            registry.visit(|&va, e| {
+            for (&va, e) in registry.iter() {
                 let host = &e.host;
-                let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas) else { return };
+                let Some(mem) = host.mem().filter(|_| host.kind == AsKind::Blas) else { continue };
                 let Some(piece) = mem.kept.piece.as_ref().filter(|p| p.lived() == crate::pool::Lived::Long) else {
-                    return;
+                    continue;
                 };
-                let Some(&(_, held)) = marked.iter().find(|m| m.0 == piece.block()) else { return };
+                let Some(&(_, held)) = marked.iter().find(|m| m.0 == piece.block()) else { continue };
                 // (Updatable as the tap knows its last build, or as the
                 // ledger holds it.)
                 let verdict = if e.made.as_ref().is_some_and(|m| m.base_flags & FLAG_ALLOW_UPDATE != 0) {
@@ -7578,7 +7571,7 @@ impl HwRtManager {
                     left[verdict as usize - 1].0 += 1;
                     left[verdict as usize - 1].1 += mem.size;
                 }
-            });
+            }
         }
         let (all, all_bytes) = (due.len() as u64, due.iter().map(|d| d.1).sum::<u64>());
         let (mut done, mut done_bytes) = (0u64, 0u64);
@@ -7612,7 +7605,7 @@ impl HwRtManager {
     fn move_one(
         &self,
         l: &ID3D12GraphicsCommandList4,
-        registry: &mut AddressMap<u64, TapEntry>,
+        registry: &mut HashMap<u64, TapEntry>,
         ledger: &mut Ledger<Arc<HostAs>>,
         va: u64,
         now: u64,
@@ -7668,8 +7661,7 @@ impl HwRtManager {
         src: &Arc<HostAs>,
         ticket: Option<&Arc<Ticket>>,
     ) {
-        let _rt = rt_activity();
-        let (ok, armed) = {
+            let (ok, armed) = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.catch_up(seq);
             let ok = ledger.event(event);
@@ -7909,8 +7901,7 @@ impl HwRtManager {
         remap: Option<(ArgsAt, &RemapCell)>,
         instances: Option<u32>,
     ) {
-        let _rt = rt_activity();
-        let started = std::time::Instant::now();
+            let started = std::time::Instant::now();
         let named = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
             ledger.catch_up(seq);
@@ -7963,7 +7954,7 @@ impl HwRtManager {
                     let mut hosts = Vec::new();
                     let named = cached.build_entries_from_live(|live| {
                         let mut unmade = 0;
-                        ledger.map.visit(|&c_va, entry| {
+                        for (&c_va, entry) in ledger.map.iter() {
                             if entry.blas && c_va != 0 {
                                 match entry.host.mem() {
                                     Some(mem) => {
@@ -7973,7 +7964,7 @@ impl HwRtManager {
                                     None => unmade += 1,
                                 }
                             }
-                        });
+                        }
                         unmade
                     });
                     let held = named.iter().map(|&i| hosts[i].clone()).collect();
@@ -8174,8 +8165,7 @@ impl HwRtManager {
 
     /// A lifted dispatch's step: it was given `va`'s host TLAS `serial`.
     fn bound_step(&self, va: u64, serial: u64) {
-        let _rt = rt_activity();
-        self.ledger.lock().unwrap_or_else(|e| e.into_inner()).bound(va, serial);
+            self.ledger.lock().unwrap_or_else(|e| e.into_inner()).bound(va, serial);
     }
 
     /// The title's meshlet indices decoded into an upload buffer of their
@@ -9549,7 +9539,6 @@ pub fn build_batched2(list: This, num_descs: u32, descs: *const XboxBatchedBuild
 /// on the title's thread ([`HwRtManager::plan`]), then recorded at this place
 /// of its list.
 fn record_builds(list: This, builds: Vec<OwnedBuild>, slots: &[u64]) {
-    let _rt = rt_activity();
     let Some(mgr) = manager() else { return };
     if named_on() {
         mgr.named_tap(&builds, slots);
@@ -9663,7 +9652,6 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
         }
         return;
     }
-    let _rt = rt_activity();
     let Some(mgr) = manager() else { return };
     COMPACT[usize::from(mode == 1)].fetch_add(1, Ordering::Relaxed);
     let seq = next_seq();
@@ -9702,7 +9690,6 @@ pub fn copy_as(list: This, dest_va: u64, src_va: u64, mode: u32) {
 /// with thin lists: `crate::list::external`). Whether it bound a pipeline of
 /// its own.
 pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
-    let _rt = rt_activity();
     let Some(mgr) = manager() else { return false };
     let mut bound = false;
     let _span = crate::timeline::span("hwrt: an op");
@@ -9755,7 +9742,6 @@ pub(crate) fn execute_op(list: &HostList, op: HwRtOp) -> bool {
 /// binding (program, slot, descriptor), for the line logged the first time
 /// an address is asked for unbuilt or with none.
 pub(crate) fn tlas_gpu_va(list: &HostList, console_tlas_va: u64, describe: impl FnOnce() -> String) -> u64 {
-    let _rt = rt_activity();
     let Some(mgr) = manager() else { return 0 };
     if console_tlas_va != 0 {
         let found = mgr
@@ -9842,7 +9828,6 @@ fn note_tlas_missed(mgr: &HwRtManager, console_tlas_va: u64, describe: impl FnOn
 /// keep: the empty one if there is none yet (made again when one is fixed,
 /// `crate::descriptor::refresh_tlas_views`).
 pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Resource)> {
-    let _rt = rt_activity();
     let mgr = manager()?;
     if console_tlas_va != 0 {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
@@ -9856,11 +9841,6 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
     Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.kept.own().clone()))
 }
 
-fn gathered_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| requested() && freed::enabled(std::env::var_os("VICTORY_HW_RT_FREED_GATHERED").as_deref()))
-}
-
 fn freed_index_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| requested() && freed::enabled(std::env::var_os("VICTORY_HW_RT_FREED_INDEX").as_deref()))
@@ -9871,41 +9851,6 @@ fn remap_snapshots_on() -> bool {
     *ON.get_or_init(|| requested() && remap::enabled(std::env::var_os("VICTORY_HW_RT_REMAP_SNAPSHOTS").as_deref()))
 }
 
-static FREES: freed::Gate = freed::Gate::new();
-thread_local! {
-    static GATHERING_FREES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-fn flush_frees(spans: freed::Spans, original: &[freed::Span]) {
-    // A pending range can only have been added after the manager was made.
-    if let Some(mgr) = manager() {
-        invalidate_freed(mgr, spans, original);
-    }
-}
-
-/// Publish pending invalidations before any RT registry, cache or ledger
-/// operation can observe them. Hold no coordination lock while RT work runs.
-fn rt_activity() -> Option<freed::Activity<'static>> {
-    gathered_on().then(|| FREES.enter(flush_frees))
-}
-
-/// Only used around one serialized physical page-mapping group. RT work on
-/// any thread cuts the batch. Finish before dropping the mapping guard.
-pub fn freed_gathered<T>(f: impl FnOnce() -> T) -> T {
-    if !gathered_on() {
-        return f();
-    }
-    struct Finish(bool);
-    impl Drop for Finish {
-        fn drop(&mut self) {
-            GATHERING_FREES.set(self.0);
-            FREES.flush(flush_frees);
-        }
-    }
-    let _finish = Finish(GATHERING_FREES.replace(true));
-    f()
-}
-
 /// The title freed or unmapped `[at, at + len)`: the host structures keyed
 /// there go (the title's own went with the memory): from the tap's map at
 /// once, from the ledger between the tapped calls this came between
@@ -9914,18 +9859,11 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
     if len == 0 || !requested() {
         return;
     }
-    let range = (at as u64, (at as u64).saturating_add(len as u64));
+    let (lo, hi) = (at as u64, (at as u64).saturating_add(len as u64));
     // lean-builder decisions happen before the HWRT tap
-    crate::builder_lean::title_memory_freed(range.0, range.1);
+    crate::builder_lean::title_memory_freed(lo, hi);
     let Some(mgr) = manager() else { return };
-    if gathered_on() && GATHERING_FREES.get() && FREES.gather(range) {
-        return;
-    }
-    let _rt = rt_activity();
-    invalidate_freed(mgr, freed::Spans::One(range), &[]);
-}
-
-fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans, original: &[freed::Span]) {
+    let inside = |va: u64| lo <= va && va < hi;
     // (Diagnostics: the TLAS addresses among those dropped.)
     let mut tlases = Vec::new();
     let removed = {
@@ -9933,33 +9871,27 @@ fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans, original: &[freed::S
         // (Its place among the tapped calls, taken under the lock that
         // orders it with their host structures.)
         let seq = next_seq();
-        let removed = map.invalidate(&spans, |va, e, span| {
-            if e.host.kind == AsKind::Tlas {
-                tlases.push((va, span));
+        let before = map.len();
+        map.retain(|&va, e| {
+            let keep = !inside(va);
+            if !keep && e.host.kind == AsKind::Tlas {
+                tlases.push(va);
             }
+            keep
         });
         // (`VICTORY_HW_RT_NAMED`: its book of the title's bytes follows the
         // map, here where the map is held.)
         if named_on() {
-            let mut named = named_book();
-            for &(lo, hi) in spans.as_slice() {
-                named.forget(lo, hi);
-            }
+            named_book().forget(lo, hi);
         }
-        // Earlier submissions still own their entries until the ledger
-        // reaches the batch's place in the tap order.
-        let mut ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
-        ledger.free_spans(seq, spans.clone());
-        drop(ledger);
+        mgr.ledger.lock().unwrap_or_else(|e| e.into_inner()).free(seq, lo, hi);
         if reuse_on() {
-            let mut reuse = mgr.reuse.lock().unwrap_or_else(|e| e.into_inner());
-            reuse.forget_spans(&spans);
+            mgr.reuse.lock().unwrap_or_else(|e| e.into_inner()).forget(lo, hi);
         }
-        removed
+        before - map.len()
     };
-    for (va, span) in tlases {
+    for va in tlases {
         if TLAS_FREED.first(va) {
-            let (lo, hi) = freed::first_notice(va, original).unwrap_or(span);
             tracing::info!(
                 console = format_args!("{va:#x}"),
                 freed = format_args!("{lo:#x}..{hi:#x}"),
@@ -9967,8 +9899,8 @@ fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans, original: &[freed::S
             );
         }
     }
-    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).invalidate(&spans);
-    mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).invalidate(&spans, |_, _, _| {});
+    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).invalidate(&freed::Spans::One((lo, hi)));
+    mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).retain(|&(ib, ..), _| !inside(ib));
     if removed > 0 {
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
     }
@@ -9977,7 +9909,6 @@ fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans, original: &[freed::S
 /// Whether a compaction waits for its card point ([`interlude`]): the list
 /// of its copy or rehydrate is done.
 pub(crate) fn interlude_due() -> bool {
-    let _rt = rt_activity();
     manager().is_some_and(|mgr| {
         demote_due(now_ms())
             || pack_due(now_ms())
@@ -10018,7 +9949,6 @@ fn pack_due(now: u64) -> bool {
 /// map; the clone or rehydrate retired past this submission. How many were
 /// recorded.
 pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
-    let _rt = rt_activity();
     let Some(mgr) = manager() else { return 0 };
     let Ok(l) = list.cast::<ID3D12GraphicsCommandList4>() else { return 0 };
     let started = std::time::Instant::now();
@@ -10286,20 +10216,6 @@ mod tests {
         assert_eq!(ledger.blases().count(), 0);
         assert!(ledger.version > before);
         assert!(ledger.frees.is_empty());
-    }
-
-    #[test]
-    fn a_rebuild_between_free_batches_survives_the_later_batch() {
-        let mut ledger = Ledger::new();
-        ledger.apply(1, &[built(0x1000, 1, 101, 0), built(0x2000, 2, 102, 0)]);
-        ledger.free_spans(2, freed::Spans::joined(vec![(0x1000, 0x1200), (0x1200, 0x1400)]));
-        ledger.catch_up(2);
-        assert_eq!(ledger.blases().count(), 2);
-        ledger.apply(3, &[built(0x1000, 3, 103, 0)]);
-        ledger.free_spans(4, freed::Spans::joined(vec![(0x2000, 0x2100), (0x3000, 0x3100)]));
-        ledger.catch_up(5);
-        assert_eq!(ledger.map.len(), 1);
-        assert_eq!(ledger.map[&0x1000].host, 103);
     }
 
     /// Writes at one address in another order than their identities were
@@ -10656,18 +10572,18 @@ mod tests {
     /// it, not its own address, nor what starts at its end or before it.
     #[test]
     fn a_build_takes_what_is_kept_inside_its_bytes_but_its_own_address() {
-        for indexed in [false, true] {
-            let mut live = AddressMap::new(indexed);
+        for _ in 0..2 {
+            let mut live = HashMap::new();
             for va in [0x0f00, 0x1000, 0x1100, 0x1fff, 0x2000, 0x3000, u64::MAX] {
                 live.insert(va, ());
             }
-            let mut inside = inside_build(&live, 0x1000, 0x1000);
+            let mut inside = inside_build(live.keys().copied(), 0x1000, 0x1000);
             inside.sort_unstable();
             assert_eq!(inside, [0x1100, 0x1fff]);
-            assert!(inside_build(&live, 0x1000, 0x100).is_empty());
+            assert!(inside_build(live.keys().copied(), 0x1000, 0x100).is_empty());
             // A size past the end of the address space takes what is above.
-            assert_eq!(inside_build(&live, 0x2000, u64::MAX), [0x3000]);
-            assert!(inside_build(&live, u64::MAX, u64::MAX).is_empty());
+            assert_eq!(inside_build(live.keys().copied(), 0x2000, u64::MAX), [0x3000]);
+            assert!(inside_build(live.keys().copied(), u64::MAX, u64::MAX).is_empty());
         }
     }
 
@@ -10954,7 +10870,7 @@ mod tests {
 
     /// The tap's BLAS identity at `va` for a write of `need` bytes.
     fn take_blas(
-        registry: &RwLock<AddressMap<u64, TapEntry>>,
+        registry: &RwLock<HashMap<u64, TapEntry>>,
         va: u64,
         need: u64,
         avoid: Option<&Arc<HostAs>>,
@@ -10970,7 +10886,7 @@ mod tests {
     fn a_copy_out_of_a_slot_is_sized_from_what_was_built_there() {
         const SLOT: u64 = 0x10_0000;
         const FINAL: u64 = 0x20_0000;
-        let registry = RwLock::new(AddressMap::new(false));
+        let registry = RwLock::new(HashMap::new());
         let large = take_blas(&registry, SLOT, 1 << 20, None);
         let small = take_blas(&registry, SLOT, 64 << 10, None);
         assert!(!Arc::ptr_eq(&large, &small), "an identity holds writes of one content size");
@@ -10996,7 +10912,7 @@ mod tests {
     /// planned before it is made, at the most they may need.
     #[test]
     fn a_blas_buffer_is_made_at_the_real_size_unless_a_reader_comes_first() {
-        let registry = RwLock::new(AddressMap::new(false));
+        let registry = RwLock::new(HashMap::new());
         let blas = take_blas(&registry, 0x1000, 1 << 20, None);
         assert_eq!(blas.sizing(Want::Write(600 << 10)), (600 << 10, Sizing::Real));
         assert_eq!(blas.sizing(Want::Read), (1 << 20, Sizing::Bound));
@@ -11011,15 +10927,21 @@ mod tests {
         assert_eq!(buffer_size(1 << 20, Writes { count: 1, most: 1 << 20 }, Want::Write(1)), (256, Sizing::Real));
     }
 
-    // Compare the original collecting path against the production drain.
+    // Exact original Foundation catch-up, without the temporary-allocation optimization.
     fn collecting_catch_up(ledger: &mut Ledger<u64>, seq: u64) {
         ledger.at = seq;
         let n = ledger.frees.partition_point(|f| f.0 < seq);
-        let due: Vec<_> = ledger.frees.drain(..n).collect();
-        for (_, spans) in due {
+        let due: Vec<(u64, u64, u64)> = ledger.frees.drain(..n).collect();
+        for (_, lo, hi) in due {
             let mut blas = false;
-            ledger.map.invalidate(&spans, |_, p, _| blas |= p.blas);
-            if blas { ledger.version += 1; }
+            ledger.map.retain(|&va, p| {
+                let keep = !(lo <= va && va < hi);
+                blas |= !keep && p.blas;
+                keep
+            });
+            if blas {
+                ledger.version += 1;
+            }
         }
     }
 
@@ -11052,9 +10974,7 @@ mod tests {
                     assert_eq!((a.at, a.version, a.map.len(), a.frees.len()),
                                (b.at, b.version, b.map.len(), b.frees.len()));
                     assert!(a.map.iter().all(|(key, value)| b.map.get(key).is_some_and(|v| v.serial == value.serial && v.host == value.host)));
-                    for ((sa, ra), (sb, rb)) in a.frees.iter().zip(&b.frees) {
-                        assert_eq!((sa, ra.as_slice()), (sb, rb.as_slice()));
-                    }
+                    assert_eq!(a.frees,b.frees);
                 }
             }
         }
@@ -11062,33 +10982,22 @@ mod tests {
 
     #[test]
     fn ledger_span_specialization_matches_original_bounds_and_layouts() {
-        for indexed in [false, true] {
-            for n in [64, 512] {
-                for spans in [
-                    freed::Spans::One((0, 0)),
-                    freed::Spans::One((u64::MAX, 1)),
-                    freed::Spans::One((0x10001, 0x10400)),
-                    freed::Spans::joined(vec![(0x10000, 0x10400), (0x11000, 0x11800)]),
-                    freed::Spans::One((u64::MAX - 256, u64::MAX)),
-                ] {
-                    let mut a = AddressMap::new(indexed);
-                    let mut b = AddressMap::new(indexed);
-                    for i in 0..n {
-                        let key = 0x10000 + i * 256;
-                        a.insert(key, i % 2 == 0);
-                        b.insert(key, i % 2 == 0);
-                    }
-                    a.insert(u64::MAX - 1, true);
-                    b.insert(u64::MAX - 1, true);
-                    a.insert(u64::MAX, true);
-                    b.insert(u64::MAX, true);
-                    let mut removed = false;
-                    a.invalidate(&spans, |_, v, _| removed |= *v);
-                    assert_eq!(removed, b.invalidate_ledger(&spans, |v| *v));
-                    assert_eq!(a.len(), b.len());
-                    assert!(a.iter().all(|(k,v)| b.get(k) == Some(v)));
+        for (lo,hi) in [(0,0),(u64::MAX,1),(0x10000,0x10100),
+                        (u64::MAX-256,u64::MAX),(0,u64::MAX)] {
+            let make=|| {
+                let mut ledger=Ledger::new();
+                for (i,va) in [0,0x10000,0x10100,u64::MAX-1,u64::MAX].into_iter().enumerate() {
+                    ledger.apply(1,&[built(va,i as u64+1,i as u64+100,FLAG_ALLOW_COMPACT)]);
                 }
-            }
+                ledger.free(2,lo,hi);
+                ledger
+            };
+            let mut a=make();
+            let mut b=make();
+            collecting_catch_up(&mut a,3);
+            b.catch_up(3);
+            assert_eq!((a.at,a.version,a.frees,a.map.len()),(b.at,b.version,b.frees,b.map.len()));
+            assert!(a.map.iter().all(|(k,v)|b.map.get(k).is_some_and(|p|p.serial==v.serial&&p.host==v.host)));
         }
     }
 
@@ -11209,8 +11118,8 @@ mod tests {
         ledger.apply(3, &[built(VA, 5, 500, FLAG_ALLOW_COMPACT)]);
         assert_eq!(verdict(Some((true, 3)), ledger.map.get(&VA), &t), Verdict::Cancel(Why::Rewritten));
 
-        let registry = RwLock::new(AddressMap::new(false));
-        let last = |r: &RwLock<AddressMap<u64, TapEntry>>| r.read().unwrap()[&VA].last_seq;
+        let registry = RwLock::new(HashMap::new());
+        let last = |r: &RwLock<HashMap<u64, TapEntry>>| r.read().unwrap()[&VA].last_seq;
         tap_take(&registry, VA, AsKind::Blas, 4096, None, None, Some(7), &make).expect("taken");
         assert_eq!(last(&registry), 7);
         tap_take(&registry, VA, AsKind::Blas, 4096, None, None, Some(9), &make).expect("the same one");
@@ -12283,12 +12192,12 @@ mod tests {
         // Both ways: the new one's range holds no kept address, the kept
         // one's bytes hold the new address.
         assert_eq!(book.starts_inside(OLD + 0x200), Inside::Known(OLD));
-        for indexed in [false, true] {
-            let mut live = AddressMap::new(indexed);
+        for _ in 0..2 {
+            let mut live = HashMap::new();
             live.insert(OLD, ());
-            assert!(inside_build(&live, OLD + 0x200, 0x400).is_empty());
+            assert!(inside_build(live.keys().copied(), OLD + 0x200, 0x400).is_empty());
             live.insert(OLD + 0x200, ());
-            assert_eq!(inside_build(&live, OLD, 0x400), [OLD + 0x200]);
+            assert_eq!(inside_build(live.keys().copied(), OLD, 0x400), [OLD + 0x200]);
         }
         // Its last byte, the byte past it, its own address, one below it.
         assert_eq!(book.starts_inside(OLD + 0x3FF), Inside::Known(OLD));
