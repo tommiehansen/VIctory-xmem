@@ -243,6 +243,8 @@ impl<T> MeshletCache<T> {
     // clock on misses or hits, and at most one recency write per epoch.
     #[inline(always)]
     pub(super) fn get_packed(&self,key:&Key)->Option<&T> {
+        // Cold misses do not need to enter the address-map dispatch.
+        if self.entries == 0 { return None; }
         let entry=self.map.get_inline(key)?;
         if self.tracking { self.touch(entry); }
         Some(&entry.value)
