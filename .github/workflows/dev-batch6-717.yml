@@ -1,0 +1,25 @@
+name: Dev batch6 buffer preparation qualification
+on:
+  push:
+    branches: ['dev/batch6-717-buffer-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p victory-gpu --all-targets
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+          cargo test --locked --release -p victory-gpu --lib batch6_buffer_binding_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee buffer.log
+          test "$(grep -c 'BATCH6_BUFFER mode=' buffer.log)" = 192
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: buffer-evidence
+          path: buffer.log
