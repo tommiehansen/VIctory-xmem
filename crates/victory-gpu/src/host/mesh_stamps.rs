@@ -373,6 +373,33 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "explicit combined recovered synchronous fence and mesh occurrence oracle"]
+    fn b9_mesh_recovered_fence_hooks() {
+        assert!(enabled());
+        let host=crate::host::host().expect("native host");
+        let list=host.new_list().unwrap();
+        let stamp=list.mesh_begin(Some([2,3,4]),0);
+        assert!(stamp.is_some());
+        list.mesh_end(stamp);
+        list.close();
+        super::super::dr20_fence_oracle::arm_mesh_recovery(host);
+        host.execute(&[&list]);
+        super::super::dr20_fence_oracle::verify_mesh_recovery();
+        let pool=ACTIVE.get().unwrap().as_ref().unwrap();
+        {
+            let state=pool.state.lock().unwrap();
+            assert_eq!(state.counts.samples,1);
+            assert_eq!(state.counts.direct_groups,24);
+            assert_eq!(state.counts.lost,0);
+            assert!(!state.poisoned);
+        }
+        list.reset();
+        collect_host(host);
+        assert_eq!(pool.state.lock().unwrap().free.len(),CAPACITY);
+        println!("B9_MESH_RECOVERED_FENCE_EXACT groups=24 samples=1 released=1");
+    }
+
+    #[test]
     #[ignore = "explicit disabled diagnostic path"]
     fn b9_mesh_host_disabled_hooks() {
         assert!(!enabled());

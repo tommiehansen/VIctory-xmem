@@ -11179,6 +11179,19 @@ mod dr20_fence_oracle {
     pub(super) fn legacy_timing() -> bool {
         LEGACY_TIMING.get()
     }
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn arm_mesh_recovery(host: &Host) {
+        let gate: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        unsafe { host.queue.Wait(&gate, 1).unwrap(); }
+        BLOCK.with(|b| { assert!(b.borrow().is_none()); *b.borrow_mut() = Some(gate); });
+        PREMATURE.set(false);
+    }
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn verify_mesh_recovery() {
+        assert!(!inject(), "retirement observation must consume test gate");
+        assert!(!PREMATURE.get(), "premature retirement");
+    }
+
     pub(super) fn inject() -> bool {
         BLOCK.with(|b| b.borrow().is_some())
     }
