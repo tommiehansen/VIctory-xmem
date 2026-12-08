@@ -4307,6 +4307,11 @@ pub(crate) mod tiles;
 mod panel;
 mod place;
 pub(crate) use place::PlaceCopy;
+
+#[cfg(test)]
+pub(crate) fn dev2_staged_texture_source_count() -> u64 {
+    place::DEV2_STAGED_TEXTURE_SOURCE.load(Ordering::Relaxed)
+}
 pub(crate) mod rec;
 #[cfg(test)]
 mod rtbench;
