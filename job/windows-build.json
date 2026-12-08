@@ -1,0 +1,13 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "candidate": "a6a032d79a8ca9901d49e9f977703219d3cd23ed",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "test_family": "SGM exact production HeapFeed placement control and phase profiling",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/host/semantic_feed.rs": "585cf1a7b9c67823af5a7580ae5e8e838fcf1b5a",
+    "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec"
+  },
+  "inputs": {
+    "job/windows.ps1": "8279a2e1ec21cd8f8f6a96d2fd67ef3fc1c600ff"
+  }
+}
