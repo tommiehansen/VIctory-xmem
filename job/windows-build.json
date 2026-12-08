@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "e001b13fa8741c52cdb8d33f055b194244e196b9",
+  "inputs": {
+    "job/export.py": "966eabcc30bbf2c7fa1c1e98c2cda90c54e4308b",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch17-legacy-scatter-root-fusion-exact"
+}
