@@ -1411,6 +1411,30 @@ pub fn freed(at: usize, len: usize) {
 // The graphics detours use the same registry. Diagnostic installation is
 // independent of enabling a replica; no legacy synchronization is bypassed.
 static GRAPHICS_ACTIVE: AtomicBool = AtomicBool::new(false);
+// Select the whole-proof fallback at admission, not on every callback.
+// The effective mode is only a hint; stale modes cannot authorize a cut.
+#[cfg(windows)]
+static GRAPHICS_HEAP_MODE:std::sync::atomic::AtomicU8=std::sync::atomic::AtomicU8::new(0);
+#[cfg(windows)]
+fn requested_heap_mode()->u8{
+    static MODE:OnceLock<u8>=OnceLock::new();
+    *MODE.get_or_init(||{
+        if std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1"){1}
+        else if std::env::var("VICTORY_HEAP_JOURNAL").as_deref()==Ok("1"){2}
+        else{0}
+    })
+}
+#[cfg(windows)]
+fn publish_heap_mode(span:Span){
+    let mode=match requested_heap_mode(){
+        2 if !crate::watch::semantic_watch_available(span.start(),span.end())=>0,
+        mode=>mode,
+    };
+    GRAPHICS_HEAP_MODE.store(mode,Ordering::Release);
+}
+#[cfg(all(windows,test))]
+pub(crate) fn test_heap_mode()->u8{GRAPHICS_HEAP_MODE.load(Ordering::Acquire)}
+
 #[cfg(all(windows,feature="diagnostics"))]
 static GRAPHICS_AUDIT_ACTIVE:AtomicBool=AtomicBool::new(false);
 #[cfg(windows)]
@@ -1425,6 +1449,10 @@ pub fn graphics_hooked() {
         with_registry(|r|r.graphics.enable_audit());
         #[cfg(all(windows,feature="diagnostics"))]
         GRAPHICS_AUDIT_ACTIVE.store(true,Ordering::Release);
+    }
+    #[cfg(windows)]
+    if !GRAPHICS_ACTIVE.load(Ordering::Acquire){
+        GRAPHICS_HEAP_MODE.store(u8::from(requested_heap_mode()==1),Ordering::Release);
     }
     GRAPHICS_ACTIVE.store(true,Ordering::Release);
 }
@@ -1557,12 +1585,12 @@ pub(crate) mod dedup_profile{
 #[cfg(windows)]
 struct JournalBypass {
     epoch:u64,
-    entries:[(usize,usize,u8);8],
+    entries:[(usize,usize,u8,[u64;2]);8],
     next:usize,
 }
 #[cfg(windows)]
 impl JournalBypass {
-    const fn new()->Self{Self{epoch:0,entries:[(0,0,0);8],next:0}}
+    const fn new()->Self{Self{epoch:0,entries:[(0,0,0,[0;2]);8],next:0}}
     fn reset_epoch(&mut self,epoch:u64){
         if self.epoch!=epoch{
             *self=Self::new();
@@ -1578,13 +1606,30 @@ impl JournalBypass {
         }
         false
     }
+    // The sample never authorizes a sparse copy. Only a fresh full
+    // authoritative cut can rearm after a clean sample.
+    fn probe(&self,epoch:u64,at:usize,len:usize)->Option<[u64;2]>{
+        if epoch==0 || self.epoch!=epoch{return None;}
+        self.entries.iter().find(|e|e.0==at && e.1==len && e.2==0).map(|e|e.3)
+    }
+    fn finish_probe(&mut self,epoch:u64,at:usize,len:usize,prior:[u64;2],
+        result:Option<([u64;2],bool)>)->bool{
+        self.reset_epoch(epoch);
+        let Some(entry)=self.entries.iter_mut().find(|e|e.0==at && e.1==len && e.2==0 && e.3==prior)else{return true;};
+        match result{
+            Some((cuts,_)) if prior==[0;2]=>{entry.3=cuts;true}
+            Some((_,false))=>{*entry=(0,0,0,[0;2]);false}
+            _=>{entry.2=4;entry.3=[0;2];true}
+        }
+    }
     fn remember(&mut self,epoch:u64,at:usize,len:usize,count:u8){
         self.reset_epoch(epoch);
         if epoch==0 || count==0{return;}
         if let Some(entry)=self.entries.iter_mut().find(|e|e.0==at && e.1==len){
             entry.2=count;
+            entry.3=[0;2];
         }else{
-            self.entries[self.next]=(at,len,count);
+            self.entries[self.next]=(at,len,count,[0;2]);
             self.next=(self.next+1)%self.entries.len();
         }
     }
@@ -1614,6 +1659,41 @@ fn dr15_journal_bypass_hint_exact(){
     println!("DR15_JOURNAL_BYPASS_EXACT cooldown=8 sticky=1 epoch=1 bounded=8");
 }
 
+#[cfg(all(windows,test))]
+#[test]
+fn dr15_journal_probe_hint_exact(){
+    let mut hints=JournalBypass::new();
+    let at=0x10000;let len=4<<20;
+    hints.remember(1,at,len,8);
+    for _ in 0..8{assert!(hints.skip(1,at,len));}
+    assert!(!hints.skip(1,at,len));
+    assert_eq!(hints.probe(1,at,len),Some([0;2]));
+    assert!(hints.finish_probe(1,at,len,[0;2],Some(([11,12],true))));
+    assert_eq!(hints.probe(1,at,len),Some([11,12]));
+    assert!(hints.finish_probe(1,at,len,[11,12],Some(([13,14],true))));
+    for _ in 0..4{assert!(hints.skip(1,at,len));}
+    assert_eq!(hints.probe(1,at,len),Some([0;2]));
+    assert!(hints.finish_probe(1,at,len,[0;2],Some(([15,16],true))));
+    assert!(!hints.finish_probe(1,at,len,[15,16],Some(([17,18],false))));
+    assert_eq!(hints.probe(1,at,len),None);
+    hints.remember(1,at,len,1);assert!(hints.skip(1,at,len));
+    assert!(hints.finish_probe(1,at,len,[0;2],None));
+    assert!(hints.skip(1,at,len));
+    assert!(!hints.skip(2,at,len));assert_eq!(hints.probe(2,at,len),None);
+    println!("DR15_JOURNAL_PROBE_HINT_EXACT dirty=1 clean=1 failure=1 epoch=1");
+}
+
+#[cfg(windows)]
+fn journal_probe(at:usize,len:usize,prior:[u64;2])->Option<([u64;2],bool)>{
+    const BLOCK:usize=64<<10;
+    if len<1<<20 || at%BLOCK!=0 || len%BLOCK!=0{return None;}
+    let a=at.checked_add((len/4/BLOCK)*BLOCK)?;
+    let b=at.checked_add((len/4*3/BLOCK)*BLOCK)?;
+    let (a,dirty_a)=crate::watch::semantic_probe_cut(a,prior[0])?;
+    let (b,dirty_b)=crate::watch::semantic_probe_cut(b,prior[1])?;
+    Some(([a,b],dirty_a||dirty_b))
+}
+
 pub fn graphics_written(at:usize,len:usize,_event:u8) {
     if !graphics_on() { return; }
     if let Some(span)=Span::new(at,len) {
@@ -1621,16 +1701,24 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
         {
             // Opt-in larp-amd #248 candidate. Small events retain the
             // original path without consulting the snapshot registry.
-            static MODE:std::sync::OnceLock<u8>=std::sync::OnceLock::new();
-            let mode=if len>=1<<20{*MODE.get_or_init(||{
-                if std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1"){1}
-                else if std::env::var("VICTORY_HEAP_JOURNAL").as_deref()==Ok("1"){2}
-                else{0}
-            })}else{0};
+            let mode=if len>=1<<20{GRAPHICS_HEAP_MODE.load(Ordering::Acquire)}else{0};
             // A separate default-off conservative journal candidate.
             // Forced byte dedup retains its original path and gates.
-            let bypass=mode==2 && JOURNAL_BYPASS.with(|h|
-                h.borrow_mut().skip(GRAPHICS_EPOCH.load(Ordering::Acquire),at,len));
+            let mut bypass=false;
+            if mode==2{
+                let epoch=GRAPHICS_EPOCH.load(Ordering::Acquire);
+                let (skip,probe)=JOURNAL_BYPASS.with(|h|{
+                    let mut h=h.borrow_mut();
+                    let skip=h.skip(epoch,at,len);
+                    (skip,if skip{None}else{h.probe(epoch,at,len)})
+                });
+                bypass=skip;
+                if let Some(prior)=probe{
+                    let result=journal_probe(at,len,prior);
+                    let current=GRAPHICS_EPOCH.load(Ordering::Acquire);
+                    bypass=JOURNAL_BYPASS.with(|h|h.borrow_mut().finish_probe(current,at,len,prior,result));
+                }
+            }
             #[cfg(test)]
             if bypass{JOURNAL_FAST_FALLBACKS.fetch_add(1,Ordering::Relaxed);}
             if mode==2 && !bypass{
@@ -1753,6 +1841,7 @@ pub(crate) fn begin_graphics(span:Span,gpu_initialized:bool,diagnostic:bool,
         if crate::inplace::shown_bytes(span.start(),span.len()).is_some(){return None;}
         let mut result=None;
         with_registry(|r| {result=r.graphics.begin_staged(span,gpu_initialized,diagnostic,arena,read_exact);});
+        if result.is_some(){publish_heap_mode(span);}
         result
     }).flatten()
 }
@@ -1764,6 +1853,7 @@ pub(crate) fn begin_graphics_full(span:Span,arena:Option<crate::host::send::Even
         if crate::inplace::shown_bytes(span.start(),span.len()).is_some() || crate::inplace::semantic_aliased(span.start(),span.len()){return None;}
         let mut result=None;
         with_registry(|r|result=r.graphics.begin_staged_full(span,arena,read_exact));
+        if result.is_some(){publish_heap_mode(span);}
         result
     }).flatten()
 }

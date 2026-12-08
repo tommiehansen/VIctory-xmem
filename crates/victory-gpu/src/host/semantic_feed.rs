@@ -883,6 +883,9 @@ fn dr15_heap_journal_warp_exact(){
     events::hooked();events::graphics_hooked();
     events::reserved(base,N,0,0x27,0);events::graphics_cards_own(&[]);
     let replica=unsafe{admit(Span::new(base,N).unwrap(),host.uav_buffer(N as u64).unwrap(),false,false)}.unwrap();
+    let effective=events::test_heap_mode();
+    assert_eq!(effective,if enabled&&watched{2}else{0});
+    println!("DR15_JOURNAL_ADMISSION_EXACT effective={effective}");
     let back=host.read_back_buffer(N as u64).unwrap();
     let list=host.new_list().unwrap();
     let consume=|expected:&[u8]|{
@@ -929,6 +932,7 @@ fn dr15_heap_journal_warp_exact(){
         u8::from(enabled),16*N);
     let asks_before=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
     let declines_before=crate::watch::SEMANTIC_EVENT_DENSE_DECLINES.load(std::sync::atomic::Ordering::Relaxed);
+    let probes_before=crate::watch::SEMANTIC_EVENT_PROBE_ASKS.load(std::sync::atomic::Ordering::Relaxed);
     let mut announce=0u128;let mut wall=0u128;let mut uploaded=0u64;let mut producer=0u128;
     for frame in 0..16usize{
         let value=0x60+frame as u8;let len=if frame%2==0{CHUNK}else{CHUNK/2};
@@ -946,8 +950,10 @@ fn dr15_heap_journal_warp_exact(){
     }
     let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed)-asks_before;
     let declines=crate::watch::SEMANTIC_EVENT_DENSE_DECLINES.load(std::sync::atomic::Ordering::Relaxed)-declines_before;
-    assert_eq!(asks,if enabled&&watched{3}else{0});
-    assert_eq!(declines,if enabled&&watched{6}else{0});
+    let probes=crate::watch::SEMANTIC_EVENT_PROBE_ASKS.load(std::sync::atomic::Ordering::Relaxed)-probes_before;
+    assert_eq!(asks,0,"no full reset during established dense mode");
+    assert_eq!(declines,if enabled&&watched{3}else{0});
+    assert_eq!(probes,if enabled&&watched{18}else{0});
     println!("DR15_JOURNAL_WORKLOAD_EXACT scenario=dense enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall} producer_wall_ns={}",
         u8::from(enabled),16*N,wall+producer);
     // Transition to sparse again; full fallback may persist during the
@@ -971,13 +977,13 @@ fn dr15_heap_journal_warp_exact(){
         if !enabled||!watched{assert_eq!(bytes,N as u64);}
         uploaded+=bytes;
     }
-    assert_eq!(recovered,if enabled&&watched{12}else{0});
+    assert_eq!(recovered,if enabled&&watched{15}else{0});
     let fast_fallbacks=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)-fallback_before;
-    assert_eq!(fast_fallbacks,if enabled{if watched{48}else{144}}else{0});
+    assert_eq!(fast_fallbacks,if enabled&&watched{45}else{0});
     println!("DR15_JOURNAL_FAST_FALLBACK_EXACT count={fast_fallbacks}");
     println!("DR15_JOURNAL_WORKLOAD_EXACT scenario=recovery enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall} producer_wall_ns={}",
         u8::from(enabled),16*N,wall+producer);
-    println!("DR15_JOURNAL_GPU_EXACT enabled={} watched={} dense_asks={asks} dense_declines={declines} recovered={recovered} sparse_bytes={sparse}",
+    println!("DR15_JOURNAL_GPU_EXACT enabled={} watched={} dense_asks={asks} dense_declines={declines} dense_probes={probes} recovered={recovered} sparse_bytes={sparse}",
         u8::from(enabled),u8::from(watched));
     // Sustained dense fallback remains mandatory, with exact full
     // consumer bytes. Run outside the original measured workloads.
@@ -990,16 +996,32 @@ fn dr15_heap_journal_warp_exact(){
         assert_eq!(consume(&expected),N as u64);
     }
     let fallbacks=events::JOURNAL_FAST_FALLBACKS.load(std::sync::atomic::Ordering::Relaxed)-before;
-    assert_eq!(fallbacks,if enabled{if watched{24}else{33}}else{0});
-    // Eight ordinary fallback events, one full rearm and then an
-    // exact sparse cut. No earlier partial upload is permitted.
+    assert_eq!(fallbacks,if enabled&&watched{30}else{0});
+    // Four ordinary fallbacks, arm and check the bounded sentinel,
+    // then a full rearm and exact sparse captures. Never omit on a probe.
     for frame in 0..10usize{
         expected[17]=0x90+frame as u8;
         unsafe{((base+17) as *mut u8).write_volatile(expected[17]);}
         for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
-        assert_eq!(consume(&expected),if enabled&&watched&&frame==9{4096}else{N as u64});
+        assert_eq!(consume(&expected),if enabled&&watched&&frame>=6{4096}else{N as u64});
     }
     println!("DR15_JOURNAL_SUSTAINED_EXACT fallbacks={fallbacks} rearmed=1");
+    // Disjoint dense pages deliberately miss both sentinels. An incorrect
+    // clean prediction may rearm, but must never omit the real bytes.
+    for frame in 0..20usize{
+        for chunk in 0..3{
+            let at=chunk*CHUNK;let len=CHUNK/4;
+            expected[at..at+len].fill(0x20+frame as u8);
+            expected[at+2*len..at+3*len].fill(0x40+frame as u8);
+            unsafe{
+                ((base+at) as *mut u8).write_bytes(0x20+frame as u8,len);
+                ((base+at+2*len) as *mut u8).write_bytes(0x40+frame as u8,len);
+            }
+            events::graphics_written(base+at,CHUNK,0);
+        }
+        consume(&expected);
+    }
+    println!("DR15_JOURNAL_PROBE_MISS_EXACT frames=20");
 }
 
 /// Paired native replay. Separate processes run the baseline and candidate

@@ -2,7 +2,7 @@ name: SGM - conservative journal capture qualification
 on:
   push:
     branches:
-      - 'dev/dr15-journal-nonreset-density-20261208'
+      - 'dev/dr15-journal-sampled-rearm-20261208'
 permissions:
   contents: read
   actions: read
@@ -37,6 +37,10 @@ jobs:
       - name: Exact journal mask and history
         shell: pwsh
         run: |
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_semantic_watch_availability_exact -- --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_journal_probe_hint_exact -- --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_journal_bypass_hint_exact -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-journal-bypass.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Select-String -Path dr15-journal-bypass.log -Pattern 'DR15_JOURNAL_BYPASS_EXACT cooldown=8 sticky=1 epoch=1 bounded=8' -Quiet)) { exit 1 }

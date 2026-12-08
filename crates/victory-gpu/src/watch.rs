@@ -743,6 +743,40 @@ fn kernel_dense_preview(first:usize,last:usize)->Option<bool>{
     })
 }
 
+// A non-resetting availability probe is only a negative admission hint.
+// A successful answer is never a dirty-page or mapping proof; every
+// optimized event still uses the original exact semantic_event_cut.
+pub(crate) fn semantic_watch_available(start:usize,end:usize)->bool{
+    use windows_sys::Win32::System::Memory::GetWriteWatch;
+    if start%PAGE!=0 || end.checked_sub(start).is_none_or(|len|len<PAGE){return false;}
+    let mut found=[0usize;PARTS];
+    let mut count=found.len();
+    let mut granularity=0u32;
+    let status=unsafe{GetWriteWatch(0,start as *const _,PAGE,found.as_mut_ptr().cast(),&mut count,&mut granularity)};
+    status==0 && granularity as usize==KERNEL_PAGE
+}
+
+#[cfg(test)]
+#[test]
+fn dr15_semantic_watch_availability_exact(){
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,GetWriteWatch,MEM_RESERVE,MEM_COMMIT,MEM_RELEASE,PAGE_READWRITE};
+    let flags=MEM_RESERVE|MEM_COMMIT;
+    let watched=unsafe{VirtualAlloc(std::ptr::null(),PAGE,flags|0x20_0000,PAGE_READWRITE)} as usize;
+    let untracked=unsafe{VirtualAlloc(std::ptr::null(),PAGE,flags,PAGE_READWRITE)} as usize;
+    assert_ne!(watched,0);assert_ne!(untracked,0);
+    unsafe{(watched as *mut u8).write_volatile(0x5a);}
+    assert!(semantic_watch_available(watched,watched+PAGE));
+    assert!(!semantic_watch_available(untracked,untracked+PAGE));
+    assert!(!semantic_watch_available(watched+1,watched+PAGE));
+    assert!(!semantic_watch_available(watched,watched+1));
+    let mut found=[0usize;PARTS];let mut count=found.len();let mut granularity=0u32;
+    assert_eq!(unsafe{GetWriteWatch(1,watched as *const _,PAGE,found.as_mut_ptr().cast(),&mut count,&mut granularity)},0);
+    assert_eq!(count,1);assert_eq!(found[0],watched);
+    assert_ne!(unsafe{VirtualFree(watched as *mut _,0,MEM_RELEASE)},0);
+    assert_ne!(unsafe{VirtualFree(untracked as *mut _,0,MEM_RELEASE)},0);
+    println!("DR15_WATCH_AVAILABILITY_EXACT nonreset=1 untracked=1 boundaries=1");
+}
+
 /// Fresh exact 4 KiB dirty masks for an immutable event snapshot.
 /// Share the existing reset authority and page journal; another refresh
 /// may have reset the kernel's bits since the snapshot. Its journal
@@ -750,7 +784,7 @@ fn kernel_dense_preview(first:usize,last:usize)->Option<bool>{
 /// asking supplies no proof, and the caller compares every byte.
 pub(crate) fn semantic_event_cut(start:usize,end:usize,prior:u64)->Option<(u64,Vec<u16>)>{
     if start>=end || start%PAGE!=0 || end%PAGE!=0{return None;}
-    match stable_mapping(||semantic_event_cut_inner(start,end,prior,false)).flatten()?{
+    match stable_mapping(||semantic_event_cut_inner(start,end,prior,false,false)).flatten()?{
         SemanticJournalCut::Exact(cut,masks)=>Some((cut,masks)),
         SemanticJournalCut::DenseWithoutReset=>None,
     }
@@ -760,7 +794,21 @@ pub(crate) fn semantic_event_cut(start:usize,end:usize,prior:u64)->Option<(u64,V
 // without re-protecting the producer's pages. Forced dedup is unchanged.
 pub(crate) fn semantic_journal_cut(start:usize,end:usize,prior:u64)->Option<SemanticJournalCut>{
     if start>=end || start%PAGE!=0 || end%PAGE!=0{return None;}
-    stable_mapping(||semantic_event_cut_inner(start,end,prior,true)).flatten()
+    stable_mapping(||semantic_event_cut_inner(start,end,prior,true,false)).flatten()
+}
+
+#[cfg(test)]
+pub(crate) static SEMANTIC_EVENT_PROBE_ASKS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
+// Only a bounded density sentinel. Its proof is never used to omit any
+// event bytes. Use the same reset authority and exact shared journal.
+pub(crate) fn semantic_probe_cut(start:usize,prior:u64)->Option<(u64,bool)>{
+    if start%PAGE!=0{return None;}
+    let end=start.checked_add(PAGE)?;
+    match stable_mapping(||semantic_event_cut_inner(start,end,prior,false,true)).flatten()?{
+        SemanticJournalCut::Exact(cut,masks)=>Some((cut,masks.iter().any(|&m|m!=0))),
+        SemanticJournalCut::DenseWithoutReset=>None,
+    }
 }
 
 // GetWriteWatch alone proves a reservation has dirty bits, not that the
@@ -768,7 +816,7 @@ pub(crate) fn semantic_journal_cut(start:usize,end:usize,prior:u64)->Option<Sema
 // aliased, lazy, protected and kernel-owned regions before using a cut.
 // The caller's immutable event contract and registry epoch still govern
 // publication after the mapping gate is released.
-fn semantic_event_cut_inner(start:usize,end:usize,prior:u64,avoid_dense_reset:bool)->Option<SemanticJournalCut>{
+fn semantic_event_cut_inner(start:usize,end:usize,prior:u64,avoid_dense_reset:bool,probe:bool)->Option<SemanticJournalCut>{
     use windows_sys::Win32::System::Memory::{
         VirtualQuery,MEMORY_BASIC_INFORMATION,MEM_COMMIT,MEM_PRIVATE,PAGE_READWRITE,
     };
@@ -809,7 +857,8 @@ fn semantic_event_cut_inner(start:usize,end:usize,prior:u64,avoid_dense_reset:bo
         return Some(SemanticJournalCut::DenseWithoutReset);
     }
     #[cfg(test)]
-    SEMANTIC_EVENT_ASKS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+    if probe{SEMANTIC_EVENT_PROBE_ASKS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
+    else{SEMANTIC_EVENT_ASKS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}
     let written=kernel_written(first,last)?;
     let j=journal();
     let mut held=j.notes.hold(shards_of(first,last)|shards_of_pages(written.iter().map(|w|w.0)),true);

@@ -29,7 +29,7 @@ for i,mode in enumerate(m.ORDER):
             if not enabled or not args.watched:assert row['uploaded']==16*N
             elif kind=='dense':assert row['uploaded']==16*N
             elif kind=='sparse':assert row['uploaded']==147456
-            else:assert row['uploaded']==4*N+12*3*4096
+            else:assert row['uploaded']==N+15*3*4096
             rows[kind]=[row]
         if 'DR15_JOURNAL_GPU_EXACT enabled=' in line:
             assert marker is None
@@ -37,10 +37,13 @@ for i,mode in enumerate(m.ORDER):
     assert set(rows)=={'sparse','dense','recovery'} and marker is not None
     assert marker['enabled']==str(enabled) and marker['watched']==str(args.watched)
     if enabled and args.watched:
-        assert marker['dense_asks']=='3' and marker['dense_declines']=='6' and marker['recovered']=='12' and marker['sparse_bytes']=='147456'
+        assert marker['dense_asks']=='0' and marker['dense_declines']=='3' and marker['dense_probes']=='18' and marker['recovered']=='15' and marker['sparse_bytes']=='147456'
     else:
-        assert marker['dense_asks']=='0' and marker['dense_declines']=='0' and marker['recovered']=='0' and marker['sparse_bytes']=='0'
-    assert f'DR15_JOURNAL_SUSTAINED_EXACT fallbacks={24 if args.watched else 33 if enabled else 0} rearmed=1' in text if enabled else 'DR15_JOURNAL_SUSTAINED_EXACT fallbacks=0 rearmed=1' in text
+        assert marker['dense_asks']=='0' and marker['dense_declines']=='0' and marker['dense_probes']=='0' and marker['recovered']=='0' and marker['sparse_bytes']=='0'
+    assert text.count(f'DR15_JOURNAL_ADMISSION_EXACT effective={2 if enabled and args.watched else 0}')==1
+    assert text.count(f'DR15_JOURNAL_FAST_FALLBACK_EXACT count={45 if enabled and args.watched else 0}')==1
+    assert text.count(f'DR15_JOURNAL_SUSTAINED_EXACT fallbacks={30 if enabled and args.watched else 0} rearmed=1')==1
+    assert text.count('DR15_JOURNAL_PROBE_MISS_EXACT frames=20')==1
     assert 'test result: ok. 1 passed; 0 failed;' in text
     groups.append(rows)
 lines=['## Journal-only conservative dirty-page capture','', '| Workload | Metric | Baseline | Candidate | Change | Assessment |','|---|---|---:|---:|---:|---|']
