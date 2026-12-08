@@ -2166,7 +2166,7 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
 
 
 // A single guest program for both host widths. Each lane writes its own
-// dword after EXEC reconverges; inactive lanes retain their original value.
+// dword; inactive lanes retain their initial lane value.
 #[test]
 #[ignore = "explicit native divergent wave64 census"]
 fn b12_wave64_divergent_or() {
@@ -2177,15 +2177,20 @@ fn b12_wave64_divergent_or() {
         let mut native = program(skip);
         let mut words: Vec<u32> = native.code.chunks_exact(4)
             .map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
-        let branch = words.iter().position(|&w| w == (skip | 23)).unwrap();
-        words[branch] = skip | 21;
+        // Preserve the established reduction and its EXEC restore. An initial
+        // per-lane store supplies the inactive result; the active branch
+        // overwrites only that lane. v8 stays outside the reduction's v1/v2.
         let store = words.iter().position(|&w| w == (0x38 << 26 | 0x1C << 18)).unwrap();
         assert_eq!(words[store+1], 0x8002_0000);
-        words.drain(store..store+2);
-        // s6: group id; v2: byte offset for the unique output lane.
-        words.splice(3..3, [0x7E04_0206, 0x3404_0488, 0x3406_0082, 0x4A04_0503]);
-        let end = words.len()-1;
-        words.splice(end..end, [0xE070_1000, 0x8002_0002]);
+        words[store] = 0xE070_1000;
+        words[store+1] = 0x8002_0008;
+        words.splice(3..3, [
+            0x7E10_0206, // v_mov_b32 v8, s6 (group id)
+            0x3410_1088, // v_lshlrev_b32 v8, 8, v8
+            0x3412_0082, // v_lshlrev_b32 v9, 2, v0
+            0x4A10_1109, // v_add_nc_u32 v8, v9, v8
+            0xE070_1000, 0x8002_0008,
+        ]);
         native.io = StageIo::Cs(ComputeIo { rsrc2: (6 << 1) | (1 << 7), threads: [64,1,1] });
         native.code = words.into_iter().flat_map(u32::to_le_bytes).collect();
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("native IR");
