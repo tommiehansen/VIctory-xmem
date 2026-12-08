@@ -9274,6 +9274,7 @@ impl HwRtManager {
 
         let mut wave: Vec<ReadyBlas> = Vec::with_capacity(prepared.len());
         let mut wave_scratch = 0u64;
+        let coalesce = coalesce_identical_blas_on();
 
         for pb in prepared.drain(..) {
             let mut host_geoms = pb.geoms;
@@ -9412,8 +9413,9 @@ impl HwRtManager {
             };
             // Only the immediately preceding, still unrecorded operation.
             // Keep the last build and its original logical write multiplicity.
-            if coalesce_identical_blas_on()
+            if coalesce
                 && let Some(last) = wave.last_mut()
+                && last.dest_gpu_va == dest_gpu
                 && wave_scratch.checked_sub(last.scratch_off) == Some(need_aligned)
                 && same_pending_blas(last, &ready)
             {
