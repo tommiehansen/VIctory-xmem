@@ -1,0 +1,14 @@
+name: Series S render scale compatibility
+on:
+  push:
+    branches: ['fix/806-series-s-render-scale-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory --all-targets
+      - run: cargo check --locked -p victory --all-targets --features diagnostics
+      - run: cargo test --locked -p victory --bin victory series_s_output_tests -- --nocapture
+      - run: cargo test --locked -p victory-loader --lib resolution::tests -- --nocapture
