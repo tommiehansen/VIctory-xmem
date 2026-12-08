@@ -298,6 +298,35 @@ mod tests {
         assert!(r.poisoned);
     }
     #[test]
+    fn actual_callbacks_and_worker_boundary_restore() {
+        assert_eq!(submission_boundary(), Boundary::default());
+        hooked();
+        reserved(0x10000, 0x2000, 0x27);
+        regions(&[("test region",0x10000,0x12000)]);
+        let initial = submission_boundary();
+        written(0x10100,64,0);
+        let announced = submission_boundary();
+        assert_ne!(initial, announced);
+        std::thread::spawn(move || {
+            assert_eq!(CURRENT.with(Cell::get), Boundary::default());
+            with_boundary(initial, || {
+                assert_eq!(CURRENT.with(Cell::get),initial);
+                observe_consumer();
+                with_boundary(announced, || {
+                    assert_eq!(CURRENT.with(Cell::get),announced);
+                    observe_consumer();
+                });
+                assert_eq!(CURRENT.with(Cell::get),initial);
+            });
+            assert_eq!(CURRENT.with(Cell::get), Boundary::default());
+        }).join().unwrap();
+        invalidated(0x10000, 0);
+        with_boundary(initial,observe_consumer);
+        let r = REGISTRY.get().unwrap().lock().unwrap_or_else(|e|e.into_inner());
+        assert_eq!((r.observed,r.invalid_cuts),(3,1));
+        assert!(r.reservations.is_empty());
+    }
+    #[test]
     fn original_cut_not_replaced_at_later_translation() {
         let mut r = Registry::default();
         let cut = r.cut();
