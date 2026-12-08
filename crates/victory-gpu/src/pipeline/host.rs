@@ -2005,6 +2005,39 @@ mod tests {
     }
 
     #[test]
+    fn dr20_root_blob_bounds_fallback() {
+        let host=host().expect("WARP host");
+        let p=D3D12_ROOT_PARAMETER1 {
+            ParameterType:D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            ShaderVisibility:D3D12_SHADER_VISIBILITY_ALL,
+            Anonymous:D3D12_ROOT_PARAMETER1_0 {Constants:D3D12_ROOT_CONSTANTS {
+                ShaderRegister:0,RegisterSpace:USER_DATA_SPACE,Num32BitValues:1,
+            }},
+        };
+        let mut blobs=RootBlobs::new();
+        for n in 0..513u32 {
+            let mut k=RootKey::new();k.extend([n]);remember_root_blob(&mut blobs,k,&[1,2,3]);
+        }
+        assert_eq!(blobs.len(),512);assert!(!blobs.contains_key(&[512u32][..]));
+        let mut large=RootKey::new();large.extend([1;128]);large.extend([2,3]);
+        let mut expected=vec![1;128];expected.extend([2,3]);assert_eq!(large.as_slice(),expected);
+        assert_eq!(large.into_vec(),expected);
+        blobs.clear();
+        let k=root_blob_key(&[p],&[],true).unwrap();
+        remember_root_blob(&mut blobs,k,&vec![0;65537]);assert!(blobs.is_empty());
+        assert!(root_blob_key(&[p;65],&[],true).is_none());
+        let params=[p];
+        let (_,expected)=root_signature_uncached(&host.device,&params,&[],true).unwrap();
+        ROOT_BLOBS.lock().unwrap().insert(root_blob_key(&params,&[],true).unwrap().into_vec(),Arc::from([0u8;4].as_slice()));
+        TEST_ROOT_SERIALIZATIONS.set(0);
+        let (_,actual)=root_signature(&host.device,&params,&[],true).unwrap();
+        assert_eq!(expected,actual);
+        assert_eq!(TEST_ROOT_SERIALIZATIONS.get(),1);
+        ROOT_BLOBS.lock().unwrap().clear();
+        println!("BATCH3_ROOT_FALLBACK exact bounds=512 blob_limit=65536");
+    }
+
+    #[test]
     fn dr20_root_blob_identity() {
         let host=host().expect("WARP host");
         let p=|n| D3D12_ROOT_PARAMETER1 {
@@ -2170,6 +2203,17 @@ mod tests {
             }
             println!("DR20_ROOT_BLOB_GRAPHICS_EXACT kind={kind} execute={execute} rects={}",new.rects);
             if kind=="rectangles" {println!("DR20_ROOT_BLOB_RECTANGLE_LEGACY exact");}
+            for pair in 0..16 {
+                let cold=|baseline:bool| {
+                    ROOT_BLOBS.lock().unwrap().clear();
+                    TEST_ROOT_SERIALIZATIONS.set(0);
+                    let start=Instant::now();black_box(make(baseline));
+                    let elapsed=start.elapsed().as_nanos();assert_eq!(TEST_ROOT_SERIALIZATIONS.get(),1);elapsed
+                };
+                let (a,b)=if pair%2==0 {(cold(true),cold(false))} else {let b=cold(false);(cold(true),b)};
+                let (aa1,aa2)=(cold(true),cold(true));
+                println!("BATCH3_ROOT_COLD kind={kind} pair={pair} baseline_ns={a} candidate_ns={b} aa1_ns={aa1} aa2_ns={aa2} oracle=exact");
+            }
             for baseline in [true,false] { for _ in 0..4 {black_box(make(baseline));} }
             for block in 0..8 {
                 for baseline in if block%2==0 {[true,false,false,true]} else {[false,true,true,false]} {
@@ -2299,6 +2343,41 @@ void main() {
             println!("DR20_ROOT_BLOB_CODE_EXACT baseline={baseline}");
         }
         for baseline in [true,false] { for _ in 0..4 {black_box(make(baseline));} }
+        // Independent paired blocks with alternating A/A placement. Full PSO
+        // creation, same translated shader, warm serialized cache.
+        let timed=|baseline:bool| {
+            TEST_ROOT_SERIALIZATIONS.set(0);
+            let start=Instant::now();
+            for _ in 0..16 {black_box(make(baseline));}
+            let elapsed=start.elapsed().as_nanos();
+            assert_eq!(TEST_ROOT_SERIALIZATIONS.get(),if baseline {16}else{0});
+            elapsed
+        };
+        for block in 0..64 {
+            let order=if block%2==0 {[true,false,false,true]} else {[false,true,true,false]};
+            let (mut ns,mut aa)=([0u128;4],[0u128;4]);
+            if block%2==0 {
+                for (i,baseline) in order.into_iter().enumerate(){ns[i]=timed(baseline);}
+                for t in &mut aa {*t=timed(true);}
+            } else {
+                for t in &mut aa {*t=timed(true);}
+                for (i,baseline) in order.into_iter().enumerate(){ns[i]=timed(baseline);}
+            }
+            println!("BATCH3_ROOT_COMPUTE block={block} order={order:?} ns={ns:?} aa={aa:?} oracle=exact");
+        }
+        // Cold serialized-cache first-use PSO; clearing is outside timing.
+        for pair in 0..32 {
+            let cold=|baseline:bool| {
+                ROOT_BLOBS.lock().unwrap().clear();
+                TEST_ROOT_SERIALIZATIONS.set(0);
+                let start=Instant::now();black_box(make(baseline));
+                let elapsed=start.elapsed().as_nanos();assert_eq!(TEST_ROOT_SERIALIZATIONS.get(),1);elapsed
+            };
+            let (a,b)=if pair%2==0 {(cold(true),cold(false))} else {let b=cold(false);(cold(true),b)};
+            let (aa1,aa2)=(cold(true),cold(true));
+            println!("BATCH3_ROOT_COLD kind=compute pair={pair} baseline_ns={a} candidate_ns={b} aa1_ns={aa1} aa2_ns={aa2} oracle=exact");
+        }
+        for _ in 0..4 {black_box(make(false));}
         for block in 0..8 {
             for baseline in if block%2==0 {[true,false,false,true]} else {[false,true,true,false]} {
                 TEST_ROOT_SERIALIZATIONS.set(0);

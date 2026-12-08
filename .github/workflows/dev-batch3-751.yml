@@ -1,0 +1,28 @@
+name: Batch 3 root signature qualification
+on:
+  push:
+    branches: ['dev/batch3-751-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --features diagnostics --all-targets
+      - shell: bash
+        env:
+          VICTORY_PIPELINE_LIBRARY: '0'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p victory-gpu --release --lib dr20_root_blob -- --nocapture --test-threads=1 2>&1 | tee root.log
+          test "$(grep -c 'BATCH3_ROOT_COMPUTE .*oracle=exact' root.log)" -eq 64
+          test "$(grep -c 'BATCH3_ROOT_COLD .*oracle=exact' root.log)" -eq 112
+          grep -q 'BATCH3_ROOT_FALLBACK exact' root.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch3-751-evidence
+          path: root.log
