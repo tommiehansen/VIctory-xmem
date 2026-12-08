@@ -967,6 +967,8 @@ mod pr805_qualification {
         page.write(32,&[0x0f,0x0b]);
         page.write(64,&[0x0f,0x01,0xfd]);
         page.write(96,&[0x66,0x0f,0x01,0xfa]);
+        page.write(128,&[0x0f,0x01,0xfd]);
+        page.write(160,&[0x66,0x0f,0x0b]);
         for i in 0..64 { page.write(256+i*16,&[0x0f,0x01,0xfa]); }
         page.protect();
         for i in 0..64 {
@@ -981,16 +983,17 @@ mod pr805_qualification {
             let start=Instant::now();
             for _ in 0..8192 {
                 ctx.Rip=at as u64;
-                ctx.Rcx=2;
+                ctx.Rcx=if at==page.0+128 {0} else {2};
                 let got=unsafe {handler(std::hint::black_box(&mut ctx))};
                 result|=got^wanted;
                 next|=ctx.Rip^(at as u64+len);
+                if at==page.0+128 && ctx.Rax==0 && ctx.Rdx==0 {result|=1;}
             }
             let elapsed=start.elapsed().as_nanos();
             assert_eq!((result,next),(0,0));
             elapsed
         };
-        for (kind,off,len,wanted) in [("unknown",0,0,0),("ud2",32,0,0),("rdpru",64,3,CONTINUE_EXECUTION),("prefixed_wait",96,4,CONTINUE_EXECUTION)] {
+        for (kind,off,len,wanted) in [("unknown",0,0,0),("ud2",32,0,0),("rdpru",64,3,CONTINUE_EXECUTION),("prefixed_wait",96,4,CONTINUE_EXECUTION),("rdpru_valid",128,3,CONTINUE_EXECUTION),("prefixed_ud2",160,0,0)] {
             let at=page.0+off;
             for candidate in [false,true] {let _=run(candidate,at,len,wanted);}
             for pair in 0..64 {
