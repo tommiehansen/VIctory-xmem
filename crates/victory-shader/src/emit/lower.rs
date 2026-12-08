@@ -36,6 +36,12 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(test)]
+thread_local! {
+    static DEV2_LDS_APPEND_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DEV2_LDS_APPEND_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -8251,6 +8257,43 @@ impl<'a> Lower<'a> {
             .collect()
     }
 
+    /// An isolated LDS operation between two full group barriers. The
+    /// barriers exclude all other LDS accesses (including aliased addresses)
+    /// and externally observable memory operations from the atomic's phase.
+    fn isolated_lds_append_phase(&self, b: usize, i: usize) -> bool {
+        if self.x.native.stage != HwStage::Cs
+            || self.x.p.blocks.len() != 1
+            || !self.all_lane_block(b)
+            || self.split_lds
+            || self.exchange.is_some()
+            || self.no_barrier.contains(&b)
+            || self.ray_probe || self.loop_probe || self.write_pages
+            || self.fault_tag.is_some()
+        {
+            return false;
+        }
+        let insts = &self.x.p.blocks[b].insts;
+        let Some(before) = insts[..i].iter().rposition(|inst| inst.name() == "s_barrier") else {
+            return false;
+        };
+        let Some(after) = insts[i + 1..].iter().position(|inst| inst.name() == "s_barrier") else {
+            return false;
+        };
+        let after = i + 1 + after;
+        insts[before + 1..after].iter().enumerate().all(|(j, inst)| {
+            if before + 1 + j == i { return true; }
+            // Only register arithmetic/control-mask operations and waits.
+            // No other LDS, UAV, scalar memory, image, or special-register
+            // operation may participate in this synchronization phase.
+            match &inst.fields {
+                Fields::Valu(_) => true,
+                Fields::Sop { .. } => !inst.name().contains("setreg"),
+                Fields::Sopp { .. } => inst.name() == "s_waitcnt" || inst.name() == "s_nop",
+                _ => false,
+            }
+        })
+    }
+
     /// LDS (thread-group shared memory) and `ds_swizzle`.
     fn ds(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Ds {
@@ -8430,7 +8473,26 @@ impl<'a> Lower<'a> {
             } else {
                 super::bitcode::Rmw::Sub
             };
-            let old = self.s.m.atomic(c, rmw, ptr, add);
+            let elected = self.isolated_lds_append_phase(b, i)
+                && offset.is_multiple_of(4)
+                && offset / 4 < self.s.title_lds_dwords
+                && matches!(&self.x.native.io, StageIo::Cs(cs)
+                    if cs.threads.iter().product::<u32>() <= if self.x.native.wave64 { 64 } else { 32 });
+            #[cfg(test)]
+            let elected = elected && !DEV2_LDS_APPEND_BASELINE.get();
+            let old = if elected {
+                // In a closed group-private phase there is no other
+                // observer of the zero-delta atomics. Keep the leader's
+                // original allocation and reconverge before broadcasting.
+                #[cfg(test)]
+                DEV2_LDS_APPEND_HITS.set(DEV2_LDS_APPEND_HITS.get() + 1);
+                let leader = self.begin_guarded(Some(first));
+                let old = self.s.m.atomic(self.cur, rmw, ptr, count);
+                self.end_guarded(leader, &[(old, z)])[0]
+            } else {
+                self.s.m.atomic(c, rmw, ptr, add)
+            };
+            let c = self.cur;
             let base = self.s.op(
                 c,
                 "waveReadLaneFirst.i32",
