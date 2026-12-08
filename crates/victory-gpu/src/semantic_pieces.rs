@@ -502,27 +502,34 @@ pub(crate) mod native {
             let gpu_stamp=self.piece.submitted_writers.load(Ordering::Acquire);
             let mapped=self.piece.mapped.lock().unwrap_or_else(|e|e.into_inner());
             let mut changes=Vec::new();
+            let mut covered_end=0;
+            // Sorted scopes share identical published baselines on their
+            // overlap. Capture each covered byte at most once.
             for r in mapped.iter(){
+                let start=r.start.max(covered_end);
+                if start>=r.end{continue;}
+                covered_end=r.end;
+                let baseline=&r.baseline[start-r.start..];
                 let mut bytes=Vec::new();
-                bytes.try_reserve_exact(r.end-r.start).ok()?;
-                bytes.resize(r.end-r.start,0);
-                if !unsafe{crate::safecopy::copy_event(bytes.as_mut_ptr(),r.start as *const u8,bytes.len())}{return None;}
-                if bytes==r.baseline{continue;}
+                bytes.try_reserve_exact(r.end-start).ok()?;
+                bytes.resize(r.end-start,0);
+                if !unsafe{crate::safecopy::copy_event(bytes.as_mut_ptr(),start as *const u8,bytes.len())}{return None;}
+                if bytes.as_slice()==baseline{continue;}
                 if r.gpu_stamp!=gpu_stamp{return None;}
                 let mut at=0;
                 while at<bytes.len(){
                     let end=(at+4096).min(bytes.len());
-                    if bytes[at..end]==r.baseline[at..end]{at=end;continue;}
+                    if bytes[at..end]==baseline[at..end]{at=end;continue;}
                     let first=at;
                     at=end;
                     while at<bytes.len(){
                         let end=(at+4096).min(bytes.len());
-                        if bytes[at..end]==r.baseline[at..end]{break;}
+                        if bytes[at..end]==baseline[at..end]{break;}
                         at=end;
                     }
                     // Coalesce only contiguous dirty chunks within this
                     // exact GPU-current scope. Never fill an unmapped gap.
-                    let span=crate::semantic_memory::Span::new(r.start+first,at-first)?;
+                    let span=crate::semantic_memory::Span::new(start+first,at-first)?;
                     changes.push((span,bytes[first..at].to_vec()));
                 }
             }
