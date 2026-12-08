@@ -2170,11 +2170,13 @@ fn dev2_s6_closed_lds_exact() {
     let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let host = Host::new(false).expect("a real D3D12 execution device is required");
     let (max_wave, _) = host.translation_caps().expect("query wave capabilities");
+    let validate_only = max_wave < 32 || (max_wave < 64 && !host.runs_wave32());
+    if validate_only { assert_eq!(std::env::var("VICTORY_WARP").as_deref(), Ok("1"), "supported wave execution required"); }
     let mut cases = 0u32;
     let mut words = 0u32;
     let mut variants = 0u32;
     for wave64 in [false, true] {
-        if wave64 && max_wave < 64 || !wave64 && !host.runs_wave32() { continue; }
+        if !validate_only && (wave64 && max_wave < 64 || !wave64 && !host.runs_wave32()) { continue; }
         let width = if wave64 { 64 } else { 32 };
         let save = if wave64 { 0xBE8C_246A } else { 0xBE8C_3C6A };
         let restore = if wave64 { 0xBEFE_040C } else { 0xBEFE_030C };
@@ -2205,12 +2207,18 @@ fn dev2_s6_closed_lds_exact() {
                     if let StageIo::Cs(cs) = &mut native.io { cs.rsrc2 |= 1 << 15; }
                     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("decode");
                     lower::DEV2_LDS_APPEND_BASELINE.set(true);
-                    let baseline = lowered_sized(&native, &p, &HashSet::new(), max_wave, false).expect("baseline lower").1;
+                    let baseline = lowered_sized(&native, &p, &HashSet::new(), if validate_only { width } else { max_wave }, false).expect("baseline lower").1;
                     lower::DEV2_LDS_APPEND_BASELINE.set(false);
                     lower::DEV2_LDS_APPEND_HITS.set(0);
-                    let candidate = lowered_sized(&native, &p, &HashSet::new(), max_wave, false).expect("candidate lower").1;
+                    let candidate = lowered_sized(&native, &p, &HashSet::new(), if validate_only { width } else { max_wave }, false).expect("candidate lower").1;
                     assert!(lower::DEV2_LDS_APPEND_HITS.get() > 0, "eligible phase did not activate");
                     assert_ne!(baseline.dxil, candidate.dxil);
+                    if validate_only {
+                        let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator required");
+                        for shader in [baseline,candidate] { let mut dxil = shader.dxil; validator.validate(&mut dxil).expect("validate translated DXIL"); }
+                        variants += 1;
+                        continue;
+                    }
                     let passes = [baseline, candidate].map(|shader| {
                         let (root,pso) = host.compute_pipeline(&shader).expect("create translated DXIL pipeline");
                         (shader, root, pso)
@@ -2247,6 +2255,7 @@ fn dev2_s6_closed_lds_exact() {
         }
     }
     assert!(variants >= 8, "no supported wave execution");
+    if validate_only { println!("DEV2_S6_VALIDATION_ONLY variants={variants} dispatches=0"); return; }
     assert_eq!(cases, variants * 16);
     println!("DEV2_S6_CLOSED_LDS_EXACT variants={variants} dispatches={cases} words={words} max_wave={max_wave}");
 }
