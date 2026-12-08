@@ -146,10 +146,10 @@ impl AddressKey for (u64, u32, i32) {
     }
 }
 
-/// Two adjacent bands have direct 16 MiB partitions. Other bands are
+/// Two adjacent bands have direct 64 MiB partitions. Other bands are
 /// keyed by their full address so distant addresses cannot share a table.
-const BLOCK_SHIFT: u32 = 24;
-const SHARDS: usize = 16;
+const BLOCK_SHIFT: u32 = 26;
+const SHARDS: usize = 4;
 const DIRECT_SHARDS: usize = SHARDS * 2;
 const BAND_SHIFT: u32 = BLOCK_SHIFT + SHARDS.trailing_zeros();
 
