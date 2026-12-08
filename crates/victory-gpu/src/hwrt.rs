@@ -998,9 +998,41 @@ fn decode_title_quant24_vb(
 
     let stage_off = align_stage(stage);
     stage.reserve((vcount as usize) * 12);
+    #[cfg(not(all(test, feature = "diagnostics")))]
     let (first_pos,classes)=quant24_cpu::auto(
         &vb,vcount as usize,actual_stride as usize,bias,scale,swizzle,stage
     );
+    #[cfg(all(test, feature = "diagnostics"))]
+    let (first_pos,classes)=if quant24_bench::FORCE_SCALAR.with(|v| v.get()) {
+        let mut first_pos = [0.0f32; 3];
+        let mut classes = [0u64; 5];
+        for i in 0..vcount as usize {
+            let at = i * actual_stride as usize;
+            let (w0, w1) = (word_at(&vb, at), word_at(&vb, at + 4));
+            let q0 = w0 >> 8;
+            let q1 = ((w1 & 0xFFFF) << 8) | (w0 & 0xFF);
+            let q2 = w1 >> 16;
+            let a = scale[0].mul_add(q0 as f32, bias[0]);
+            let b = scale[1].mul_add(q1 as f32, bias[1]);
+            let c = scale[2].mul_add(q2 as f32, bias[2]);
+            let title_pos = match swizzle {
+                0 => [c, b, a],
+                1 => [b, c, a],
+                _ => [a, b, c],
+            };
+            classes[position_class(title_pos) as usize] += 1;
+            let pos = given_position(title_pos);
+            if i == 0 {
+                first_pos = pos;
+            }
+            stage.extend_from_slice(&pos[0].to_le_bytes());
+            stage.extend_from_slice(&pos[1].to_le_bytes());
+            stage.extend_from_slice(&pos[2].to_le_bytes());
+        }
+        (first_pos,classes)
+    } else {
+        quant24_cpu::auto(&vb,vcount as usize,actual_stride as usize,bias,scale,swizzle,stage)
+    };
     for class in [PositionClass::XNan, PositionClass::YzNan, PositionClass::Infinite, PositionClass::Far] {
         SANITY[9 + class as usize].fetch_add(classes[class as usize], Ordering::Relaxed);
     }
@@ -8882,6 +8914,8 @@ impl HwRtManager {
             };
             // SAFETY: `scratch_at` gave `bytes.len()` writable bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+            #[cfg(all(test, feature = "diagnostics"))]
+            quant24_bench::capture_cpu_stage(list, &buf, at, &bytes);
             // SAFETY: a live upload buffer the list holds.
             (unsafe { buf.GetGPUVirtualAddress() }) + at
         } else {
@@ -13554,3 +13588,6 @@ mod tests {
         assert_eq!(dump_row(0x1000, &book.kept[&0x1000], None, None), "0x1000 c - >=64 - - - x s0 w1 h0 by 0x1001+0x40");
     }
 }
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod quant24_bench;
