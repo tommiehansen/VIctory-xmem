@@ -245,6 +245,11 @@ pub(super) fn note_algorithms(p: &Program, order: &[usize]) {
     if std::env::var_os("DEV2_ALGORITHM_CENSUS").is_none() {
         return;
     }
+    let _ = algorithm_census(p, order);
+}
+
+#[cfg(test)]
+fn algorithm_census(p: &Program, order: &[usize]) -> [usize; 7] {
     use std::collections::HashSet;
     let counted = Counted::new(p);
     let mut rpo = vec![usize::MAX; p.blocks.len()];
@@ -351,4 +356,56 @@ pub(super) fn note_algorithms(p: &Program, order: &[usize]) {
     }
     println!("B13_ALG_CENSUS blocks={} headers={} literal={} walk_leads={} window_leads={} masks={} key_chain_leads={} max_chain={}",
         order.len(), headers, literal, walk_leads, window_leads, bounded_masks, key_chain_leads, max_chain);
+    [headers, literal, walk_leads, window_leads, bounded_masks, key_chain_leads, max_chain as usize]
+}
+
+
+#[cfg(test)]
+#[test]
+fn algorithm_census_real_ir_controls() {
+    fn scan(words: &[u32]) -> [usize; 7] {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&bytes, false, 16).expect("fixture IR");
+        let order = crate::ir::reverse_postorder(&p.blocks);
+        algorithm_census(&p, &order)
+    }
+    // A literal-count scalar table walk. The table stores byte offsets.
+    let walk = [
+        0xBE90_0380, // s_mov_b32 s16, 0
+        0xBE94_0300, // s_mov_b32 s20, s0
+        0xF420_0504, 0x2800_0000, // s_buffer_load_dword s20, s[8:11], s20
+        0x8010_8110, // s_add_u32 s16, s16, 1
+        0xBF07_9010, // s_cmp_lg_u32 s16, 16
+        0xBF85_FFFB, // s_cbranch_scc1 to table read
+        0x7E00_0214, // v_mov_b32 v0, s20
+        0xBF81_0000,
+    ];
+    let got = scan(&walk);
+    assert_eq!(&got[..4], &[1,1,1,0]);
+    let mut dynamic = walk;
+    dynamic[5] = 0xBF07_0110; // compare with s1 rather than a literal
+    assert_eq!(&scan(&dynamic)[..4], &[1,0,0,0]);
+    // A count-controlled sum with a read and integer accumulator phi.
+    // The scan reports a lead only; it has not proved adjacent windows.
+    let sum = [
+        0xBE90_0380, // s_mov_b32 s16, 0
+        0xBE94_0380, // s_mov_b32 s20, 0
+        0xF420_0544, 0x2000_0000, // s_buffer_load_dword s21, s[8:11], s16
+        0x8014_1514, // s_add_u32 s20, s20, s21
+        0x8010_8410, // s_add_u32 s16, s16, 4
+        0xBF07_C010, // s_cmp_lg_u32 s16, 64
+        0xBF85_FFFA,
+        0x7E00_0214,
+        0xBF81_0000,
+    ];
+    assert_eq!(&scan(&sum)[..4], &[1,1,0,1]);
+    // A repeated integer key chain has a bounded start, not a reuse proof.
+    let mut key = vec![0x8714_9F00]; // s_and_b32 s20, s0, 31
+    key.extend(std::iter::repeat_n(0x8014_8114, 15)); // s_add_u32 s20, s20, 1
+    key.extend([0x7E00_0214,0xBF81_0000]);
+    let got = scan(&key);
+    assert_eq!(&got[4..], &[1,1,16]);
+    key[0] = 0x8714_0100; // unknown mask s1
+    assert_eq!(&scan(&key)[4..], &[0,0,0]);
+    println!("B13_DETECTOR_CONTROLS_PASS cases=5");
 }
