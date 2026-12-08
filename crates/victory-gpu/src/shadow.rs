@@ -1579,6 +1579,17 @@ impl Shadow {
         }
     }
 
+    /// Structural eligibility for the direct immutable upload. This
+    /// does not change the shadow's identity, refresh, dirty intervals,
+    /// or ownership of other bytes.
+    pub(crate) fn native_upload_range(&self, at: usize, end: usize) -> bool {
+        if at >= end || end as u64 > self.len || self.data.is_null()
+            || self.place.is_some() || !self.card.as_ref().is_some_and(|c| c.on_card)
+        { return false; }
+        let Some(address) = (self.start as usize).checked_add(at) else { return false; };
+        crate::semantic_title::native_range(address, end - at)
+    }
+
     /// Of a copy in the card's memory: where its CPU side is.
     pub(crate) fn card_data(&self) -> *const u8 {
         self.data
