@@ -1558,12 +1558,15 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
         {
             // Opt-in larp-amd #248 candidate. Small events retain the
             // original path without consulting the snapshot registry.
-            static DEDUP:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-            if len>=1<<20 && !*DEDUP.get_or_init(||std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1")){
-                // A separate default-off conservative journal candidate.
-                // Forced byte dedup retains its original path and gates.
-                static JOURNAL:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
-                if *JOURNAL.get_or_init(||std::env::var("VICTORY_HEAP_JOURNAL").as_deref()==Ok("1")){
+            static MODE:std::sync::OnceLock<u8>=std::sync::OnceLock::new();
+            let mode=if len>=1<<20{*MODE.get_or_init(||{
+                if std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1"){1}
+                else if std::env::var("VICTORY_HEAP_JOURNAL").as_deref()==Ok("1"){2}
+                else{0}
+            })}else{0};
+            // A separate default-off conservative journal candidate.
+            // Forced byte dedup retains its original path and gates.
+            if mode==2{
                     let ticket=REGISTRY.get().and_then(|registry|
                         registry.lock().unwrap_or_else(|e|e.into_inner()).graphics.journal_ticket(span));
                     if let Some(capture)=ticket.map(|ticket|ticket.capture()){
@@ -1579,9 +1582,8 @@ pub fn graphics_written(at:usize,len:usize,_event:u8) {
                             return;
                         }
                     }
-                }
             }
-            if len>=1<<20 && *DEDUP.get_or_init(||std::env::var("VICTORY_HEAP_DEDUP").as_deref()==Ok("1")){
+            if mode==1{
                 // Taking cache scratch changes no published ownership,
                 // epoch or revision. Preserve a valid clean consumer cut
                 // until actual announcement publication.

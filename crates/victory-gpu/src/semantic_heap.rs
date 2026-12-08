@@ -1292,6 +1292,9 @@ impl Graphics {
 
     #[cfg(windows)]
     pub(crate) fn journal_ticket(&mut self,span:Span)->Option<JournalTicket>{
+        // Retire finished ordinary captures without waiting for any
+        // disjoint producer. An unfinished overlap takes the legacy wait.
+        if !self.wait_unlocked(None,None) || self.unlocked.iter().any(|e|e.span.overlaps(span)){return None;}
         let proof=self.proof.as_ref()?;
         if self.poisoned || self.model.is_some() || !proof.span.contains(span) ||
             !(DEDUP_MIN..=DEDUP_MAX).contains(&span.len()) ||
@@ -1299,9 +1302,6 @@ impl Graphics {
         let offset=span.start()-proof.span.start();
         if intersection(&proof.excluded,offset,offset+span.len()).is_some() ||
             self.journal_unavailable.iter().any(|s|*s==span){return None;}
-        // A pending overlapping producer would make its historical cut
-        // ambiguous. Ordinary capture preserves the original wait path.
-        if !self.unlocked.is_empty(){return None;}
         let previous=self.journal_cuts.iter().find(|e|e.span==span).copied();
         Some(JournalTicket{span,revision:self.revision,epoch:proof.epoch,previous})
     }
@@ -1960,7 +1960,20 @@ mod tests {
         assert_eq!(sparse.runs.as_deref(),Some(&[(4096,8192)][..]));
         drop(g);
         assert_ne!(unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)},0);
-        println!("DR15_JOURNAL_HISTORY_EXACT same_value=1 late=1 stale=1 cooldown=8 rearmed=1");
+        let untracked=unsafe{VirtualAlloc(std::ptr::null(),n,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE)} as usize;
+        assert_ne!(untracked,0);
+        let plain=s(untracked,n);
+        let mut fallback=Graphics::default();fallback.reserve(plain);fallback.cards_own(&[]);
+        let proof=fallback.begin(plain,false,false,|_,b|{b.fill(0);true}).unwrap();
+        fallback.take(&proof).unwrap();
+        let unknown=fallback.journal_ticket(plain).unwrap().capture();
+        assert!(unknown.unavailable && unknown.full());
+        assert!(fallback.publish_journal(unknown,None,|_,b|{b.fill(0);true}).is_some());
+        assert!(fallback.journal_ticket(plain).is_none());
+        assert_eq!(fallback.take(&proof).unwrap().writes.iter().map(Capture::len).sum::<usize>(),n);
+        drop(fallback);
+        assert_ne!(unsafe{VirtualFree(untracked as *mut _,0,MEM_RELEASE)},0);
+        println!("DR15_JOURNAL_HISTORY_EXACT same_value=1 late=1 stale=1 cooldown=8 rearmed=1 untracked=1");
     }
 
     #[test]

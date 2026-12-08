@@ -1,0 +1,98 @@
+name: SGM - conservative journal capture qualification
+on:
+  push:
+    branches:
+      - 'dev/dr15-journal-only-capture-20261208'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  capture:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - name: Check shared Windows dependency cache
+        id: compiler_cache
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python validation/sgm-windows-compiler-cache.py plan
+      - name: Restore compiled dependencies
+        if: steps.compiler_cache.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.restore_path }}
+          run-id: ${{ steps.compiler_cache.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Start verified compiler object cache
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python validation/sgm-windows-compiler-cache.py start
+      - name: Exact journal mask and history
+        shell: pwsh
+        run: |
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib journal_runs_do_not_copy_clean_gaps -- --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_journal_only_history_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-journal-history.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-journal-history.log -Pattern 'DR15_JOURNAL_HISTORY_EXACT same_value=1 late=1 stale=1 cooldown=8 rearmed=1 untracked=1' -Quiet)) { exit 1 }
+      - name: Record compiler cache hits
+        id: compiler_snapshot
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python validation/sgm-windows-compiler-cache.py finish
+      - name: Disable compiler wrapper before timing
+        shell: pwsh
+        run: |
+          "RUSTC_WRAPPER=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Publish compiled dependency snapshot
+        if: steps.compiler_snapshot.outputs.publish == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.snapshot_path }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          include-hidden-files: true
+      - name: Paired watched and untracked exact D3D12 capture
+        shell: pwsh
+        run: |
+          $blocks = @('0','1','1','0','1','0','0','1')
+          $env:VICTORY_HEAP_DEDUP = '0'
+          foreach ($watched in @('0','1')) {
+            $env:DR15_WATCHED_HEAP = $watched
+            $dir = "dr15-journal-$watched"
+            New-Item -ItemType Directory -Force $dir | Out-Null
+            for ($i=0; $i -lt $blocks.Length; $i++) {
+              $env:VICTORY_HEAP_JOURNAL = $blocks[$i]
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_heap_journal_warp_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath "$dir/dr15-journal-$i.log"
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
+      - name: Preserve strict paired timing decisions
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $status = 0
+          foreach ($watched in @('0','1')) {
+            $dir = "dr15-journal-$watched"
+            python validation/dr15-journal-assess.py --watched $watched --logs $dir --output "$dir/assessment.md"
+            if ($LASTEXITCODE -ne 0) { $status = 1 }
+          }
+          exit $status
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sgm-journal-only
+          path: |
+            dr15-journal-history.log
+            dr15-journal-*/
+            windows-output/compiler-cache-report.json
