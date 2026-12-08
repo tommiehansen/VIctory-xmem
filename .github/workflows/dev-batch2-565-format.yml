@@ -1,0 +1,24 @@
+name: Batch 2 BC7 source format audit
+on:
+  push:
+    branches: ['dev/batch2-565-format-20261208']
+permissions:
+  contents: read
+jobs:
+  format:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Produce scoped rustfmt delta
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt -p victory-formats
+          echo FORMAT_PATCH_BEGIN
+          git diff --no-color -- crates/victory-formats/src/bcpack.rs crates/victory-formats/src/bcpack/bc7_fast.rs
+          echo FORMAT_PATCH_END
+          git diff --check
+          cargo fmt -p victory-formats --check
