@@ -2,7 +2,7 @@
 
 ## P0 — COMPLETE: HWRT Memory #833
 
-**P0 publication complete (2026-12-08):** [#833](https://github.com/lobomfz/VIctory-xmem/pull/833) fast-forwarded, verified head `9bd893a2461ce960b5546598b252a7546391ccba`, mergeable/draft. CPU 4/4, WARP 5/5, physical RX9060XT 1/1 PASS; 96 uploads, 393216 exact bytes, idle charge zero. Historical user evidence in PR, #658 comment 7523315800 posted. Stable refs unchanged; no force/merge. #834/#842 remain draft pending ancestry reconciliation and requalification. [Full evidence](HWRT-P0-MEMORY-HANDOFF.md).
+**P0 publication complete (2026-12-08):** [#833](https://github.com/lobomfz/VIctory-xmem/pull/833) fast-forwarded, verified head `9bd893a2461ce960b5546598b252a7546391ccba`, mergeable/draft. CPU 4/4, WARP 5/5, physical RX9060XT 1/1 PASS; 96 uploads, 393216 exact bytes, idle charge zero. #658 comment posted; stable refs unchanged. #834/#842 remain draft pending ancestry reconciliation and requalification. [Full evidence](HWRT-P0-MEMORY-HANDOFF.md).
 
 **HWRT exclusion — mandatory:** Dev and Dev #2 must skip all HWRT-related historical PRs entirely, including direct HWRT dependencies and mixed candidates requiring HWRT changes. HWRT Stack independently owns selection, implementation, qualification and handoff of HWRT work. Do not assign HWRT entries to either Dev or count them toward their six-candidate batches. Coordinate publication with PR #1; no duplicate work.
 
@@ -87,7 +87,7 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 
 **Current main:** 10e2c16d (post-5c32461 install/launcher/audio and policy error-string changes, no #898 source/runtime change). #825/#833/#899/#890 integrated; redundant #899/#890 closed. #898/#900 recalculated clean but stale qualification. Owners reconcile on new base; no Ready promotion.
 
-**Mandatory external ownership gate:** [audit](UPSTREAM-OWNERSHIP-AUDIT-20261208.md). Live inventory and exact competing commits before coding/queue/publication; no duplicate external work #870/#867/#871/#885/#886. Historical full inventory in Git.
+**Mandatory external ownership gate:** [audit](UPSTREAM-OWNERSHIP-AUDIT-20261208.md). Live inventory and exact competing commits before coding/queue/publication; no duplicate external work #870/#867/#871/#885/#886. 
 
 [Lead: SGM bounded extraction APPROVED; conditional qualified Draft only, no publication until applicable gates pass](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/SGM-BOUNDED-CORE-LEAD-DECISION.md).
 
@@ -97,10 +97,10 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 **Dev #866 handoff:** [dependency evidence](DEV-866-MAINCAD-DEPENDENCY-HANDOFF.md); 3353c60c common source; fresh main677 Windows48169873174 9/9 exact, native48174310937 PASS 9/9 exact, 159744 bytes/backend. Production 601bec44 identical patch to 6f44383b; public #866 updated, head unchanged.
 
 
-**#856 → [#897](https://github.com/lobomfz/VIctory-xmem/pull/897) RESOLVED:** c744095a on 677d43a, exact shader input equivalence to qualified 0e61479a; 48/48 CPU wins, +44.40% throughput, WARP 12/12. PR #1 updated evidence and promoted Ready, verified mergeable; old #856 closed and linked. [Review](DEV-856-MAIN677-HANDOFF.md). User: PR #1 sole final-review and upstream publication owner; no Lead final-review gate. All substantive qualification gates remain.
+**#856 → [#897](https://github.com/lobomfz/VIctory-xmem/pull/897) RESOLVED:** c744095a on 677d43a, exact shader input equivalence to qualified 0e61479a; 48/48 CPU wins, +44.40% throughput, WARP 12/12. PR #1 updated evidence and promoted Ready, verified mergeable; old #856 closed and linked. [Review](DEV-856-MAIN677-HANDOFF.md). PR #1 sole final review; gates remain.
 
 
-**Latest audit:** main10e2c16d; 184 open/28 owned incl crash #908; #907 integrated. Runtime48181008626 PASS. D2/APU pilots not qualified (0.06085ms / fallback -5.90%). S5/S6 validation-only, zero dispatches; stale manifests. PR1 S5 corrected declaration8136ac5e, Windows48185268542 PASS validation-only, artifact16229002695 verified; fixture7696fbab/prod56693f61 test-only differences. Native submitted queued with 2min cap. Performance still required. S6 Dev2-owned (9fc486eb). #898 Windows/CPU PASS; #787 no reply; #812 unverified absolute times removed previously.
+**Latest audit:** main10e2c16d; 184 open/28 owned incl crash #908; #907 integrated. Runtime48181008626 PASS. D2 rejected. **APU production assigned to PR #1:** [handoff](DEV-APU-PRODUCTION-HANDOFF.md), Windows PASS, physical48188792885 final verdict pending; no duplicate tests, publish only on PASS. S5/S6 validation-only, zero dispatches; stale manifests. PR1 S5 corrected declaration8136ac5e, Windows48185268542 PASS validation-only, artifact16229002695 verified; fixture7696fbab/prod56693f61 test-only differences. Native submitted queued with 2min cap. Performance still required. S6 Dev2-owned (9fc486eb). #898 Windows/CPU PASS; #787 no reply; #812 unverified absolute times removed previously.
 
 
 **#812 current-main qualification PASS:** [Dev handoff](DEV-812-MAIN677-HANDOFF.md), exact c44f6842 on 677d43a; CPU48170195837 96/96 paired wins +50.14..+135.32% throughput, exact hashes; full Mesa compile and physical native correctness48170619773 PASS. Existing #812 clean; PR #1 update existing PR as appropriate, no duplicate or FPS claim.
