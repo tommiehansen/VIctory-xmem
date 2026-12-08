@@ -88,6 +88,10 @@ use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
 mod freed;
+mod meshlet_cache;
+mod meshlet_upload;
+use meshlet_cache::MeshletCache;
+use meshlet_upload::{MeshletUpload, MeshletUploads};
 use freed::AddressMap;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
@@ -5267,8 +5271,7 @@ impl OneOff {
 }
 
 struct DecodedIb {
-    buffer: ID3D12Resource,
-    gpu_va: u64,
+    upload: MeshletUpload,
     icount: u32,
     /// The largest index in it ([`MeshletIb::max_index`]).
     max_index: u32,
@@ -5278,12 +5281,6 @@ struct DecodedIb {
 unsafe impl Send for DecodedIb {}
 // SAFETY: as above.
 unsafe impl Sync for DecodedIb {}
-
-impl Drop for DecodedIb {
-    fn drop(&mut self) {
-        retire_resource(self.buffer.clone());
-    }
-}
 
 struct HwRtManager {
     device: ID3D12Device,
@@ -5338,7 +5335,8 @@ struct HwRtManager {
     /// Decoded title meshlet indices (`(ib, icount, flip)`): a skinned BLAS
     /// is built again every frame from the same ones. (Before, the vertex
     /// count was part of the key: the decoding no longer depends on it.)
-    decoded_ibs: RwLock<AddressMap<(u64, u32, bool), Arc<DecodedIb>>>,
+    decoded_ibs: RwLock<MeshletCache<DecodedIb>>,
+    meshlet_uploads: MeshletUploads,
     /// The largest index of a title index buffer seen (a hint only for
     /// widening the vertex view: the indices a build reads are copied on
     /// the card against the count given, and what that changes is counted
@@ -5533,6 +5531,18 @@ pub(crate) fn report_line(frames: f64) {
         tracing::error!("hardware RT: no DXR 1.1 manager (the card lacks tier 1.1, or it failed to start)");
         return;
     };
+    // Charge unique committed blocks. Retain hot entries until title frees
+    // them or actual cache pressure requires eviction; no time-only misses.
+    let cache_stats = mgr.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).stats();
+    let upload_stats = meshlet_upload::stats();
+    tracing::info!(
+        entries = cache_stats.entries, charged_bytes = cache_stats.bytes, peak_charged_bytes = cache_stats.peak,
+        budget_bytes = meshlet_cache::BUDGET, pressure_touches = cache_stats.hits, decoded_admissions = cache_stats.misses,
+        evicted = cache_stats.evicted, expired = cache_stats.expired, freed = cache_stats.freed,
+        oversized = cache_stats.oversized, pressure_bypassed = cache_stats.bypassed, blocks_made = upload_stats.made,
+        blocks_owned = upload_stats.live, packed_block_bytes_owned = upload_stats.bytes,
+        "hardware RT decoded meshlet upload cache (unique committed blocks; excludes list/retired references)"
+    );
     let (blas, tlas) = {
         let map = mgr.registry.read().unwrap_or_else(|e| e.into_inner());
         map.values()
@@ -6477,7 +6487,8 @@ impl HwRtManager {
             registry: RwLock::new(AddressMap::new(freed_index_on())),
             ledger: Mutex::new(Ledger::new()),
             blas_table: Mutex::new(CachedBlasTable::default()),
-            decoded_ibs: RwLock::new(AddressMap::new(freed_index_on())),
+            decoded_ibs: RwLock::new(MeshletCache::new_packed(freed_index_on(), meshlet_cache::BUDGET)),
+            meshlet_uploads: MeshletUploads::new(device),
             validated_ibs: RwLock::new(AddressMap::new(freed_index_on())),
             pool: Mutex::new(ScratchPool { stats, stats_rb }),
             compactions: Mutex::new(HashMap::new()),
@@ -8027,29 +8038,29 @@ impl HwRtManager {
         flip_winding: bool,
     ) -> Result<(u64, u32, u32, ID3D12Resource), &'static str> {
         let key = (ib_va & !3, icount, flip_winding);
-        if let Some(entry) = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            list.keep(&entry.buffer);
-            return Ok((entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone()));
-        }
+        let admission = {
+            let cache = self.decoded_ibs.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = cache.get_packed(&key) {
+                list.keep_hwrt_resource(entry.upload.buffer());
+                return Ok((entry.upload.gpu_va(), entry.icount, entry.max_index, entry.upload.buffer().clone()));
+            }
+            cache.upload_admission()
+        };
         let mut bytes = Vec::new();
         let decoded = decode_title_meshlet_ib(ib_va, icount, flip_winding, &mut bytes)?;
         STATS[15].fetch_add(bytes.len() as u64, Ordering::Relaxed);
-        let width = (bytes.len() as u64).max(256).next_multiple_of(256);
         const NO_MEMORY: &str = "meshlet indices: no upload memory for them";
-        let buffer = create_cpu_buffer(&self.device, D3D12_HEAP_TYPE_UPLOAD, width, D3D12_RESOURCE_STATE_GENERIC_READ)
-            .map_err(|_| NO_MEMORY)?;
-        // SAFETY: an upload buffer of `width` bytes, filled once.
-        let gpu_va = unsafe {
-            let mut ptr = std::ptr::null_mut();
-            buffer.Map(0, None, Some(&mut ptr)).map_err(|_| NO_MEMORY)?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
-            buffer.Unmap(0, None);
-            buffer.GetGPUVirtualAddress()
+        let upload = meshlet_upload::upload(&self.device, &bytes, &self.meshlet_uploads, admission).map_err(|_| NO_MEMORY)?;
+        let (group, charge) = upload.cache_charge(bytes.len());
+        let entry = DecodedIb { upload, icount: decoded.icount, max_index: decoded.max_index };
+        list.keep_hwrt_resource(entry.upload.buffer());
+        let ret = (entry.upload.gpu_va(), entry.icount, entry.max_index, entry.upload.buffer().clone());
+        let evicted = {
+            let mut cache = self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner());
+            cache.note_small_upload(meshlet_upload::is_small(bytes.len()));
+            cache.insert_packed(key, entry, group, charge)
         };
-        let entry = Arc::new(DecodedIb { buffer, gpu_va, icount: decoded.icount, max_index: decoded.max_index });
-        list.keep(&entry.buffer);
-        let ret = (entry.gpu_va, entry.icount, entry.max_index, entry.buffer.clone());
-        self.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
+        drop(evicted);
         STATS[9].fetch_add(1, Ordering::Relaxed);
         Ok(ret)
     }
@@ -9798,7 +9809,7 @@ fn invalidate_freed(mgr: &HwRtManager, spans: freed::Spans, original: &[freed::S
             );
         }
     }
-    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).invalidate(&spans, |_, _, _| {});
+    mgr.decoded_ibs.write().unwrap_or_else(|e| e.into_inner()).invalidate(&spans);
     mgr.validated_ibs.write().unwrap_or_else(|e| e.into_inner()).invalidate(&spans, |_, _, _| {});
     if removed > 0 {
         STATS[5].fetch_add(removed as u64, Ordering::Relaxed);
