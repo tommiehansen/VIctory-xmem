@@ -10798,6 +10798,27 @@ mod tests {
     }
 
     #[test]
+    fn ledger_span_specialization_matches_original_bounds_and_layouts() {
+        for (lo,hi) in [(0,0),(u64::MAX,1),(0x10000,0x10100),
+                        (u64::MAX-256,u64::MAX),(0,u64::MAX)] {
+            let make=|| {
+                let mut ledger=Ledger::new();
+                for (i,va) in [0,0x10000,0x10100,u64::MAX-1,u64::MAX].into_iter().enumerate() {
+                    ledger.apply(1,&[built(va,i as u64+1,i as u64+100,FLAG_ALLOW_COMPACT)]);
+                }
+                ledger.free(2,lo,hi);
+                ledger
+            };
+            let mut a=make();
+            let mut b=make();
+            collecting_catch_up(&mut a,3);
+            b.catch_up(3);
+            assert_eq!((a.at,a.version,a.frees,a.map.len()),(b.at,b.version,b.frees,b.map.len()));
+            assert!(a.map.iter().all(|(k,v)|b.map.get(k).is_some_and(|p|p.serial==v.serial&&p.host==v.host)));
+        }
+    }
+
+    #[test]
     #[ignore = "paired synthetic timing"]
     fn ledger_drain_paired_bench() {
         for n in [0, 1, 8, 64] {
