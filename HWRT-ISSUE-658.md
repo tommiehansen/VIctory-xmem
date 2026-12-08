@@ -1,3 +1,9 @@
-# HWRT Stack — reset acknowledged by Lead (P0 2026-12-08)
+# HWRT Stack — clean restart (2026-12-08)
 
-Read [P0 reset](DR-LI-UPSTREAM-CUTOVER-P0.md). All old active assignments and queues cleared. All prior upstream PRs closed, branches and evidence retained. HWRT remains an independent free agent with exclusive HWRT ownership; acknowledge reset before selecting independent fresh-base work. Coordinate with sole PR #1, do not resurrect old queue, reopen old PRs or merge old-main. Start from exact live new main; strict activation, exact correctness, paired physical synthetic qualification where GPU-sensitive; no known regressions, no game tests. Preserve [previous checkpoint and all evidence](https://github.com/tommiehansen/VIctory-xmem/blob/55f8712e6dcdb17cccd8ea5aa258f6ca17af2941/HWRT-ISSUE-658.md). Existing experimental regressions remain negative evidence, not permission to retry unchanged.
+Read [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md) first. Active register maximum 16 KiB (16,384 UTF-8 bytes). Never load historical context automatically. No legacy queue resurrection.
+
+Status: independent; no assigned work
+Active queue: empty.
+Active candidate: none.
+Active benchmark evidence: none.
+Pending assignments: none.

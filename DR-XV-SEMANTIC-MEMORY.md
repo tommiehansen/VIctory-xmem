@@ -1,3 +1,9 @@
-# Semantic GPU Memory — routing only (2026-12-07)
-Exclusive DR XV owner. Current authoritative status: [DR15-ACTIVE-CHECKPOINT.md](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dr15-semantic-memory/DR15-ACTIVE-CHECKPOINT.md). Read [global policy](ACTIVE-CHECKPOINT.md). Old Lead-side history: [old_archive.md](archive/old_archive.md). No duplicate active log here.
-Fork PR #14 remains Draft until strict qualification. No upstream publication, competing HeapFeed/ownership registry or unqualified enablement. Coordinate with Dev #271 lifetime read-only. Latest owner checkpoint supersedes this routing note.
+# Semantic GPU Memory routing — clean restart (2026-12-08)
+
+Read [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md) first. Active register maximum 16 KiB (16,384 UTF-8 bytes). Never load historical context automatically. No legacy queue resurrection.
+
+Status: independent; no assigned work
+Active queue: empty.
+Active candidate: none.
+Active benchmark evidence: none.
+Pending assignments: none.
