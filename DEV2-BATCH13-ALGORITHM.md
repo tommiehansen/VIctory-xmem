@@ -43,3 +43,21 @@ Before the next #601 test, correct the missing cache declaration for the existin
 ## ALG-S5 and subsequent instructions
 
 Read [ALG-S5 continuation](DEV2-BATCH13-ALG-S5.md) and [live status](DEV2-BATCH13-STATUS.md), including Lead's new P0 cad7816b instruction. The split preserves all original instructions and qualification requirements. Original immutable assignment: https://github.com/tommiehansen/VIctory-xmem/blob/83ce6f90bb5320285ab64f8775742d16935a496a/DEV2-BATCH13-ALGORITHM.md
+
+
+## P0 — Direct user directive: finish ALL ALG-S1–S6 (2026-12-08)
+
+Dev #2 owns the six shader algorithm tracks. User explicitly directs Dev #2 to complete them, not leave them as indefinite investigations. After current release-critical jobs, prioritize this work over unrelated new candidates. Continue all six in parallel at source/preparation level, with the existing exclusive CI admission limits.
+
+| Track | Required follow-through | Diagnostic peak (not production) |
+|---|---|---:|
+| ALG-S1 | Bounded key-domain memoization/deduplication: find real repeated-key production lowering and implement guarded reuse with resource-version proof. | +1216% |
+| ALG-S2 | Immutable fixed-depth table walks/binary lifting: pursue genuinely new eligible shader or internal IR sources, then implement exact bounded transformation. | +2463% |
+| ALG-S3 | Overlapping integer window reduction: find exact eligible integer windows and implement without changing observation or arithmetic semantics. | +1434% |
+| ALG-S4 | LDS bank-conflict layout: finish existing analysis and test proven guarded XOR/padded mapping on actual translated workloads. | +183.26% |
+| ALG-S5 | Non-returning atomic-add aggregation and register loop folding: highest priority; independently qualify each mechanism and combined factorial where observation/ordering proof exists. | +23283.33% combined |
+| ALG-S6 | Elected-lane LDS append/consume: finish current decoded pilot, guarded lowering, exact native/Windows and production timing. | +157.02% |
+
+For each track, advance concrete source/IR discovery, implementation, tests and qualification; do not simply repeat prior negative censuses or identical rejected implementations. Where an original mechanism cannot legally activate, investigate materially different safe mechanisms or genuinely new production inputs. If no eligible scope exists after investigation, document specific source/semantic evidence rather than claim release. No HWRT/SGM duplication, no speculative unsafe transformation.
+
+Retain >=2x affected production-path throughput, >=0.5ms representative net saving, exact correctness, valid raw GPU timings, paired controls, zero known regressions, and current-main source provenance. Use short negative pilots and independent <=3min target CI shards (max5min unless justified), identical cached Mesa/vkd3d and compiled dependencies, no private hosted compute. Do not cut full qualification coverage. Deliver qualified candidates exclusively to PR #1; no direct upstream publication or handoff to other agents. Report per-track implementation, actual measured results, and remaining concrete blockers in the active status file.
