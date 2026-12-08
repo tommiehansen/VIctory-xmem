@@ -636,6 +636,7 @@ impl Sent {
 
 // Compare the values actually sent to D3D12, not float PartialEq:
 // distinct signed zeros and NaN payloads must not be collapsed.
+#[inline(always)]
 fn same_viewports(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
     // All six fields are f32; size checks exclude padding.
     const _: () = assert!(size_of::<D3D12_VIEWPORT>() == 6*size_of::<u32>());
@@ -645,6 +646,7 @@ fn same_viewports(a: &[D3D12_VIEWPORT], b: &[D3D12_VIEWPORT]) -> bool {
             == std::slice::from_raw_parts(b.as_ptr().cast::<u32>(),b.len()*6)
     }
 }
+#[inline(always)]
 fn same_scissors(a: &[RECT], b: &[RECT]) -> bool {
     const _: () = assert!(size_of::<RECT>() == 4*size_of::<i32>());
     if a.is_empty() || a.len()!=b.len() {return false;}
@@ -678,6 +680,13 @@ impl<T: Copy + Default> RasterValues<T> {
         if n==1 && self.len==1 {
             if same(&self.inline[..1], values) { return false; }
             self.inline[0]=values[0];
+            return true;
+        }
+        if n==4 && self.len==4 {
+            // Fixed width lets the compiler fuse the common four-value
+            // comparison and the inline update without slice dispatch.
+            if same(&self.inline,values) { return false; }
+            self.inline.copy_from_slice(values);
             return true;
         }
         if n>1 && self.len==n {
