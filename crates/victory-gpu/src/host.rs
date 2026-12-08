@@ -4625,7 +4625,7 @@ impl Host {
     /// In the line's order: each flight's read-backs, its bottom-of-pipe
     /// writes and the fence signals behind it.
     fn relay_land(&self, items: &mut Vec<Late>, count:usize,
-        landed:&mut Vec<(Vec<crate::list::Detached>,Vec<usize>)>) {
+        landed:&mut Vec<(u64,Vec<crate::list::Detached>,Vec<usize>)>) {
         debug_assert!(landed.is_empty());
         let landing = crate::clock::Instant::now();
         let landed_at = crate::framegen::direct().then(std::time::Instant::now);
