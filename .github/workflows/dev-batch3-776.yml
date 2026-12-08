@@ -1,7 +1,7 @@
 name: Batch 3 empty command list qualification
 on:
   push:
-    branches: ['dev/batch3-776-fused-submit-20261208']
+    branches: ['dev/batch3-776-borrowed-bodies-20261208']
 permissions:
   contents: read
 jobs:
@@ -36,6 +36,7 @@ jobs:
           assert not bad,bad
           PY
       - shell: bash
+        if: always()
         run: |
           set -euo pipefail
           cargo test --locked --release -p victory-gpu --lib batch3_empty_ -- --nocapture --test-threads=1 2>&1 | tee confirm.log

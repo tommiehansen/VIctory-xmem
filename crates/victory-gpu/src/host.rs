@@ -5006,11 +5006,17 @@ impl Host {
                 lists.push(Some(prelude));
             }
             // One state read covers both empty proof and pending work.
-            let (body, _empty) = list.list.submission_body(omit_empty, legacy_submit);
+            #[cfg(test)]
+            if legacy_submit {
+                empty_bodies += usize::from(list.list.closed_empty() && !legacy_record);
+                lists.push(list.list.submission_list());
+                continue;
+            }
+            let (body, _empty) = list.list.submission_body(omit_empty);
             #[cfg(any(test, feature = "diagnostics"))]
             { empty_bodies += usize::from(_empty && !legacy_record); }
             if let Some(body) = body {
-                lists.push(body);
+                lists.push_borrowed(body);
             } else {
                 #[cfg(any(test, feature = "diagnostics"))]
                 { omitted_bodies += 1; }
@@ -5018,7 +5024,8 @@ impl Host {
         }
         // Preserve queue/fence boundary and every prelude for all-empty runs.
         if lists.is_empty() && let Some(first) = runs.first() {
-            lists.push(first.list.submission_body(false, legacy_submit).0.expect("retained body"));
+            let body = first.list.submission_body(false).0.expect("retained body");
+            lists.push_borrowed(body);
             #[cfg(any(test, feature = "diagnostics"))]
             { omitted_bodies = omitted_bodies.saturating_sub(1); }
         }
@@ -11375,21 +11382,31 @@ fn pr_empty_list_record_submit_paired() {
     DR18_RECORD_LEGACY.set(false);
 }
 
-enum SubmissionLists<'a> {
-    Inline { entries: &'a mut [std::mem::MaybeUninit<Option<ID3D12CommandList>>], len: usize },
+enum SubmissionLists<'storage, 'body> {
+    Inline {
+        entries: &'storage mut [std::mem::MaybeUninit<Option<ID3D12CommandList>>],
+        len: usize,
+        // Set only for entries that own a COM reference.
+        owned: u64,
+        bodies: std::marker::PhantomData<&'body ID3D12CommandList>,
+    },
     Heap(Vec<Option<ID3D12CommandList>>),
 }
-impl<'a> SubmissionLists<'a> {
+impl<'storage, 'body> SubmissionLists<'storage, 'body> {
     #[inline]
-    fn new(storage: &'a mut [std::mem::MaybeUninit<Option<ID3D12CommandList>>],capacity:usize) -> Self {
-        if storage.is_empty() { Self::Heap(Vec::with_capacity(capacity)) }
-        else { Self::Inline {entries:storage,len:0} }
+    fn new(storage: &'storage mut [std::mem::MaybeUninit<Option<ID3D12CommandList>>],capacity:usize) -> Self {
+        if storage.is_empty() || storage.len()>64 {
+            Self::Heap(Vec::with_capacity(capacity))
+        } else {
+            Self::Inline {entries:storage,len:0,owned:0,bodies:std::marker::PhantomData}
+        }
     }
     #[inline]
     fn push(&mut self, value: Option<ID3D12CommandList>) {
         match self {
-            Self::Inline { entries, len } if *len < entries.len() => {
+            Self::Inline { entries, len, owned, .. } if *len < entries.len() => {
                 entries[*len].write(value);
+                *owned |= 1u64 << *len;
                 *len += 1;
             }
             Self::Heap(values) => values.push(value),
@@ -11401,6 +11418,21 @@ impl<'a> SubmissionLists<'a> {
             }
         }
     }
+
+    #[inline]
+    fn push_borrowed(&mut self, value: &'body ID3D12CommandList) {
+        match self {
+            Self::Inline { entries, len, .. } if *len < entries.len() => {
+                // SAFETY: the source interface lives for 'body. The duplicate
+                // is used only as a borrowed COM pointer; its owned bit stays
+                // clear, so it is never released. Spilling clones it first.
+                entries[*len].write(Some(unsafe { std::ptr::read(value) }));
+                *len += 1;
+            }
+            _ => self.push(Some(value.clone())),
+        }
+    }
+
     #[cfg(feature = "diagnostics")]
     fn insert(&mut self, index: usize, value: Option<ID3D12CommandList>) {
         let old = std::mem::replace(self, Self::Heap(Vec::new()));
@@ -11408,39 +11440,49 @@ impl<'a> SubmissionLists<'a> {
         values.insert(index, value);
         *self = Self::Heap(values);
     }
+
     fn into_vec(mut self) -> Vec<Option<ID3D12CommandList>> {
         match &mut self {
             Self::Heap(values) => std::mem::take(values),
-            Self::Inline { entries, len } => {
+            Self::Inline { entries, len, owned, .. } => {
                 let mut values=Vec::with_capacity(*len);
-                // SAFETY: exactly the prefix is initialized; capacity is
-                // reserved before moving any owners out.
-                for entry in &entries[..*len] {
-                    values.push(unsafe{entry.assume_init_read()});
+                for (i,entry) in entries[..*len].iter().enumerate() {
+                    // SAFETY: the prefix is initialized; transfer only owned
+                    // entries. Borrowed ones acquire an independent reference.
+                    if *owned & (1u64 << i) != 0 {
+                        values.push(unsafe { entry.assume_init_read() });
+                    } else {
+                        values.push(unsafe { entry.assume_init_ref() }.clone());
+                    }
                 }
                 *len=0;
+                *owned=0;
                 values
             }
         }
     }
 }
-impl Drop for SubmissionLists<'_> {
+impl Drop for SubmissionLists<'_, '_> {
     fn drop(&mut self) {
-        if let Self::Inline {entries,len}=self {
-            // SAFETY: push initializes before advancing len; spill clears
-            // len after transferring every owner.
-            for entry in &mut entries[..*len] {unsafe{entry.assume_init_drop();}}
+        if let Self::Inline {entries,len,owned,..}=self {
+            // SAFETY: only initialized, owned entries are released.
+            for (i,entry) in entries[..*len].iter_mut().enumerate() {
+                if *owned & (1u64 << i) != 0 {
+                    unsafe{entry.assume_init_drop();}
+                }
+            }
         }
     }
 }
-impl std::ops::Deref for SubmissionLists<'_> {
+impl std::ops::Deref for SubmissionLists<'_, '_> {
     type Target = [Option<ID3D12CommandList>];
     #[inline]
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Heap(values) => values,
-            Self::Inline { entries, len } => {
-                // SAFETY: only the initialized prefix is exposed.
+            Self::Inline { entries, len, .. } => {
+                // SAFETY: only the initialized prefix is exposed. The
+                // original recordings outlive every borrowed body.
                 unsafe{std::slice::from_raw_parts(entries.as_ptr().cast::<Option<ID3D12CommandList>>(),*len)}
             },
         }
@@ -11470,6 +11512,26 @@ fn dr18_empty_native_submission_inline_storage() {
     let heap = inline.into_vec();
     assert_eq!(heap.len(),65);
     assert!(heap.iter().all(Option::is_some));
+
+    // Mixed owned/borrowed entries retain the exact order across spill.
+    let body = list.list.submission_list().unwrap();
+    let mut storage=[const{std::mem::MaybeUninit::uninit()};2];
+    let mut mixed=SubmissionLists::new(&mut storage,2);
+    mixed.push_borrowed(&body);
+    mixed.push(Some(body.clone()));
+    assert_eq!(mixed.len(),2);
+    mixed.push_borrowed(&body);
+    let heap=mixed.into_vec();
+    assert_eq!(heap.len(),3);
+    assert!(heap.iter().all(|entry|entry.as_ref()==Some(&body)));
+    let mut storage=[const{std::mem::MaybeUninit::uninit()};2];
+    {
+        let mut borrowed=SubmissionLists::new(&mut storage,2);
+        borrowed.push_borrowed(&body);
+        borrowed.push(Some(body.clone()));
+        assert_eq!(borrowed.len(),2);
+    }
+    host.execute(&[&list]);
 }
 
 #[cfg(test)]
