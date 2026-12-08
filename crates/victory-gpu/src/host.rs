@@ -2839,10 +2839,57 @@ enum Step {
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
+/// Deferred steps whose mutable access invalidates any summary of their contents.
+pub(crate) struct DeferredSteps<T> {
+    steps: Vec<T>,
+    generation: usize,
+}
+
+impl<T> Default for DeferredSteps<T> {
+    fn default() -> Self {
+        Self {
+            steps: Vec::new(),
+            generation: 0,
+        }
+    }
+}
+
+impl<T> DeferredSteps<T> {
+    pub(crate) fn generation(&self) -> usize {
+        self.generation
+    }
+}
+
+impl<T> std::ops::Deref for DeferredSteps<T> {
+    type Target = Vec<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.steps
+    }
+}
+
+impl<T> std::ops::DerefMut for DeferredSteps<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.generation = self.generation.checked_add(1).expect("deferred generation overflow");
+        &mut self.steps
+    }
+}
+
+impl<'a, T> IntoIterator for &'a DeferredSteps<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.steps.iter()
+    }
+}
+
 #[derive(Default)]
 struct Deferred {
     /// Destination, source, bytes.
-    copies: Vec<Step>,
+    copies: DeferredSteps<Step>,
+    refresh_front_seen: Option<usize>,
+    refresh_front: Option<(usize,std::sync::Arc<ListFront>)>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -2923,7 +2970,29 @@ struct Deferred {
     indirect_readable: usize,
 }
 
+fn record_refresh_front() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(||std::env::var_os("VICTORY_RECORD_REFRESH_FRONT").is_some_and(|v|v=="1"))
+}
+
 impl Deferred {
+    fn cached_refresh_front(&self) -> Option<&std::sync::Arc<ListFront>> {
+        let (generation,front)=self.refresh_front.as_ref()?;
+        (*generation==self.copies.generation()).then_some(front)
+    }
+
+    fn reuse_refresh_front(&mut self) -> std::sync::Arc<ListFront> {
+        if let Some(front)=self.cached_refresh_front() {return front.clone();}
+        let generation=self.copies.generation();
+        let front=std::sync::Arc::new(list_front(&self.copies));
+        if self.refresh_front_seen==Some(generation) {
+            self.refresh_front=Some((generation,front.clone()));
+        } else {
+            self.refresh_front_seen=Some(generation);
+            self.refresh_front=None;
+        }
+        front
+    }
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -7616,6 +7685,36 @@ impl Batch {
         // a frame has most of the frame's steps, 3-6 ms of this alone (run
         // guard-4).
         let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+        if runs.len()>=2 && steps>=WIDE_PLAN_STEPS && record_refresh_front() {
+            #[derive(Clone,Copy)]
+            struct Lists(*const *const HostList,usize);
+            // SAFETY: all jobs are joined before these pointers go away.
+            unsafe impl Send for Lists {}
+            unsafe impl Sync for Lists {}
+            let lists:Vec<*const HostList>=runs.iter().map(|&l|std::ptr::from_ref(l)).collect();
+            let at=Lists(lists.as_ptr(),lists.len());
+            let fronts:std::sync::Arc<Vec<Mutex<Option<std::sync::Arc<ListFront>>>>>=
+                std::sync::Arc::new((0..runs.len()).map(|_|Mutex::new(None)).collect());
+            let out=fronts.clone();
+            crate::shadow::wide_each(runs.len(),move |n| {
+                let at=at;
+                debug_assert!(n<at.1);
+                let list=unsafe{&**at.0.add(n)};
+                let front=list.deferred().reuse_refresh_front();
+                *out[n].lock().unwrap_or_else(|e|e.into_inner())=Some(front);
+            });
+            drop(lists);
+            planning.next("refreshes in front: the spans");
+            let fronts:Vec<_>=fronts.iter().map(|m|m.lock().unwrap_or_else(|e|e.into_inner()).take().expect("completed front")).collect();
+            for front in &fronts {
+                for staging in &front.textures {
+                    if self.texture_due(staging) {due.push(staging.clone());}
+                }
+            }
+            let spans=join_fronts(fronts.iter().map(std::sync::Arc::as_ref));
+            self.refresh_spans(spans,due,planning);
+            return;
+        }
         if runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
             #[derive(Clone, Copy)]
             struct Lists(*const *const HostList, usize);
