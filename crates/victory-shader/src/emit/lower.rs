@@ -38,8 +38,8 @@ type Why = &'static str;
 
 #[cfg(test)]
 thread_local! {
-    static DEV2_LDS_ADD_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static DEV2_LDS_ADD_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    pub(super) static DEV2_LDS_ADD_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static DEV2_LDS_ADD_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {

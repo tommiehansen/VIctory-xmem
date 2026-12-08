@@ -2163,3 +2163,90 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+
+#[test]
+fn dev2_s5_closed_lds_exact() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("a real D3D12 execution device is required");
+    let (max_wave, _) = host.translation_caps().expect("query wave capabilities");
+    let mut cases = 0u32;
+    let mut words = 0u32;
+    let mut variants = 0u32;
+    for wave64 in [false, true] {
+        if wave64 && max_wave < 64 || !wave64 && !host.runs_wave32() { continue; }
+        let width = if wave64 { 64 } else { 32 };
+        let save = if wave64 { 0xBE8C_246A } else { 0xBE8C_3C6A };
+        let restore = if wave64 { 0xBEFE_040C } else { 0xBEFE_030C };
+        for threads in [width, width - 7] {
+            for op in [0x00] {
+                for sparse in [false, true] {
+                    let mut body = vec![
+                        vop1(1, 9, k(0)), // fixed LDS byte address
+                        vop1(1, 2, 0), // initial value from s0
+                        vopc(0xC2, k(0), 0), // only thread zero initializes
+                        save,
+                    ];
+                    body.extend(ds(DS_WRITE_B32, 0, 9, 2));
+                    body.extend([restore, 0xBF8C_0000, 0xBF8A_0000]);
+                    body.extend([vop1(1, 3, LIT), 0xABCD_1234]);
+                    body.extend([vop1(1, 6, 2)]); // contribution from s2
+                    if sparse {
+                        body.extend([vop2(0x1B, 4, k(1), 0), vopc(0xC2, 1, 4)]);
+                    } else {
+                        body.push(vopc(0xC1, 1, 0)); // thread index > s1
+                    }
+                    body.push(save);
+                    body.extend(ds(op, 0, 9, 6));
+                    body.extend([restore, 0xBF8C_0000, 0xBF8A_0000]);
+                    body.extend(ds(DS_READ_B32, 5, 9, 0));
+                    body.extend(stores([3,5,0,9]));
+                    let mut native = native_of(&body, wave64, threads);
+                    if let StageIo::Cs(cs) = &mut native.io { cs.rsrc2 |= 1 << 15; }
+                    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("decode");
+                    lower::DEV2_LDS_ADD_BASELINE.set(true);
+                    let baseline = lowered_sized(&native, &p, &HashSet::new(), max_wave, false).expect("baseline lower").1;
+                    lower::DEV2_LDS_ADD_BASELINE.set(false);
+                    lower::DEV2_LDS_ADD_HITS.set(0);
+                    let candidate = lowered_sized(&native, &p, &HashSet::new(), max_wave, false).expect("candidate lower").1;
+                    assert!(lower::DEV2_LDS_ADD_HITS.get() > 0, "eligible phase did not activate");
+                    assert_ne!(baseline.dxil, candidate.dxil);
+                    let passes = [baseline, candidate].map(|shader| {
+                        let (root,pso) = host.compute_pipeline(&shader).expect("create translated DXIL pipeline");
+                        (shader, root, pso)
+                    });
+                    variants += 1;
+                    for (initial, delta) in [(0u32, 7u32), (u32::MAX - 4, u32::MAX - 9)] {
+                        for cutoff in if sparse { [0,1,2,3] } else { [0, threads/2, threads-1, threads] } {
+                            let active = |lane:u32| if sparse { lane & 1 == cutoff } else { lane > cutoff };
+                            let n = (0..threads).filter(|&lane| active(lane)).count() as u32;
+                            let final_value = initial.wrapping_add(n.wrapping_mul(delta));
+                            let expected: Vec<u32> = (0..threads).flat_map(|lane| [
+                                0xABCD_1234,
+                                final_value, lane, 0
+                            ]).collect();
+                            for (shader,root,pso) in &passes {
+                                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                                for u in &shader.user_data {
+                                    if let (RootType::Constants, 0, d @ 0..=3) = (u.root, u.slot, u.dword) {
+                                        ud[u.index as usize] = [initial, cutoff, delta, 0][d as usize];
+                                    }
+                                }
+                                let out = host.dispatch(root,pso,&Dispatch {
+                                    roots:vec![(0,Root::Constants(ud))], views:&[View::RawUav(4*threads)],
+                                    samplers:&[], groups:[1,1,1],
+                                }).expect("execute translated shader");
+                                assert_eq!(out[0],expected, "wave64={wave64} threads={threads} op={op:#x} cutoff={cutoff} initial={initial:#x}");
+                                cases += 1;
+                                words += 4*threads;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(variants >= 4, "no supported wave execution");
+    assert_eq!(cases, variants * 16);
+    println!("DEV2_S5_CLOSED_LDS_EXACT variants={variants} dispatches={cases} words={words} max_wave={max_wave}");
+}
