@@ -3,23 +3,40 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
-git init -q "$RUNNER_TEMP/current-tsharp-probe"
-cd "$RUNNER_TEMP/current-tsharp-probe"
-git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 2cffba529e1425d9615f8c86ea6dbc8f923f49d0
+git init -q "$RUNNER_TEMP/current-sample-coverage"
+cd "$RUNNER_TEMP/current-sample-coverage"
+git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 09e00ed8571e1e8d80880c86080c678e7e422c91
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "2cffba529e1425d9615f8c86ea6dbc8f923f49d0"
+test "$(git rev-parse HEAD)" = "09e00ed8571e1e8d80880c86080c678e7e422c91"
 git rev-parse HEAD > "$out/candidate.source.txt"
-sha256sum crates/victory-gpu/src/{descriptor/host.rs,records.rs,draw.rs} crates/victory-shader/src/emit/{lower.rs,shader.rs} > "$out/candidate.source.sha256"
+sha256sum crates/victory-gpu/src/{draw.rs,pipeline.rs,pipeline/host.rs,pipeline/make.rs} crates/victory-shader/src/emit/{host.rs,lower.rs,mod.rs,shader.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
-cargo test --locked --release -p victory-gpu --lib --no-run --message-format=json-render-diagnostics > "$out/build.json"
-exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="victory_gpu"]; assert len(xs)==1,xs; print(xs[0])' "$out/build.json")"
-cp "$exe" "$out/candidate.exe"
-"$out/candidate.exe" --list | tr -d '\r' > "$out/test-list.txt"
-name=descriptor::host::tests::b10_current_tsharp_activation
-grep -Fx "$name: test" "$out/test-list.txt"
-VICTORY_D3D12_WARP=1 "$out/candidate.exe" --exact "$name" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/lease.warp.log"
-grep -E 'DEV2_CURRENT_TSHARP physical=false vsharp=(true|false) tsharp=(true|false) exact=1' "$out/lease.warp.log"
-grep -F '1 passed; 0 failed' "$out/lease.warp.log"
+export VICTORY_D3D12_WARP=1 VICTORY_WARP=1
+for crate in victory-gpu victory-shader; do
+  cargo test --locked --release -p "$crate" --lib --no-run --message-format=json-render-diagnostics > "$out/$crate.build.json"
+  exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")==sys.argv[2]]; assert len(xs)==1,xs; print(xs[0])' "$out/$crate.build.json" "${crate//-/_}")"
+  cp "$exe" "$out/$crate.exe"
+  "$out/$crate.exe" --list | tr -d '\r' > "$out/$crate.test-list.txt"
+done
+for name in b9_nonuniform_sample_mask_selector_exact b9_uniform_sample_mask_rendered_candidate b9_indirect_sample_mask_exact; do
+  full="pipeline::host::tests::$name"
+  grep -Fx "$full: test" "$out/victory-gpu.test-list.txt"
+  "$out/victory-gpu.exe" --exact "$full" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/$name.log"
+  grep -F '1 passed; 0 failed' "$out/$name.log"
+done
+test "$(grep -c 'B9_DIRECT_REPLAY_EXACT samples=' "$out/b9_nonuniform_sample_mask_selector_exact.log")" -eq 392
+test "$(grep -c 'B9_UNIFORM_EXACT samples=' "$out/b9_uniform_sample_mask_rendered_candidate.log")" -eq 60
+test "$(grep -c 'B9_INDIRECT_REPLAY_EXACT samples=' "$out/b9_indirect_sample_mask_exact.log")" -eq 392
+test "$(grep -c 'B9_UNSUPPORTED_COVERAGE_REFUSED samples=' "$out/b9_indirect_sample_mask_exact.log")" -eq 3
+name=emit::tests::b9_sample_coverage_translated_exact
+grep -Fx "$name: test" "$out/victory-shader.test-list.txt"
+"$out/victory-shader.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/translated.log"
+test "$(grep -c 'B9_TRANSLATED_MASK bits=' "$out/translated.log")" -eq 240
+grep -F '1 passed; 0 failed' "$out/translated.log"
+"$out/victory-gpu.exe" --exact draw::tests::quad_mask_classifies_whole_zero_and_partial_quads --nocapture --test-threads=1 2>&1 | tee "$out/selector.log"
+grep -F '1 passed; 0 failed' "$out/selector.log"
+cargo check --locked -p victory-gpu --features diagnostics 2>&1 | tee "$out/diagnostics-check.log"
+echo DEV2_858_CURRENT_WARP_EXACT selector=844 translated=240 refused=3
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
-if ($LASTEXITCODE -ne 0) { throw "Windows immutable descriptor lease proof failed: $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) { throw "Current sample coverage gates failed: $LASTEXITCODE" }
