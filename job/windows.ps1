@@ -6,11 +6,11 @@ $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
 git -C $root config core.autocrlf false
-git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git a780658b4a042c07bb85a69579a02cd1a2a4d0d5
+git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git a397416ef8b13af19c9239e8f672de618d826d75
 git -C $root checkout --detach FETCH_HEAD
-if ((git -C $root rev-parse HEAD).Trim() -ne 'a780658b4a042c07bb85a69579a02cd1a2a4d0d5') { throw 'source mismatch' }
+if ((git -C $root rev-parse HEAD).Trim() -ne 'a397416ef8b13af19c9239e8f672de618d826d75') { throw 'source mismatch' }
 $path = 'crates/victory-gpu/src/host/semantic_feed.rs'
-if ((git -C $root hash-object $path).Trim() -ne '6830005dbdfabd42e0247abaf37ddc57925d1bb3') { throw 'fixture mismatch' }
+if ((git -C $root hash-object $path).Trim() -ne '9a504e00006e88525f548bb7320bbe9f6ebae4aa') { throw 'fixture mismatch' }
 $full = Join-Path $root $path
 $src = [IO.File]::ReadAllText($full)
 $functions = @('dr15_submission_replay_exact','dr15_async_replay_exact','dr15_graphics_replica_warp_exact','dr15_same_resource_concurrent_remap_warp_exact')
@@ -51,9 +51,9 @@ try {
     }
     if ((git hash-object validation/dr15-replay-assess.py).Trim() -ne 'eb38af9e453fefd7ad858c21ff74edd5d39f15ec') { throw 'assessor mismatch' }
     Copy-Item validation/dr15-replay-assess.py (Join-Path $payload 'dr15-replay-assess.py')
-    if ((git hash-object validation/dr15-journal-assess.py).Trim() -ne 'e51670d213ea43bc743c8ef1fb3adcbaab020cb6') { throw 'journal assessor mismatch' }
+    if ((git hash-object validation/dr15-journal-assess.py).Trim() -ne '7d7fed80dea3d22876196ee30fdc9f5a00260750') { throw 'journal assessor mismatch' }
     Copy-Item validation/dr15-journal-assess.py (Join-Path $payload 'dr15-journal-assess.py')
-    if ((git hash-object crates/victory-gpu/src/semantic_heap.rs).Trim() -ne 'e0631f39c9b8a6acc1eee78fe1a3cde843bda84f') { throw 'heap source mismatch' }
+    if ((git hash-object crates/victory-gpu/src/semantic_heap.rs).Trim() -ne '8f2395e7712151510e372bab5cfe5500c1ae4b1d') { throw 'heap source mismatch' }
     # Use the pinned public, redistributable upstream DXC release.
     $zip = Join-Path $env:RUNNER_TEMP 'sgm-dxc.zip'
     Invoke-WebRequest 'https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip' -OutFile $zip
@@ -68,5 +68,5 @@ try {
     if ($licenses.Count -eq 0) { throw 'public DXC license missing' }
     for ($i=0; $i -lt $licenses.Count; $i++) { Copy-Item $licenses[$i].FullName (Join-Path $payload "dxc-license-$i.txt") }
     $hash = (Get-FileHash (Join-Path $payload 'gpu-tests.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
-    @("source=a780658b4a042c07bb85a69579a02cd1a2a4d0d5","fixture=6830005dbdfabd42e0247abaf37ddc57925d1bb3","adapter_fixture=$adapted","sha256=$hash","dxc=v1.10.2611") | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
+    @("source=a397416ef8b13af19c9239e8f672de618d826d75","fixture=9a504e00006e88525f548bb7320bbe9f6ebae4aa","adapter_fixture=$adapted","sha256=$hash","dxc=v1.10.2611") | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
 } finally { Pop-Location }
