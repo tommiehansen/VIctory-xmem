@@ -2,10 +2,15 @@ name: DR mip scratch regression
 on:
   push:
     branches: ['dr/streaming-mip-scratch-20261208']
+concurrency:
+  group: dr-mip-scratch
+  cancel-in-progress: true
 jobs:
   exact:
     runs-on: windows-latest
     timeout-minutes: 20
+    env:
+      VICTORY_D3D12_WARP: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -19,3 +24,5 @@ jobs:
         run: cargo test --locked --release -p victory-gpu --features diagnostics --lib the_small_texture_of_runs_72_and_73_detiles_the_same_both_ways
       - name: Existing digest exactness
         run: cargo test --locked --release -p victory-gpu --features diagnostics --lib digest_and_zero_across_tiers
+      - name: Actual staging refresh and paired baseline timings
+        run: cargo test --locked --release -p victory-gpu --features diagnostics --lib dr_mip_refresh_actual_staging_and_paired -- --nocapture --test-threads=1
