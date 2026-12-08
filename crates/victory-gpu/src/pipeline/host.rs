@@ -1953,6 +1953,41 @@ mod tests {
         let _ = offsets(&inputs);
     }
 
+    // Export only generated test shaders, never the Windows SDK.
+    fn b9_dxc() -> PathBuf {
+        if std::env::var_os("DEV2_858_NATIVE").is_some() {
+            return PathBuf::new();
+        }
+        dxc().expect("SDK dxc")
+    }
+
+    fn b9_compile(dxc: &Path, dir: &Path, src: &str, profile: &str) -> Vec<u8> {
+        let mut hash = blake3::Hasher::new();
+        hash.update(profile.as_bytes());
+        hash.update(&[0]);
+        hash.update(src.as_bytes());
+        let filename = format!("{}-{}.dxil", profile, hash.finalize().to_hex());
+        let fixture_dir = std::env::var_os("DEV2_858_FIXTURE_DIR").map(PathBuf::from);
+        if std::env::var_os("DEV2_858_NATIVE").is_some() {
+            let path = fixture_dir.expect("verified fixture directory").join(&filename);
+            let bytes = std::fs::read(path).expect("exact exported shader");
+            assert!(bytes.starts_with(b"DXBC"));
+            println!("B9_IMPORTED_DXIL {filename}");
+            return bytes;
+        }
+        let bytes = compile(dxc, dir, src, profile);
+        if let Some(dir) = fixture_dir {
+            let path = dir.join(&filename);
+            if path.exists() {
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            } else {
+                std::fs::write(&path, &bytes).unwrap();
+            }
+            println!("B9_EXPORTED_DXIL {filename}");
+        }
+        bytes
+    }
+
     // Verify the exact adapter selected by the production device.
     fn b9_verify_physical_adapter(device: &ID3D12Device) {
         if std::env::var_os("DEV2_858_NATIVE").is_none() {
@@ -1981,7 +2016,7 @@ mod tests {
         let host = host().expect("sample coverage host");
         let device = &host.device;
         b9_verify_physical_adapter(device);
-        let dxc = dxc().expect("SDK dxc");
+        let dxc = b9_dxc();
         let dir = tempfile::tempdir().unwrap();
         // Pending::make uses the prepared PSO cache; unit tests do not initialize it.
         let cache = dir.path().join("pipeline-cache");
@@ -1989,11 +2024,11 @@ mod tests {
         super::super::library::use_pipeline_cache(cache.clone());
         assert_eq!(super::super::library::folder().as_deref(), Some(cache.as_path()));
 
-        let vs = compile(&dxc, dir.path(), VS, "vs_6_6");
-        let ps = compile(&dxc, dir.path(),
+        let vs = b9_compile(&dxc, dir.path(), VS, "vs_6_6");
+        let ps = b9_compile(&dxc, dir.path(),
             "float main(uint sample_id : SV_SampleIndex) : SV_Target { return float(1u << sample_id); }",
             "ps_6_6");
-        let masked = compile(&dxc, dir.path(), &format!(r#"
+        let masked = b9_compile(&dxc, dir.path(), &format!(r#"
 cbuffer Mask : register(b0, space{}) {{ uint bits; }}
 float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Target {{
     uint2 xy = (uint2)pos.xy & 1;
@@ -2156,7 +2191,7 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
         let host = host().expect("sample coverage host");
         let device = &host.device;
         b9_verify_physical_adapter(device);
-        let dxc = dxc().expect("SDK dxc");
+        let dxc = b9_dxc();
         let dir = tempfile::tempdir().unwrap();
         // Pending::make uses the prepared PSO cache; unit tests do not initialize it.
         let cache = dir.path().join("pipeline-cache");
@@ -2164,11 +2199,11 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
         super::super::library::use_pipeline_cache(cache.clone());
         assert_eq!(super::super::library::folder().as_deref(), Some(cache.as_path()));
 
-        let vs = compile(&dxc, dir.path(), VS, "vs_6_6");
-        let ps = compile(&dxc, dir.path(),
+        let vs = b9_compile(&dxc, dir.path(), VS, "vs_6_6");
+        let ps = b9_compile(&dxc, dir.path(),
             "float main() : SV_Target { return 1.0; }",
             "ps_6_6");
-        let masked = compile(&dxc, dir.path(), &format!(r#"
+        let masked = b9_compile(&dxc, dir.path(), &format!(r#"
 cbuffer Mask : register(b0, space{}) {{ uint lo; uint hi; }}
 float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Target {{
     uint2 xy = (uint2)pos.xy & 1;
@@ -2337,7 +2372,7 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
         let host = host().expect("sample coverage host");
         let device = &host.device;
         b9_verify_physical_adapter(device);
-        let dxc = dxc().expect("SDK dxc");
+        let dxc = b9_dxc();
         let dir = tempfile::tempdir().unwrap();
         // Pending::make uses the prepared PSO cache; unit tests do not initialize it.
         let cache = dir.path().join("pipeline-cache");
@@ -2345,11 +2380,11 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
         super::super::library::use_pipeline_cache(cache.clone());
         assert_eq!(super::super::library::folder().as_deref(), Some(cache.as_path()));
 
-        let vs = compile(&dxc, dir.path(), VS, "vs_6_6");
-        let ps = compile(&dxc, dir.path(),
+        let vs = b9_compile(&dxc, dir.path(), VS, "vs_6_6");
+        let ps = b9_compile(&dxc, dir.path(),
             "float main() : SV_Target { return 1.0; }",
             "ps_6_6");
-        let masked = compile(&dxc, dir.path(), &format!(r#"
+        let masked = b9_compile(&dxc, dir.path(), &format!(r#"
 cbuffer Mask : register(b0, space{}) {{ uint lo; uint hi; }}
 float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Target {{
     uint2 xy = (uint2)pos.xy & 1;
