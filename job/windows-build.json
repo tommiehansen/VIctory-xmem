@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "cde7d6c673e0d565fa01fe516c4b8dad70d920ea",
+  "inputs": {
+    "job/export.py": "1179ebe5668c8da929adbd59a63c142826d75d66",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch16-host-readback-mandatory-feedback-profile"
+}
