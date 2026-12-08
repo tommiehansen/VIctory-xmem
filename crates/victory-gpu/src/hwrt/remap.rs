@@ -1886,3 +1886,7 @@ mod tests {
         assert_eq!(inner.spare.len(), inner.live_buffers);
     }
 }
+
+#[cfg(test)]
+#[path = "snapshot_standard.rs"]
+mod snapshot_standard;
