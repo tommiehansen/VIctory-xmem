@@ -1417,6 +1417,73 @@ struct Waiting {
     away: u64,
 }
 
+// Compact covering record. Only (due, slot) identifies a queued entry.
+// Full-width write generations and due frames are never truncated.
+// Large written frames escape to the authoritative slot record.
+#[derive(Clone, Copy, Debug)]
+struct DueEntry {
+    due: u64,
+    write: u64,
+    slot: u32,
+    written_and_fresh: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DueEntry>() == 24);
+
+impl DueEntry {
+    const FRESH: u32 = 1 << 31;
+    const WIDE: u32 = Self::FRESH - 1;
+
+    fn new(slot: u32, w: &Waiting) -> Self {
+        let written = w.written.min(u64::from(Self::WIDE)) as u32;
+        let fresh = if w.looks == 0 && w.mapped == 0 { Self::FRESH } else { 0 };
+        Self { due: w.due, write: w.write, slot, written_and_fresh: written | fresh }
+    }
+
+    fn key(due: u64, slot: u32) -> Self {
+        Self { due, slot, write: 0, written_and_fresh: 0 }
+    }
+
+    #[inline]
+    fn fresh(&self) -> bool {
+        self.written_and_fresh & Self::FRESH != 0
+    }
+
+    #[inline]
+    fn written(&self, slots: &std::collections::BTreeMap<u32, Waiting>) -> u64 {
+        let written = self.written_and_fresh & Self::WIDE;
+        if written == Self::WIDE {
+            slots.get(&self.slot).expect("indexed slot").written
+        } else {
+            u64::from(written)
+        }
+    }
+}
+
+impl PartialEq for DueEntry {
+    fn eq(&self, other: &Self) -> bool {
+        (self.due,self.slot) == (other.due,other.slot)
+    }
+}
+impl Eq for DueEntry {}
+impl PartialOrd for DueEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for DueEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.due,self.slot).cmp(&(other.due,other.slot))
+    }
+}
+
+type DueIndex = std::collections::BTreeSet<DueEntry>;
+
+impl Waiting {
+    fn census_kind(&self) -> usize {
+        if self.mapped>0 {2} else if self.looks>0 {1} else {0}
+    }
+}
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -1437,7 +1504,8 @@ pub(crate) struct TextureQueue {
     queued: std::sync::Arc<Queued>,
     /// The slots by the frame they are due from: those whose frame came
     /// since the last walk ([`TextureQueue::hand_again`]).
-    by_due: std::collections::BTreeSet<(u64, u32)>,
+    by_due: DueIndex,
+    kinds: [u64;3],
     /// The order the last walk of the queue made ([`Handed`]).
     handed: Handed,
 }
@@ -1549,14 +1617,24 @@ impl TextureQueue {
 
     fn insert(&mut self, index: u32, waiting: Waiting) {
         self.forget_hold(index);
-        let due = waiting.due;
+        let entry = DueEntry::new(index,&waiting);
+        let kind = waiting.census_kind();
         match self.slots.insert(index, waiting) {
             Some(old) => {
-                self.by_due.remove(&(old.due, index));
+                self.kinds[old.census_kind()] -= 1;
+                if old.due == entry.due {
+                    self.by_due.replace(entry);
+                } else {
+                    self.by_due.remove(&DueEntry::key(old.due,index));
+                    self.by_due.insert(entry);
+                }
             }
-            None => self.queued.set(index, true),
+            None => {
+                self.queued.set(index, true);
+                self.by_due.insert(entry);
+            }
         }
-        self.by_due.insert((due, index));
+        self.kinds[kind] += 1;
         self.handed.changed(index);
     }
 
@@ -1565,7 +1643,8 @@ impl TextureQueue {
         let old = self.slots.remove(&index);
         let was = old.is_some();
         if let Some(old) = old {
-            self.by_due.remove(&(old.due, index));
+            self.by_due.remove(&DueEntry::key(old.due,index));
+            self.kinds[old.census_kind()] -= 1;
             self.queued.set(index, false);
         }
         was
@@ -1641,7 +1720,23 @@ impl TextureQueue {
     /// The slots due at `frame` (none unless `want`), and the queue's census
     /// for the frame line, in one walk of the queue: every pass walked it
     /// twice under its lock, some tens of thousands of slots.
-    fn due_and_census(&self, frame: u64, want: bool) -> (Due, [u64; 5]) {
+    fn due_and_census(&self, frame:u64, want:bool) -> (Due,[u64;5]) {
+        let mut due=Due::default();
+        let [_,waiting,partial]=self.kinds;
+        let mut c=[self.slots.len() as u64,0,waiting,partial,0];
+        for w in self.by_due.iter().take_while(|w|w.due<=frame) {
+            c[1]+=1;
+            let written=w.written(&self.slots);
+            c[4]=c[4].max(frame.saturating_sub(written));
+            if want {
+                due[usize::from(w.fresh())].push((written,w.slot,w.write));
+            }
+        }
+        (due,c)
+    }
+
+    #[cfg(test)]
+    fn full_scan(&self, frame: u64, want: bool) -> (Due, [u64; 5]) {
         let mut due = Due::default();
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0];
         for (&index, w) in &self.slots {
@@ -1717,19 +1812,27 @@ impl TextureQueue {
             slots,
             by_due,
             handed,
+            kinds,
             ..
         } = self;
         let Some(w) = slots.get_mut(&index).filter(|w| w.write == write) else {
             return false;
         };
         let was = w.due;
+        let old_kind=w.census_kind();
+        let old_fresh=w.looks==0 && w.mapped==0;
         edit(w);
+        let kind=w.census_kind();
+        if kind!=old_kind {
+            kinds[old_kind]-=1;
+            kinds[kind]+=1;
+        }
         if w.due != was {
-            by_due.remove(&(was, index));
-            by_due.insert((w.due, index));
-            if w.due < was {
-                handed.changed(index);
-            }
+            by_due.remove(&DueEntry::key(was,index));
+            by_due.insert(DueEntry::new(index,w));
+            if w.due < was { handed.changed(index); }
+        } else if old_fresh != (w.looks==0 && w.mapped==0) {
+            by_due.replace(DueEntry::new(index,w));
         }
         true
     }
@@ -1753,10 +1856,10 @@ impl TextureQueue {
             return None;
         }
         let come = (frame > handed.frame)
-            .then(|| by_due.range((handed.frame + 1, 0)..=(frame, u32::MAX)))
+            .then(|| by_due.range(DueEntry::key(handed.frame+1,0)..=DueEntry::key(frame,u32::MAX)))
             .into_iter()
             .flatten()
-            .map(|&(_, index)| index);
+            .map(|w| w.slot);
         // Of the slots looked at before (`looks`, `mapped`: their backoff
         // ran out) and the others, as `in_order` has them.
         let mut new: Vec<(bool, u64, u32)> = handed
@@ -8378,4 +8481,61 @@ mod tests {
             vec![2]
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn batch4_queue_covering_oracle() {
+    use std::{hint::black_box,time::Instant};
+    fn exact(q:&TextureQueue,frame:u64,max:usize) {
+        let (a,c)=q.full_scan(frame,true);
+        let (b,d)=q.due_and_census(frame,true);
+        assert_eq!(c,d);
+        assert_eq!(TextureQueue::in_order(a,max,frame),TextureQueue::in_order(b,max,frame));
+        assert_eq!(q.full_scan(frame,false),q.due_and_census(frame,false));
+    }
+    for (count,ready) in [(0u32,0u32),(64,8),(4096,4096),(27000,150),(27000,22000),(27000,0),(27000,27000)] {
+        let mut q=TextureQueue::default();
+        for n in 0..count {
+            q.written(n,1,if n<ready {2}else{500},false);
+            if n%7==0 {q.partly(n,u64::from(n)+1,if n<ready {2}else{500},512);}
+            if n%11==0 {q.later(n,u64::from(n)+1,1,1);}
+        }
+        for frame in [0,2,4,500,u64::MAX] {for max in [0,1,150,1024,32768] {exact(&q,frame,max);}}
+        let run=|baseline:bool| {
+            let start=Instant::now();
+            for frame in [2,3,4,5].into_iter().cycle().take(32) {
+                let (due,c)=if baseline {q.full_scan(frame,true)}else{q.due_and_census(frame,true)};
+                black_box((TextureQueue::in_order(due,1024,frame),c));
+            }
+            start.elapsed().as_nanos()
+        };
+        run(true);run(false);
+        for pair in 0..24 {
+            let (a,b)=if pair%2==0 {(run(true),run(false))}else{let b=run(false);(run(true),b)};
+            println!("BATCH4_QUEUE count={count} ready={ready} pair={pair} baseline_ns={a} candidate_ns={b}");
+        }
+        for n in (0..count).step_by(7) {
+            let old=q.slots[&n].write;
+            q.changed(n,10,11);
+            let write=q.slots[&n].write;
+            q.done(n,old);
+            assert_eq!(q.slots[&n].write,write);
+            q.hold(n,write);
+            if n%2==0 {q.room(12);}
+            q.defer_blank(n,write,12,1,2);
+            if n%3==0 {q.done(n,write);}
+        }
+        for frame in [0,2,12,13,500,u64::MAX] {exact(&q,frame,1024);}
+        // Exercise current main's cached handoff and newly due range.
+        let (due,census)=q.due_and_census(2,true);
+        q.handed.order=TextureQueue::in_order(due,1024,2);
+        q.handed.census=census;
+        q.handed.frame=2;q.handed.max=1024;q.handed.at_ms=1;
+        let _=q.hand_again(500,1024,2);
+    }
+    let mut q=TextureQueue::default();
+    q.written(9,u64::MAX-2,u64::MAX-1,false);
+    exact(&q,u64::MAX,1);
+    println!("BATCH4_QUEUE_ORACLE exact");
 }
