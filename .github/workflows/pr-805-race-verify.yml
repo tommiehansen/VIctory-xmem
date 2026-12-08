@@ -1,0 +1,35 @@
+name: Console patch race qualification
+on:
+  push:
+    branches: ['pr/fix-805-race-verify-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-loader --all-targets
+      - run: cargo check --locked -p victory-loader --all-targets --features diagnostics
+      - name: Exact concurrency and original loader tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-loader --lib console_insn::tests -- --nocapture --test-threads=1
+          cargo test --locked --release -p victory-loader --lib pr805_concurrent_wait_and_clwb_boundaries -- --nocapture --test-threads=1 2>&1 | tee concurrent.log
+          grep -q 'PR805_CONCURRENT exact' concurrent.log
+      - name: Paired actual handler CPU timing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-loader --lib pr805_ordinary_exception_pairs -- --nocapture --test-threads=1 2>&1 | tee pairs.log
+          test "$(grep -c 'PR805_PAIR kind=.*exact' pairs.log)" -eq 256
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pr805-evidence
+          path: |
+            concurrent.log
+            pairs.log
