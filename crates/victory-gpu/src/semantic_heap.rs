@@ -2118,6 +2118,18 @@ mod tests {
     #[test]
     #[ignore="requires isolated Windows write-watch journal; optimized build"]
     fn dr15_watched_dedup_timing(){
+        dr15_watch_timing_run(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore="independent dense A/A diagnostic; not a promotion gate"]
+    fn dr15_watched_dense_aa_diagnostic(){
+        dr15_watch_timing_run(true);
+    }
+
+    #[cfg(windows)]
+    fn dr15_watch_timing_run(aa:bool){
         use windows_sys::Win32::System::Memory::{VirtualAlloc,VirtualFree,MEM_RESERVE,MEM_COMMIT,MEM_RELEASE,PAGE_READWRITE};
         use std::sync::atomic::Ordering;
         assert!(std::is_x86_feature_detected!("avx2") && crate::safecopy::on());
@@ -2126,6 +2138,7 @@ mod tests {
         const ORDER:[bool;8]=[false,true,true,false,true,false,false,true];
         let mut qualified=true;
         for scenario in ["clean","sparse","dense","mixed"]{
+            if aa && scenario!="dense"{continue;}
             let mut timings=[0u128;8];
             for (block,enabled) in ORDER.into_iter().enumerate(){
                 let base=unsafe{VirtualAlloc(std::ptr::null(),N,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE)} as usize;
@@ -2140,10 +2153,13 @@ mod tests {
                 let first=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("native first capture")).unwrap();
                 assert!(g.publish_dedup(first));
                 assert!(g.last_sent.back().unwrap().watch_cut.is_some());
-                if !enabled{g.last_sent.back_mut().unwrap().watch_cut=None;}
+                let watch_enabled=enabled && !aa;
+                if !watch_enabled{g.last_sent.back_mut().unwrap().watch_cut=None;}
                 g.take(&proof).unwrap();
                 let before=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed);
                 let before_asks=crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed);
+                let mut warm_asks=0;
+                let mut warm_compared=0;
                 for frame in 0..24usize{
                     let value=(0x60+frame) as u8;
                     match scenario{
@@ -2157,6 +2173,10 @@ mod tests {
                             else{live[N/2+frame*4096+17]=value;},
                         _=>unreachable!(),
                     }
+                    if frame==8{
+                        warm_asks=crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed);
+                        warm_compared=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed);
+                    }
                     let started=std::time::Instant::now();
                     let captured=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("native capture")).unwrap();
                     let elapsed=started.elapsed().as_nanos();
@@ -2169,7 +2189,7 @@ mod tests {
                 }
                 let compared=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-before;
                 let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed)-before_asks;
-                if !enabled{
+                if !watch_enabled{
                     assert_eq!(compared,(24*N) as u64);assert_eq!(asks,0);
                 }else if scenario=="clean"{
                     assert_eq!(compared,0);assert_eq!(asks,24);
@@ -2182,6 +2202,13 @@ mod tests {
                     assert_eq!(compared,(12*(N/2+4096)) as u64);
                     assert_eq!(asks,24,"partial alternating changes must retain exact dirty-page selection");
                 }
+                let measured_asks=crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed)-warm_asks;
+                let measured_compared=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-warm_compared;
+                if scenario=="dense"{
+                    assert_eq!(measured_asks,0,"warmed dense route must not query the kernel");
+                    assert_eq!(measured_compared,(16*N) as u64);
+                }
+                println!("DR15_WATCH_TIMING_ROUTE aa={} scenario={scenario} block={block} label={} actual_watch={} measured_asks={measured_asks} measured_compared={measured_compared} exact=1",u8::from(aa),u8::from(enabled),u8::from(watch_enabled));
                 println!("DR15_WATCH_TIMING scenario={scenario} block={block} enabled={} frames=16 capture_ns={} compared={compared} asks={asks} exact=1",u8::from(enabled),timings[block]);
                 drop(g);
                 assert_ne!(unsafe{VirtualFree(base as *mut _,0,MEM_RELEASE)},0);
@@ -2193,7 +2220,7 @@ mod tests {
             qualified&=pass;
             println!("DR15_WATCH_TIMING_DECISION scenario={scenario} baseline_ns={} candidate_ns={} abba_pass={} baab_pass={} qualified={}",a+c,b+d,u8::from(b<=a),u8::from(d<=c),u8::from(pass));
         }
-        assert!(qualified,"watched snapshot acceleration has a regression or inconclusive timing");
+        if !aa{assert!(qualified,"watched snapshot acceleration has a regression or inconclusive timing");}
     }
 
     #[cfg(windows)]
