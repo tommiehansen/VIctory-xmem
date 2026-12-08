@@ -4,6 +4,6 @@
   "candidate": "f3fd5fc9c6cb978b354f216d01b201edf7649f4e",
   "production": "19d5c4c2ffcfe441466f0948150017ab7c8d13da",
   "inputs": {
-    "job/windows.ps1": "ca8c52b2a7cd871f80b5aeca6d9f6330db302537"
+    "job/windows.ps1": "d4b922d74c3ee5053539588b1c4630968463381b"
   }
 }

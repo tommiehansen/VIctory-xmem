@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
+Write-Host "HWRT_WINDOWS_BUILD_ROOT=$env:RUNNER_TEMP\hwrt-dxr-source; RUSTC_WRAPPER=$env:RUSTC_WRAPPER"
 $root = Join-Path $env:RUNNER_TEMP 'hwrt-dxr-source'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
