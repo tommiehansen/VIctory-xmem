@@ -861,23 +861,14 @@ impl Lanes {
     /// lane with the oldest submitted batch), if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        // A lane's first read is of its oldest batch, whose reads all lie
-        // between that batch's submit and the next ([`Lanes::submit`]), so
-        // the first reads' numbers order the lanes' oldest batches.
+        // Class time and class number dominate the lane's ordering key.
+        // Select both in one scan under the scheduler lock.
         let oldest = self.oldest;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| {
-                let first = l.reads.front()?.0;
-                Some(if oldest {
-                    (first, 0, id)
-                } else {
-                    (l.clock, first, id)
-                })
-            })
-            .min()?;
+        let (_, class, _, _, id) = self.lanes.iter().filter_map(|(&id, l)| {
+            let first = l.reads.front()?.0;
+            let (primary, secondary) = if oldest { (first, 0) } else { (l.clock, first) };
+            Some((self.clock[l.class], l.class, primary, secondary, id))
+        }).min()?;
         let lane = self.lanes.get_mut(&id)?;
         let staging = {
             let (_, read) = lane.reads.front()?;
