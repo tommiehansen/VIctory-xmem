@@ -2360,7 +2360,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// Exact, immutable descriptor pair; the original Twin owner holds this
 /// through the same list/flight lifetime as its staging buffer.
 pub(crate) struct StencilDirect {
-    depth: std::sync::Arc<crate::resource::HostTexture>,
+    depth: std::sync::Weak<crate::resource::HostTexture>,
     heap: ID3D12DescriptorHeap,
     width: u32,
     height: u32,
@@ -2430,14 +2430,14 @@ impl StencilDirect {
                     Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, PlaneSlice: 1, ..Default::default() },
                 },
             }), first);
-            host.device.CreateUnorderedAccessView(&twin.colour.texture, None, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            host.device.CreateUnorderedAccessView(&twin.colour.texture, None::<&ID3D12Resource>, Some(&D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R8_UINT,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Texture2D: D3D12_TEX2D_UAV::default(),
                 },
             }), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: first.ptr + step as usize });
-            Some(Self { depth: depth.clone(), heap, width: src.Width as u32, height: src.Height })
+            Some(Self { depth: std::sync::Arc::downgrade(depth), heap, width: src.Width as u32, height: src.Height })
         }
     }
 
@@ -6297,7 +6297,7 @@ impl HostList {
             let (depth, twin, colour) = &syncs[0];
             if *colour && twin.through.is_some() {
                 twin.stencil_direct.get_or_init(|| StencilDirect::make(host, depth, twin))
-                    .as_ref().filter(|pass| std::sync::Arc::ptr_eq(&pass.depth, depth))
+                    .as_ref().filter(|pass| pass.depth.as_ptr() == std::sync::Arc::as_ptr(depth))
             } else { None }
         } else { None };
         let (before_uav, after_uav) = if direct.is_some() {
