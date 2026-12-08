@@ -4,7 +4,7 @@ Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10
 
 | PR | Scope | Historical head | NEW qualification | Status |
 |---|---|---|---|---|
-| [#720](https://github.com/lobomfz/VIctory-xmem/pull/720) | Dead twin copy elimination before full depth clears | `2e342648365f4098a78b99f731f7adf3a33ae740` | Check current Depth Twin work/General owner first; ordinary raster only, exact full/partial clear, prior readers and same-list producer, physical transfer and fallback. | CI 47999786288 — fallback repair |
+| [#720](https://github.com/lobomfz/VIctory-xmem/pull/720) | Dead twin copy elimination before full depth clears | `2e342648365f4098a78b99f731f7adf3a33ae740` | Check current Depth Twin work/General owner first; ordinary raster only, exact full/partial clear, prior readers and same-list producer, physical transfer and fallback. | CI 48001276005 — specialized current-depth fast path |
 | [#729](https://github.com/lobomfz/VIctory-xmem/pull/729) | Idle depth twin publication scans | `7c986ab539a4c0338a83e8216e947bc46b0abc8e` | Check existing owner first; actual idle/single/multiwriter/reset publication; resolve historical +0.27% singleton cost. | CI 47999919516 — singleton repair + independent base |
 | [#774](https://github.com/lobomfz/VIctory-xmem/pull/774) | Immutable stencil copy footprints | `cd64a6e57db568a302d261de7b62e89ba6946333` | Check existing Depth Twin owner first; exact D24S8/D32 copies and ordinary/no-twin controls, CPU recording time, unchanged GPU behavior. | PASS — handed off to PR |
 | [#651](https://github.com/lobomfz/VIctory-xmem/pull/651) | Contiguous page-view registration | `62e9f08e59edda437335b8bb58d818ad7bae8218` | Audit only ordinary HLE mapping metadata, no HWRT or semantic-memory changes. Check whether current batched mapping subsumes it; exact alias/partial-unmap and native mapping lifecycle, paired CPU time. | ALREADY PRESENT — grouped mapping and batched views |
@@ -38,3 +38,7 @@ Current: 3/6 terminal (1 PASS handed off, 1 ALREADY PRESENT, 1 BLOCKED), 2 hoste
 
 ## Lead: next parallel screening batch
 [Dev batch 10](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH10.md); [Dev #2 batch 8](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dev2-dr16/DEV2-BATCH8.md). Earlier batches remain active as applicable. Preserve physical CI limit, ownership and gates.
+## Latest continuation
+- #720 CI47999786288/job147251838218 exact, technical success but strict REJECT: no read/no producer -51.541787%, read/no producer +1.484890% (A/A abs 2.215733%), no read/producer -27.683883%, read/producer -33.708599%. New source ceb8fb7f5b195545c07c2c3214f5b7a70127a995 const CLEAR specialization removes overwrite admission from ordinary twin use and returns directly for already-current depth clears, preserving earlier-reader needs, pending write and dirty epoch. Independent CI48001276005 active. Do not waive strict gate.
+- #729 CI47999919516 active. #716 hybrid CI47999725765 hosted Windows export succeeded, private admission waits for older requests; no physical results yet. No duplicate queue work.
+- Batch 10 [completed audit](DEV-BATCH10.md): #723/#585/#728 BLOCKED, #408 REJECT, #322/#568 tooling audits complete; Lead register notified. No new development or physical jobs. Batch 9 remains separately assigned.
