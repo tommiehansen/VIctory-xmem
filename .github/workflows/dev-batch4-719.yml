@@ -9,6 +9,7 @@ jobs:
     runs-on: windows-latest
     env:
       VICTORY_D3D12_WARP: '1'
+      VICTORY_PLACE_COMPUTE_COPY: '0'
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -39,3 +40,21 @@ jobs:
         with:
           name: batch4-719-evidence
           path: placed.log
+  current_route:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_PLACE_COMPUTE_COPY: '1'
+      RUST_BACKTRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib adjacent_placed_snapshot_submission -- --nocapture --test-threads=1 2>&1 | tee route.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch4-719-route
+          path: route.log
