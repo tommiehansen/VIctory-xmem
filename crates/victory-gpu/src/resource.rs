@@ -6726,6 +6726,38 @@ mod tests {
         assert_eq!(&system[..64],&[0x43;64]);
         unmap(object,0,empty.as_ptr().cast());
 
+        // Keep the original pointer open across an actual GPU writer.
+        // CPU data published before that writer, GPU data landed after its
+        // fence, and later CPU writes must coexist without another Map.
+        expected[..64].fill(0x43);
+        assert_eq!(map(object,0,read.as_ptr().cast(),&mut mapped),S_OK);
+        let live_writer=host.new_list().unwrap();
+        let target=events::declare_piece_writer(&live_writer,address+512,64).unwrap();
+        let (source,ptr)=host.upload_buffer(64).unwrap();
+        unsafe{ptr.write_bytes(0xd3,64);mapped.add(1024).write_bytes(0xc8,32);}
+        expected[512..576].fill(0xd3);
+        expected[1024..1056].fill(0xc8);
+        live_writer.keep(&source);
+        unsafe{live_writer.list.CopyBufferRegion(target.binding.buffer(),target.offset,&source,0,64);}
+        live_writer.close();
+        host.execute(&[&live_writer]);
+        assert_eq!(system,expected,"synchronous GPU write must land before the pointer is read");
+        let maps=events::test_piece_map_readbacks();
+        let mut nested_live=std::ptr::null_mut();
+        assert_eq!(map(object,0,empty.as_ptr().cast(),&mut nested_live),S_OK);
+        assert_eq!(nested_live,mapped);
+        assert_eq!(events::test_piece_map_readbacks(),maps);
+        unmap(object,0,empty.as_ptr().cast());
+        unsafe{ptr.write_bytes(0xe4,64);}
+        expected[512..576].fill(0xe4);
+        host.test_map_execute_late(&live_writer);
+        assert_eq!(system,expected,"sent-ahead GPU write must land before host completion");
+        unsafe{mapped.add(1200).write_bytes(0x6a,16);}
+        expected[1200..1216].fill(0x6a);
+        host.execute(&[&consumer]);verify(&expected);
+        unmap(object,0,empty.as_ptr().cast());
+        println!("DR15_PERSISTENT_MAP_BIDIRECTIONAL_EXACT synchronous=1 late=1 replay=1 cpu_after_gpu=1 nested=1");
+
         // Bottom-of-pipe values/query results must land even when the
         // destination's CPU copy was stale. Reuse the same native
         // placement and publish the exact bytes for its next consumer.
