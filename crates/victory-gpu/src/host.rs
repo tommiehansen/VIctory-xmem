@@ -4062,6 +4062,9 @@ pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
 mod stamps;
 #[cfg(feature = "diagnostics")]
+#[allow(dead_code)]
+mod mesh_stamps;
+#[cfg(feature = "diagnostics")]
 mod traffic;
 mod write_pages;
 #[cfg(feature = "diagnostics")]
