@@ -1555,7 +1555,13 @@ mod tests {
             println!("B10_DETILE_AA block={block} prep_ns={prep:?} total_ns={total:?} gpu_ns={gpu:?} oracle=exact physical={physical}");
         }
         let reused=REUSED.load(Ordering::Relaxed)-before;
-        assert_eq!(reused,if physical && reuse_allocations() {16} else {0});
+        // The idle pool charges both source and linear buffers, not just payload.
+        let linear_bytes = u64::from(fp.Footprint.RowPitch) * u64::from(rows);
+        let charge = staging_charge(layout.size, linear_bytes).expect("valid allocation charge");
+        let fits_idle = charge <= IDLE_LIMIT;
+        assert_eq!(reused, if physical && reuse_allocations() && fits_idle {16} else {0});
+        assert_eq!(IDLE.lock().unwrap().len(), if physical && reuse_allocations() && fits_idle {1} else {0});
+        println!("GPU_DETILE_IDLE_POLICY charge={charge} limit={IDLE_LIMIT} fits={fits_idle}");
         println!("GPU_DETILE_REUSE_SUMMARY enabled={} hits={reused} physical={physical}",reuse_allocations());
         let idle=std::mem::take(&mut *IDLE.lock().unwrap());
         drop(idle);
