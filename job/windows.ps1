@@ -73,7 +73,17 @@ for name in names:
   assert len(counts)==1 and sum(map(int,counts[0]))==1,(arm,name,p.returncode)
   passed=counts[0]==('1','0')
   assert (p.returncode==0)==passed,(arm,name,p.returncode)
-  errors=[line.strip() for line in p.stdout.splitlines() if 'assertion ' in line or 'panicked at' in line or line.strip().startswith(('left:','right:'))]
+  errors=[]
+  if not passed:
+   # retain panic payload, excluding only volatile thread ids and harness noise
+   lines=p.stdout.splitlines()
+   for i,line in enumerate(lines):
+    if 'panicked at ' not in line: continue
+    errors.append(re.sub(r"\(\d+\)(?= panicked at )","(<tid>)",line.strip()))
+    for payload in lines[i+1:]:
+     if not payload.strip() or payload.startswith(('note:','test result:','failures:','DEV2_')): break
+     errors.append(payload.strip())
+   assert errors,(arm,name,p.returncode)
   results[arm]=(passed,errors)
   if arm=='candidate':
    for line in p.stdout.splitlines():
