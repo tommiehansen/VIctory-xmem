@@ -4336,11 +4336,10 @@ impl<T: Clone> Ledger<T> {
     fn catch_up(&mut self, seq: u64) {
         self.at = seq;
         let n = self.frees.partition_point(|f| f.0 < seq);
+        if n == 0 { return; }
         // Apply due frees directly; their order is already established.
         for (_, spans) in self.frees.drain(..n) {
-            let mut blas = false;
-            self.map.invalidate(&spans, |_, p, _| blas |= p.blas);
-            if blas {
+            if self.map.invalidate_ledger(&spans, |p| p.blas) {
                 self.version += 1;
             }
         }
@@ -10886,6 +10885,38 @@ mod tests {
                     for ((sa, ra), (sb, rb)) in a.frees.iter().zip(&b.frees) {
                         assert_eq!((sa, ra.as_slice()), (sb, rb.as_slice()));
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_span_specialization_matches_original_bounds_and_layouts() {
+        for indexed in [false, true] {
+            for n in [64, 512] {
+                for spans in [
+                    freed::Spans::One((0, 0)),
+                    freed::Spans::One((u64::MAX, 1)),
+                    freed::Spans::One((0x10001, 0x10400)),
+                    freed::Spans::joined(vec![(0x10000, 0x10400), (0x11000, 0x11800)]),
+                    freed::Spans::One((u64::MAX - 256, u64::MAX)),
+                ] {
+                    let mut a = AddressMap::new(indexed);
+                    let mut b = AddressMap::new(indexed);
+                    for i in 0..n {
+                        let key = 0x10000 + i * 256;
+                        a.insert(key, i % 2 == 0);
+                        b.insert(key, i % 2 == 0);
+                    }
+                    a.insert(u64::MAX - 1, true);
+                    b.insert(u64::MAX - 1, true);
+                    a.insert(u64::MAX, true);
+                    b.insert(u64::MAX, true);
+                    let mut removed = false;
+                    a.invalidate(&spans, |_, v, _| removed |= *v);
+                    assert_eq!(removed, b.invalidate_ledger(&spans, |v| *v));
+                    assert_eq!(a.len(), b.len());
+                    assert!(a.iter().all(|(k,v)| b.get(k) == Some(v)));
                 }
             }
         }
