@@ -1,0 +1,45 @@
+name: DR XV exact replay phase closure
+on:
+  push:
+    branches:
+      - 'dev/dr15-replay-phase-closure-20261208'
+permissions:
+  contents: read
+jobs:
+  phases:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [0, 1]
+    env:
+      VICTORY_D3D12_WARP: '1'
+      DR15_REPLAY_PHASES: '1'
+      DR15_REPLAY_FRAMES: '1024'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Exact production replay and matched A/A phase controls
+        shell: pwsh
+        run: |
+          $runner = ${{ matrix.runner }}
+          $orders = @('baseline','semantic','semantic','baseline','semantic','baseline','baseline','semantic')
+          if ($runner -eq 1) { [array]::Reverse($orders) }
+          foreach ($kind in @('ab','aa')) {
+            New-Item -ItemType Directory -Force "phase-$kind" | Out-Null
+            for ($i=0; $i -lt $orders.Length; $i++) {
+              $env:DR15_REPLAY_MODE = if ($kind -eq 'aa') {'baseline'} else {$orders[$i]}
+              $log = "phase-$kind/dr15-replay-$i.log"
+              cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib dr15_submission_replay_exact -- --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if (@(Select-String -Path $log -Pattern 'DR15_PHASE_SAMPLE mode=').Count -ne 1024) { exit 1 }
+              if (@(Select-String -Path $log -Pattern 'DR15_SAMPLE mode=').Count -ne 1024) { exit 1 }
+              if (-not (Select-String -Path $log -Pattern "DR15_REPLAY_EXACT mode=$($env:DR15_REPLAY_MODE) frames=1024 warmup=16 bytes=1048576" -Quiet)) { exit 1 }
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dr15-exact-phase-${{ matrix.runner }}
+          path: phase-*/**
+          if-no-files-found: error
