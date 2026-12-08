@@ -1,0 +1,23 @@
+name: Dev batch7 borrowed descriptor intern
+on:
+  push:
+    branches: ['dev/batch7-730-intern-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p victory-gpu --all-targets
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+          cargo test --locked --release -p victory-gpu --lib dr17_borrow_view_lifecycle -- --nocapture --test-threads=1 2>&1 | tee descriptor.log
+          test "$(grep -c 'DR17_VIEW case=' descriptor.log)" = 128
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: descriptor-evidence
+          path: descriptor.log
