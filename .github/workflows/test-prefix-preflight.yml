@@ -1,0 +1,28 @@
+name: Wine prefix 32-bit library preflight
+on:
+  push:
+    branches: ['ci/515-prefix-lib32-20261208']
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 3
+      - name: Verify actual setup functions on isolated runtime layouts
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          git show f31bd1a5dbca386a3a3bb755f040b56abc4d49ac:setup.sh > evidence/base.sh
+          git show 8a0438f8f52b5a59af0a842aa007f3c099d913f3:setup.sh > evidence/candidate.sh
+          bash tools/test-prefix-preflight.sh evidence/base.sh evidence/candidate.sh | tee evidence/results.txt
+          grep -Fx PREFIX_PREFLIGHT_PASS evidence/results.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: prefix-preflight
+          path: evidence/
