@@ -652,6 +652,18 @@ fn dr15_heap_dedup_warp_exact(){
     // in an additional arm. The original untracked fixture is unchanged.
     let watched=std::env::var("DR15_WATCHED_HEAP").as_deref()==Ok("1");
     let profile=std::env::var("DR15_DEDUP_PROFILE").as_deref()==Ok("1");
+    let cpu_history=std::env::var("DR15_CPU_HISTORY").as_deref()==Ok("1");
+    let phase_profile=std::env::var("DR15_HEAP_PHASE_PROFILE").as_deref()==Ok("1");
+    let execute_ns=std::cell::Cell::new(0u128);
+    let readback_ns=std::cell::Cell::new(0u128);
+    let report_phases=|scenario:&str|{
+        let execute=execute_ns.replace(0);
+        let readback=readback_ns.replace(0);
+        if phase_profile{
+            println!("DR15_HEAP_PHASE enabled={} cpu_history={} watched={} scenario={scenario} execute_ns={execute} readback_ns={readback}",
+                u8::from(enabled),u8::from(cpu_history),u8::from(watched));
+        }
+    };
     events::dedup_profile::ON.store(profile,std::sync::atomic::Ordering::Relaxed);
     let report_profile=|scenario:&str|{
         let (ns,count)=events::dedup_profile::take();
@@ -677,7 +689,11 @@ fn dr15_heap_dedup_warp_exact(){
         list.mark_semantic_use();
         list.keep(&replica.shadow.buffer);list.keep(&back);
         unsafe{list.list.CopyBufferRegion(&back,0,&replica.shadow.buffer,0,N as u64);}
-        list.close();host.execute(&[&list]);
+        list.close();
+        let began=phase_profile.then(std::time::Instant::now);
+        host.execute(&[&list]);
+        if let Some(began)=began{execute_ns.set(execute_ns.get()+began.elapsed().as_nanos());}
+        let began=phase_profile.then(std::time::Instant::now);
         let upload=crate::shadow::card_stats()[0];
         unsafe{
             let mut data=std::ptr::null_mut();
@@ -685,11 +701,13 @@ fn dr15_heap_dedup_warp_exact(){
             assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),N),expected);
             back.Unmap(0,None);
         }
+        if let Some(began)=began{readback_ns.set(readback_ns.get()+began.elapsed().as_nanos());}
         list.reset();upload
     };
     assert_eq!(consume(&expected),N as u64);
     for chunk in 0..3{events::graphics_written(base+chunk*CHUNK,CHUNK,0);}
     assert_eq!(consume(&expected),N as u64);
+    execute_ns.set(0);readback_ns.set(0);
     crate::safecopy::FUSED_EVENT_BYTES.store(0,std::sync::atomic::Ordering::Relaxed);
     crate::semantic_heap::DEFERRED_COMPARE_BYTES.store(0,std::sync::atomic::Ordering::Relaxed);
     let asks_before=crate::watch::SEMANTIC_EVENT_ASKS.load(std::sync::atomic::Ordering::Relaxed);
@@ -712,6 +730,7 @@ fn dr15_heap_dedup_warp_exact(){
         uploaded+=bytes;
     }
     report_profile("sparse");
+    report_phases("sparse");
     let fused=crate::safecopy::FUSED_EVENT_BYTES.swap(0,std::sync::atomic::Ordering::Relaxed);
     let deferred=crate::semantic_heap::DEFERRED_COMPARE_BYTES.swap(0,std::sync::atomic::Ordering::Relaxed);
     if watched{
@@ -754,6 +773,7 @@ fn dr15_heap_dedup_warp_exact(){
     // Measure both high-density and changing-density announcements through
     // the real callback. Keep the original sparse benchmark above intact.
     let _=events::dedup_profile::take();
+    execute_ns.set(0);readback_ns.set(0);
     let staged_before=send::STAGED_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let inplace_before=crate::safecopy::INPLACE_EVENT_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let deferred_before=crate::semantic_heap::DEFERRED_COMPARE_BYTES.load(std::sync::atomic::Ordering::Relaxed);
@@ -782,6 +802,7 @@ fn dr15_heap_dedup_warp_exact(){
         uploaded+=bytes;
     }
     report_profile("dense");
+    report_phases("dense");
     if enabled{
         // Ordered dense updates must use the existing reserved staging
         // arena, rather than silently exercise only the CPU fallback.
@@ -854,13 +875,18 @@ fn dr15_heap_dedup_warp_exact(){
         }
     });
     report_profile("concurrent");
+    report_phases("concurrent");
     println!("DR15_HEAP_DEDUP_WORKLOAD_EXACT scenario=concurrent enabled={} frames=16 announced={} uploaded={uploaded} announce_ns={announce} wall_ns={wall}",
         u8::from(enabled),16*N);
     if enabled{
         // Check the actual host's WRITE_BACK support and GPU lease
         // after all measured intervals, not a synthetic capability flag.
         let supported=crate::semantic_heap::cached_snapshot_lease_warp_exact();
-        if supported{
+        if cpu_history{
+            assert_eq!(mapped_dense,0,"CPU-only history must not publish cached GPU snapshots");
+            assert_eq!(deferred,0,"CPU-only history must compare at producer cut");
+            println!("DR15_CPU_HISTORY_EXACT bytes={}",if watched{12*N}else{16*N});
+        }else if supported{
             assert!(mapped_dense>0,"supported cached backing must activate in the measured dense callback");
             if !watched{assert!(deferred>0,"supported mapped untracked path must activate deferred comparison");}
         }
