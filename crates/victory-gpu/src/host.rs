@@ -11502,6 +11502,14 @@ fn dr15_independent_upstream_exact(){
         let gpu_interval_us=SUBMISSION_US[1].swap(0,Ordering::Relaxed);
         let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
         let [bytes,runs,_,_]=crate::shadow::card_stats();
+        if frame>=WARM && std::env::var("DR15_VERIFY_DEFAULT_OFF").as_deref()==Ok("1") {
+            match kind {
+                0 => assert_eq!((raw_bytes,raw_runs,scatter_words),(0,0,0)),
+                1 => assert_eq!((raw_bytes,raw_runs,scatter_words),(0,0,16)),
+                2 => assert_eq!((raw_bytes,raw_runs,scatter_words),(dense as u64,1,0)),
+                _ => assert_eq!((raw_bytes,raw_runs,scatter_words),(0,0,256)),
+            }
+        }
         unsafe{
             assert!(host.device.GetDeviceRemovedReason().is_ok());
             let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
@@ -11684,7 +11692,16 @@ fn dr15_bounded_staging_flight_exact() {
             expected[at..at+len].fill(value);
             unsafe{std::ptr::write_bytes((base+at) as *mut u8,value,len);}
         }
+        for v in &send::STATS { v.store(0,std::sync::atomic::Ordering::Relaxed); }
         read(&expected,i%2==0);
+        let [raw_bytes,raw_runs,scatter_words,_]=send::STATS.each_ref().map(|v|v.swap(0,std::sync::atomic::Ordering::Relaxed));
+        match i {
+            0 => assert_eq!((raw_bytes,raw_runs,scatter_words),(64,1,0)),
+            1 => assert_eq!((raw_bytes,raw_runs,scatter_words),(0,0,32)),
+            2 => assert_eq!((raw_bytes,raw_runs,scatter_words),(524288,1,0)),
+            3 => assert_eq!((raw_bytes,raw_runs,scatter_words),(512,1,16)),
+            _ => {}
+        }
     }
     println!("DR15_BOUNDED_FLIGHT_EXACT sync=1 async=1 oversized=1 mixed=1 unaligned=1");
 }

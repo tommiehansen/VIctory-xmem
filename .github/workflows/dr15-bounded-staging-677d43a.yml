@@ -5,7 +5,7 @@ on:
       - 'dev/dr15-bounded-canonical-staging-677d43a-20261208'
 concurrency:
   group: sgm-bounded-canonical-staging-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 permissions:
   contents: read
   actions: read
@@ -109,6 +109,13 @@ jobs:
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'dr15-binaries'
+          Remove-Item Env:VICTORY_SGM_BOUNDED_STAGING -ErrorAction SilentlyContinue
+          $env:DR15_REPLAY_MODE = 'baseline'
+          $env:DR15_VERIFY_DEFAULT_OFF = '1'
+          & "$out/1.exe" host::dr15_independent_upstream_exact --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath dr15-default-off.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path dr15-default-off.log -Pattern 'DR15_REPLAY_EXACT mode=baseline frames=1024 warmup=16 bytes=1048576' -Quiet)) { exit 1 }
+          Remove-Item Env:DR15_VERIFY_DEFAULT_OFF
           $env:VICTORY_SGM_BOUNDED_STAGING = '1'
           & "$out/1.exe" host::send::dr15_bounded_layout_exact --exact --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -159,4 +166,5 @@ jobs:
             dr15-replay-assessment.md
             dr15-aa-control.md
             dr15-bounded-flight.log
+            dr15-default-off.log
             windows-output/compiler-cache-report.json

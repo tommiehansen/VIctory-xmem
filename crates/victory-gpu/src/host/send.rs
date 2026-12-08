@@ -401,11 +401,12 @@ fn take_bounded(
                 0, 0, words as u64)
         }
     };
+    let copies = vec![copy];
     STATS[0].fetch_add(raw_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(raw_runs, Ordering::Relaxed);
     STATS[2].fetch_add(words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    Some(Own { memory, copies: vec![copy] })
+    Some(Own { memory, copies })
 }
 
 #[cfg(test)]
