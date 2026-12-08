@@ -44,7 +44,7 @@ test='''
                     root_cbvs:Vec::new(),root_srvs:Vec::new(),root_uavs:Vec::new(),
                     root_indexed_views:Vec::new(),half_views:Vec::new(),
                 },
-                threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
+                ray_queries:Default::default(),threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
                 stores:false,writes_uav:false,stores_by_address:false,
             })),quad:std::sync::OnceLock::new(),
             COVERAGE_INIT

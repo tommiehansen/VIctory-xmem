@@ -6,7 +6,7 @@ mkdir -p "$out"
 fixture="$(cygpath -u "$GITHUB_WORKSPACE")/job"
 export VICTORY_D3D12_WARP=1 VICTORY_WARP=1
 for arm in base candidate; do
-  if [[ "$arm" == base ]]; then pin=12b7860fdc93180db8d6e084815f3744bb2b7e57; else pin=90b4e483a64cd683b3fd75444a6688d912113d6a; fi
+  if [[ "$arm" == base ]]; then pin=cad7816b3b59a0384f4d52e27651b2ad04e09a7a; else pin=0ef551b24e1a413edb9437ce14f26f1712b71fe9; fi
   git init -q "$RUNNER_TEMP/whole-controls-$arm"
   cd "$RUNNER_TEMP/whole-controls-$arm"
   git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$pin"
