@@ -37,7 +37,7 @@ def run(arm):
     assert len(rows)==4 and all(len(v)==8 for v in rows.values())
     return {k:st.median(v) for k,v in rows.items()}
 gates={};aa={}
-for block in range(16):
+for block in range(32):
     rows={}
     for arm in (['base','candidate','candidate','base'] if block%2==0 else ['candidate','base','base','candidate']):rows.setdefault(arm,[]).append(run(arm))
     for k in rows['base'][0]:

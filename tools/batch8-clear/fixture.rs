@@ -54,19 +54,25 @@
                     unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None); }
                     list.twins_written();
                 }
-                let started = std::time::Instant::now();
                 let copies = TWINS[2].load(Relaxed);
+                let started = std::time::Instant::now();
                 ARM_CLEAR
+                let admission_ns = started.elapsed().as_nanos();
                 let needs = earlier_read || (!candidate && !producer);
                 let recorded = TWINS[2].load(Relaxed) - copies;
                 assert_eq!(recorded, u64::from(producer && !candidate));
                 assert_eq!(list.test_twin_clear_state(), vec![([needs, producer], [Some(false), Some(true)])]);
+                // Time real recording and submission, not the test-only state oracle above.
+                let started = std::time::Instant::now();
                 list.settle(&copy, 0x10);
                 unsafe { list.list.ClearDepthStencilView(host.dsv(texture, Some(&view)),
                     D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None) };
                 list.close();
+                let record_ns = started.elapsed().as_nanos();
+                let started = std::time::Instant::now();
                 host.execute(&[&list]);
-                let elapsed = started.elapsed().as_nanos();
+                let submit_ns = started.elapsed().as_nanos();
+                let elapsed = admission_ns + record_ns + submit_ns;
                 assert_eq!(twin.behind.load(std::sync::atomic::Ordering::Relaxed), 2);
 
                 // Next recording consumes the new contents of the twin.
@@ -100,6 +106,7 @@
                     for row in 0..512 { assert_eq!(&bytes[row*1024..row*1024+1024], &[255; 1024]); }
                     rb.Unmap(0, None);
                 }
+                println!("BATCH8_CLEAR_PHASE pair={pair} candidate={candidate} prior_read={earlier_read} producer={producer} admission_ns={admission_ns} record_ns={record_ns} submit_ns={submit_ns}");
                 println!("BATCH8_CLEAR pair={pair} candidate={candidate} prior_read={earlier_read} producer={producer} ns={elapsed} exact_texels=262144");
                 // Partial, invalid and missing DSV cases must retain the old read need.
                 for (flags, z, rects, v) in [(1, 0.5, 1, Some(&view)), (2, 0.5, 0, Some(&view)), (1, f32::NAN, 0, Some(&view)), (1, 0.5, 0, None)] {
