@@ -1202,7 +1202,51 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// buffer. (They were taken as 1 MiB: 1,452 of the 2,021 mesh vertex streams of
 /// a cutscene frame reach further, and what lay past the first megabyte was
 /// never brought up to date - meshes without bodies, exploded triangles.
+fn native_root_cbv(list:&HostList,address:u64,len:usize)->Option<ID3D12Resource>{
+    let buffer=list.place_source(address as usize,len.min(64<<10))?;
+    unsafe{list.list.ResourceBarrier(&[crate::host::transition(&buffer,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)]);}
+    Some(buffer)
+}
+
+enum IndirectInput{
+    Native(crate::semantic_pieces::native::View),
+    Ordinary(std::sync::Arc<crate::shadow::Shadow>,u64),
+}
+impl IndirectInput{
+    fn buffer(&self)->&ID3D12Resource{
+        match self{Self::Native(v)=>v.binding.buffer(),Self::Ordinary(s,_)=>&s.buffer}
+    }
+    fn offset(&self)->u64{
+        match self{Self::Native(v)=>v.offset,Self::Ordinary(s,at)=>s.offset(*at)}
+    }
+    fn args(&self)->(&ID3D12Resource,u64){(self.buffer(),self.offset())}
+}
+fn indirect_input(list:&HostList,address:u64,bytes:u64)->Option<IndirectInput>{
+    if crate::semantic_observer::piece_overlaps(address,usize::try_from(bytes).ok()?){
+        let view=crate::semantic_observer::piece_view(address,usize::try_from(bytes).ok()?)?;
+        view.binding.retain(list);
+        Some(IndirectInput::Native(view))
+    }else{
+        let shadow=crate::shadow::find(address,bytes)?;
+        if shadow.left(address)<bytes{return None;}
+        shadow.refresh(list,address,bytes);
+        Some(IndirectInput::Ordinary(shadow,address))
+    }
+}
+
 fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
+    if crate::semantic_observer::piece_overlaps(address,1){
+        let view=crate::semantic_observer::piece_tail(address)?;
+        // Unaligned root CBVs must be rebased on the GPU, not copied
+        // from the potentially stale or revoked system generation.
+        if !srv && !view.gpu.is_multiple_of(256) {
+            let buffer=native_root_cbv(list,address,view.len)?;
+            return Some(unsafe{buffer.GetGPUVirtualAddress()});
+        }
+        view.binding.retain(list);
+        return Some(view.gpu);
+    }
     let shadow = crate::shadow::find(address, 1)?;
     let len = if srv {
         shadow.left(address)
@@ -1927,11 +1971,13 @@ impl State {
             // (`root_uav`, `root_srv_table`).
             // shortcut: found again here, not taken from the list's slot.
             return match self.roots_ref(compute).get(usize::from(slot)) {
-                Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    ((s.gpu(address) - base) & 15) as u32
-                }),
+                Some(&Root::View(address)) => {
+                    if let Some(view)=crate::semantic_observer::piece_tail(address){(view.offset&15) as u32}
+                    else{crate::shadow::find(address,1).map_or(0,|s|{
+                        let base=unsafe{s.buffer.GetGPUVirtualAddress()};
+                        ((s.gpu(address)-base)&15) as u32
+                    })}
+                },
                 _ => 0,
             };
         }
@@ -2196,6 +2242,13 @@ impl State {
                 if v.address == 0 || v.size == 0 {
                     continue;
                 }
+                if crate::semantic_observer::piece_overlaps(v.address,v.size as usize){
+                    let Some(native)=crate::semantic_observer::piece_view(v.address,v.size as usize) else{return false;};
+                    native.binding.retain(list);
+                    *view=D3D12_VERTEX_BUFFER_VIEW{BufferLocation:native.gpu,SizeInBytes:v.size,StrideInBytes:v.stride};
+                    direct=false;
+                    continue;
+                }
                 if !crate::um::cpu_ask(v.address, u64::from(v.size), "vertex buffer")
                     && let Some(gpu) = crate::um::gpu_at(v.address, u64::from(v.size))
                 {
@@ -2229,7 +2282,11 @@ impl State {
         }
         if indexed && !(self.index_set == Some(self.index_stamp)) {
             let v = self.index;
-            let direct = if !crate::um::cpu_ask(v.address, u64::from(v.size), "index buffer") {
+            let native=crate::semantic_observer::piece_overlaps(v.address,(v.size as usize).max(1));
+            let direct = if native {
+                let Some(view)=crate::semantic_observer::piece_view(v.address,v.size as usize) else{return false;};
+                view.binding.retain(list);Some(view.gpu)
+            }else if !crate::um::cpu_ask(v.address, u64::from(v.size), "index buffer") {
                 crate::um::gpu_at(v.address, u64::from(v.size))
             } else {
                 None
@@ -2256,7 +2313,7 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.index_set = direct.is_some().then_some(self.index_stamp);
+            self.index_set = (direct.is_some() && !native).then_some(self.index_stamp);
         }
         const RENDER_TARGET: u32 = 0x4;
         // A view that writes neither plane keeps the texture readable:
@@ -2606,6 +2663,7 @@ impl State {
                         continue;
                     }
                     let Some(mut gpu) = root_view(list, address, srv) else {
+                        if crate::semantic_observer::piece_overlaps(address,1){return false;}
                         continue;
                     };
                     if biased {
@@ -2744,6 +2802,13 @@ impl State {
             else {
                 continue;
             };
+            if crate::semantic_observer::piece_overlaps(address,1){
+                let view=crate::semantic_observer::piece_tail(address).expect("live native root UAV");
+                let written=crate::semantic_observer::declare_piece_writer(list,address,view.len)
+                    .expect("exact native root write");
+                written.binding.retain(list);
+                continue;
+            }
             crate::um::cpu_pointer(address, 1, "writable root address");
             if let Some(shadow) = crate::shadow::find(address, 1) {
                 if builder && shadow.in_place() && shadow.is_window() {
@@ -3227,6 +3292,7 @@ impl State {
                 );
             }
             TESTED_DEPTH.set((tested.0, false));
+            c.host.retain_piece(slot,list);
             table_readable(list, kind, &view, group.slot, k * 8);
             let depth = TESTED_DEPTH.get().1;
             read_depth |= depth;
@@ -3364,6 +3430,31 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
+        if let Some(a)=address.filter(|&a|crate::semantic_observer::piece_overlaps(a,1)){
+            let Some(view)=crate::semantic_observer::piece_tail(a)else{return false;};
+            let bias=view.offset&15;
+            let offset=view.offset-bias;
+            let len=view.len as u64+bias;
+            if view.read_only || !offset.is_multiple_of(crate::descriptor::host::RAW_ALIGN) || len<4{return false;}
+            let index=match self.root_uav_slots.get(&key){
+                Some((index,_))=>*index,
+                None=>{
+                    let Some(index)=host.dynamic(1)else{return false;};
+                    self.dynamic.push((key.0,index,1));
+                    self.root_uav_slots.insert(key,(index,None));
+                    host.raw_uav_at(index,view.binding.buffer(),offset,len);
+                    index
+                }
+            };
+            let view=if writes{
+                let Some(written)=crate::semantic_observer::declare_piece_writer(list,a,view.len)else{return false;};
+                written
+            }else{view};
+            view.binding.retain(list);
+            let handle=host.gpu_handle(index);
+            unsafe{if compute{list.list.SetComputeRootDescriptorTable(param,handle);}else{list.list.SetGraphicsRootDescriptorTable(param,handle);}}
+            return true;
+        }
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -3458,6 +3549,27 @@ impl State {
             std::ptr::from_ref(heap) as usize,
             address.unwrap_or(0) | u64::from(biased) << 63,
         );
+        if let Some(a)=address.filter(|&a|crate::semantic_observer::piece_overlaps(a,1)){
+            let Some(view)=crate::semantic_observer::piece_tail(a) else{return false;};
+            let bias=if biased{view.offset&15}else{0};
+            let offset=view.offset-bias;
+            let len=view.len as u64+bias;
+            if !offset.is_multiple_of(crate::descriptor::host::RAW_ALIGN) || len<4{return false;}
+            view.binding.retain(list);
+            let index=match self.root_srv_slots.get(&key){
+                Some((index,_))=>*index,
+                None=>{
+                    let Some(index)=host.dynamic(1)else{return false;};
+                    self.dynamic.push((key.0,index,1));
+                    self.root_srv_slots.insert(key,(index,None));
+                    host.raw_at(index,view.binding.buffer(),offset,len);
+                    index
+                }
+            };
+            let handle=host.gpu_handle(index);
+            unsafe{if compute{list.list.SetComputeRootDescriptorTable(param,handle);}else{list.list.SetGraphicsRootDescriptorTable(param,handle);}}
+            return true;
+        }
         let (index, shadow) = match self.root_srv_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -4575,7 +4687,7 @@ impl State {
             // uses it, and its slots then: `descriptor::make_waiting`).
             if let Some(View::Shader(object, _)) =
                 heap.handle(index).and_then(crate::descriptor::view)
-                && crate::resource::buffer_bytes(object as This).is_none()
+                && !crate::resource::is_buffer_resource(object as This)
                 && !crate::resource::title_fills(object as This)
             {
                 host.texture_slot_done(index, write, None);
@@ -6064,6 +6176,7 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
+            host.retain_piece(index,list);
             table_readable(list, u.kind, &view, u.slot, u.table_offset_dwords);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
@@ -6674,6 +6787,31 @@ impl State {
             self.quad_pipeline(p)
         };
         let len = u64::from(stride) * u64::from(max.max(1));
+        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
+            .then(|| host_signature(kind, stride))
+            .flatten()
+        else {
+            why("no host signature");
+            return false;
+        };
+        let native_args=crate::semantic_observer::piece_overlaps(arguments,usize::try_from(len).unwrap_or(usize::MAX));
+        let native_count=count.is_some_and(|at|crate::semantic_observer::piece_overlaps(at,4));
+        let native=native_args || native_count;
+        let (bounded,at,step,clamped,execution_count)=if native{
+            // Do not join or retain a window across a native placement.
+            list.list.settle();
+            *list.indirect_run()=None;
+            self.window=None;
+            self.batch=None;
+            let Some(args)=indirect_input(list,arguments,len)else{return false;};
+            let counter=match count{Some(address)=>match indirect_input(list,address,4){Some(v)=>Some(v),None=>return false},None=>None};
+            let Some(bounded)=crate::indirect::bound(list,args.args(),
+                counter.as_ref().map(IndirectInput::args),(kind,stride,max))else{return false;};
+            self.host_pipeline=0;
+            self.host_roots[1]=0;
+            self.sent.begin(true);
+            (bounded,0,stride,true,counter)
+        }else{
         let Some(args) = crate::shadow::find(arguments, len) else {
             why("arguments outside title buffers");
             return false;
@@ -6687,13 +6825,6 @@ impl State {
                 }
             },
             None => None,
-        };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
-            why("no host signature");
-            return false;
         };
         // Renderer port 1: arguments (or their count) in the title's memory
         // read in place: clamped alone, right before
@@ -6853,6 +6984,8 @@ impl State {
                 (bounded, 0, step, true)
             }
         };
+            (bounded,at,step,clamped,counter.map(|(s,at)|IndirectInput::Ordinary(s,at)))
+        };
         // Joined to the run before it, or weighed for the frame line
         // (`crate::indirect::merge`).
         use crate::indirect::merge;
@@ -6865,7 +6998,7 @@ impl State {
             // Kept alone: what our own passes follow at once (a dispatch's
             // stand-ins and plane writes, a draw's light probe), and
             // structure builders.
-            alone: kind == DISPATCH
+            alone: native || kind == DISPATCH
                 || crate::pipeline::is_builder(self.pipeline as This)
                 || p.stages.iter().any(|s| s.shader.probe.is_some()),
             clamped,
@@ -6933,7 +7066,7 @@ impl State {
                     (kind, stride, max),
                     (arguments, count),
                     (&signature, &bounded, at),
-                    counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at))),
+                    execution_count.as_ref().map(IndirectInput::args),
                 );
                 let mut run = list.indirect_run();
                 match run.as_mut() {
@@ -6955,7 +7088,7 @@ impl State {
             self.follow(list, true, "after");
             self.after_dispatch(list, p);
         } else {
-            if counter.is_some() {
+            if execution_count.is_some() {
                 // Count-buffer ExecuteIndirect may launch driver compute work.
                 list.ran(crate::waits::COMPUTE);
             }
@@ -7159,6 +7292,19 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_deref().unwrap_or(view);
+    if crate::semantic_observer::pieces_open(){
+        if let Some((address,len))=crate::descriptor::host::buffer_range(view){
+            let len=usize::try_from(len).unwrap_or(usize::MAX);
+            if crate::semantic_observer::piece_overlaps(address,len.max(1)){
+                let native=if kind==ResourceType::Uav && STORES.get(){
+                    crate::semantic_observer::declare_piece_writer(list,address,len)
+                }else{crate::semantic_observer::piece_view(address,len)};
+                let native=native.expect("exact native table view");
+                native.binding.retain(list);
+                return;
+            }
+        }
+    }
     // Buffer views read title memory: their range is copied at submission;
     // what shaders write through unordered access goes back to it after.
     if let Some((shadow, address, len)) = crate::descriptor::host::buffer_copy(view) {
@@ -7867,4 +8013,45 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="requires WARP and isolated process"]
+fn dr15_native_indirect_cbv_warp_exact(){
+    use crate::semantic_observer as pieces;
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    let host=crate::host::host().expect("WARP");
+    pieces::hooked();
+    assert!(unsafe{pieces::open_pieces(1<<36,1)});
+    let mut system=vec![0x51u8;4096];
+    let words=[3u32,2,1,1,1,1];
+    for (i,w) in words.iter().enumerate(){system[4+i*4..8+i*4].copy_from_slice(&w.to_le_bytes());}
+    system[128..132].copy_from_slice(&1u32.to_le_bytes());
+    let address=unsafe{pieces::test_allocate_piece(17,&system)}.expect("native arguments");
+    let list=host.new_list().unwrap();
+    let args=indirect_input(&list,address+4,24).expect("native args");
+    let count=indirect_input(&list,address+128,4).expect("native count");
+    assert!(indirect_input(&list,address+4092,8).is_none());
+    let clamped=crate::indirect::bound(&list,args.args(),Some(count.args()),(2,12,2)).expect("native clamp");
+    let cbv=native_root_cbv(&list,address+4,256).expect("unaligned native CBV");
+    assert!(unsafe{cbv.GetGPUVirtualAddress()}.is_multiple_of(256));
+    let back=host.read_back_buffer(280).unwrap();list.keep(&back);
+    unsafe{
+        list.list.ResourceBarrier(&[
+            crate::host::transition(&clamped,D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,D3D12_RESOURCE_STATE_COPY_SOURCE),
+            crate::host::transition(&cbv,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        list.list.CopyBufferRegion(&back,0,&clamped,0,24);
+        list.list.CopyBufferRegion(&back,24,&cbv,0,256);
+    }
+    list.close();host.execute(&[&list]);
+    unsafe{
+        let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
+        let data=std::slice::from_raw_parts(data.cast::<u8>(),280);
+        assert_eq!(&data[..12],&system[4..16]);
+        assert_eq!(&data[12..24],&[0;12]);
+        assert_eq!(&data[24..],&system[4..260]);
+        back.Unmap(0,None);
+    }
+    println!("DR15_NATIVE_INDIRECT_CBV_EXACT bytes=280");
 }

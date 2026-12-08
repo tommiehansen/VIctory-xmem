@@ -33,6 +33,7 @@ pub(crate) struct Shadow {
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
+    fed: bool,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
     start: u64,
@@ -110,6 +111,9 @@ pub(crate) fn vram_breakdown() -> [u64; 2] {
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+// Sticky registration proof: no CPU-side card copies can be dirty before
+// the first registration is published. Only the native-only path uses it.
+static CARDED_REGISTERED:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 
 /// The copies in the card's memory whose `touched` went from false to true
 /// since [`card_dirty`] last took them: it looks at these only. Walking all
@@ -132,6 +136,12 @@ fn list_carded(shadow: &Arc<Shadow>) {
     }
     TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(weak.clone());
     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(weak);
+    CARDED_REGISTERED.store(true,Ordering::Release);
+}
+
+pub(crate) fn card_dirty_native()->Vec<(Arc<Shadow>,Vec<(usize,usize)>)>{
+    if !CARDED_REGISTERED.load(Ordering::Acquire){return Vec::new();}
+    card_dirty()
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -1071,6 +1081,7 @@ impl Shadow {
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        if self.fed { return false; }
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED)
     }
@@ -1167,7 +1178,25 @@ impl Shadow {
             .get_or_init(|| unsafe { self.buffer.GetDesc() }.Width)
     }
 
+    pub(crate) fn fed(&self)->bool { self.fed }
+
+    pub(crate) fn semantic_replica(buffer:ID3D12Resource,span:crate::semantic_memory::Span)->Self {
+        let gpu=unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow=Self::new_inner(buffer,std::ptr::null_mut(),gpu,span.start() as u64,span.len() as u64);
+        shadow.fed=true;
+        *shadow.copied.get_mut().unwrap_or_else(|e|e.into_inner())=Vec::new();
+        *shadow.watched.get_mut()=NOT_WATCHED;
+        shadow
+    }
+
     fn new(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
+        if let Some(span)=crate::semantic_memory::Span::new(start as usize,len as usize){
+            if !crate::semantic_observer::graphics_legacy(span){crate::host::fail(format_args!("legacy shadow aliases admitted graphics heap"));}
+        }
+        Self::new_inner(buffer,data,gpu,start,len)
+    }
+
+    fn new_inner(buffer: ID3D12Resource, data: *mut u8, gpu: u64, start: u64, len: u64) -> Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
@@ -1175,6 +1204,7 @@ impl Shadow {
             width: Default::default(),
             buffer,
             data,
+            fed: false,
             gpu,
             start,
             len,
@@ -1208,6 +1238,11 @@ impl Shadow {
     /// What they store in an arena of memory by address ([`by_address`])
     /// stays on the card.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.fed { crate::host::semantic_feed::gpu_write(address as usize,len as usize); list.keep(&self.buffer); return; }
+        // Recording a possible GPU write revokes CPU-final admission; it is not submitted ownership.
+        if crate::semantic_observer::active() {
+            crate::semantic_observer::legacy_gpu_write(address as usize, len.min(self.left(address)) as usize);
+        }
         if self.place.is_some() {
             let len = len.min(self.left(address));
             list.defer_placed_write(self, address as usize, len as usize);
@@ -1227,6 +1262,7 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        if self.fed { crate::host::semantic_feed::read_proof(address,len,true); return 0; }
         // In place: the card reads title memory itself.
         if self.place.is_some() {
             return 0;
@@ -1249,6 +1285,7 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        if self.fed { crate::host::semantic_feed::read_proof(address,len,false); return !crate::host::semantic_feed::diagnostic(); }
         if self.place.is_some() {
             return true;
         }
@@ -1560,10 +1597,20 @@ impl Shadow {
 
     /// Of a copy in the card's memory: where its CPU side is.
     pub(crate) fn card_data(&self) -> *const u8 {
+        assert!(!self.fed,"event-fed replica has no mutable CPU staging");
         self.data
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory).
+    #[cfg(all(test,feature="diagnostics"))]
+    pub(crate) fn device_local_copy(&self)->bool { self.fed || self.card.as_ref().is_some_and(|c|c.on_card) }
+
+    // two_sided creates a distinct committed DEFAULT buffer for on_card.
+    // Shared/UMA fallback is not a COPY-lane destination proof.
+    pub(crate) fn native_card_destination(&self)->bool {
+        self.card.as_ref().is_some_and(|card|card.on_card)
+    }
+
     pub(crate) fn card_side(&self) -> Option<&ID3D12Resource> {
         Some(&self.card.as_ref()?.staging)
     }
@@ -1725,6 +1772,8 @@ fn card_reads(found: Option<Arc<Shadow>>, address: u64, len: u64) -> Option<Arc<
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::semantic_observer::piece_overlaps(address,usize::try_from(len.max(1)).unwrap_or(usize::MAX)){return None;}
+    if let Some(replica)=crate::host::semantic_feed::lookup(address,len) { return Some(replica); }
     let end = address.checked_add(len.max(1))?;
     let found = buffers_read()
         .range(..=(address, usize::MAX))
@@ -1735,11 +1784,33 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     card_reads(found, address, len)
 }
 
+// Serialize first-use selection and legacy creation until the heap either
+// publishes its single replica or remains legacy. Normal disabled sessions
+// and admitted reads do not take this lock.
+static FEED_CREATION:Mutex<()>=Mutex::new(());
+
+fn first_feed(address:u64,len:u64)->Option<Arc<Shadow>>{
+    let ask=crate::semantic_memory::Span::new(address as usize,usize::try_from(len.max(1)).ok()?)?;
+    let span=crate::semantic_observer::graphics_outer(ask)?;
+    let start=span.start() as u64;let end=span.end() as u64;
+    let registered=buffers_read().range((start,0)..=(start,usize::MAX)).any(|(_,e)|e.end==end && e.shadow.is_none());
+    if !registered{return None;}
+    crate::host::semantic_feed::try_admit(span)
+}
+
 fn lookup(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::semantic_observer::piece_overlaps(address,usize::try_from(len.max(1)).unwrap_or(usize::MAX)){return None;}
+    if let Some(replica)=crate::host::semantic_feed::lookup(address,len) { return Some(replica); }
     if let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
+    let _feed=(crate::semantic_observer::graphics_production() && !crate::host::semantic_feed::admitted())
+        .then(||FEED_CREATION.lock().unwrap_or_else(|e|e.into_inner()));
+    if _feed.is_some(){
+        if let Some(replica)=crate::host::semantic_feed::lookup(address,len){return Some(replica);}
+        if let Some(replica)=first_feed(address,len){return Some(replica);}
+    }
     {
         let map = buffers_read();
         match map
@@ -1915,6 +1986,14 @@ mod card_reserve_tests {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    if crate::semantic_observer::piece_overlaps(start,usize::try_from(len.max(1)).unwrap_or(usize::MAX)){return None;}
+    if let Some(replica)=crate::host::semantic_feed::lookup(start,len) { return Some(replica); }
+    let _feed=(crate::semantic_observer::graphics_production() && !crate::host::semantic_feed::admitted())
+        .then(||FEED_CREATION.lock().unwrap_or_else(|e|e.into_inner()));
+    if _feed.is_some(){
+        if let Some(replica)=crate::host::semantic_feed::lookup(start,len){return Some(replica);}
+        if let Some(replica)=first_feed(start,len){return Some(replica);}
+    }
     two_sided(start, len, true)
 }
 
@@ -1977,6 +2056,7 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> =
 
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let named = window_of(address, end, WINDOW);
+    crate::host::semantic_feed::reject_legacy_overlap(named.0,named.1);
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)

@@ -86,7 +86,13 @@ pub(crate) fn behind_line(frames: f64) {
 /// the submissions in the air have run (`crate::host::late_met`).
 #[cfg(windows)]
 fn value_met(wait: &crate::list::ValueWait) -> bool {
+    if let Some(met)=wait.native_met(){return met;}
     wait.met() || crate::host::late_met(wait)
+}
+
+#[cfg(all(windows,test,feature="diagnostics"))]
+pub(crate) fn test_native_wait_probe(address:u64,reference:u64)->bool{
+    behind::test_native_wait_probe(crate::list::ValueWait::test_native(address,reference))
 }
 
 fn queue<'a>(this: This) -> &'a Queue {
@@ -183,6 +189,19 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if !ONCE.swap(true, Ordering::Relaxed) {
         tracing::warn!(count, "command lists submitted; no host GPU runs them");
     }
+}
+
+#[cfg(all(test,windows,feature="diagnostics"))]
+pub(crate) fn test_native_submit(lists:&[This]){
+    let null=std::ptr::null();
+    let mut q=null;
+    let desc=QueueDesc{kind:0,priority:0,flags:0,nodes:1};
+    assert_eq!(create(null,&desc,&QUEUE_IIDS[0],&mut q),S_OK);
+    behind::test_submit_translated(q,lists);
+    before_sync();
+    crate::host::host().unwrap().settle_native_cpu_boundary();
+    let release=crate::object::slot::<extern "system" fn(This)->u32>(q,0x10);
+    assert_eq!(release(q),0);
 }
 
 /// The start of a present plane: frame token, then the plane's resources.
@@ -356,6 +375,34 @@ pub(crate) enum Written {
 }
 
 impl Written {
+    // Scalar writes have no host-pointer side effects; Own/Add/CopyOf retain
+    // the dedicated upstream write path and must not enter native values.
+    pub(crate) fn native_scalar(self)->bool{
+        !matches!(self,Written::Own(_) | Written::Add(_) | Written::CopyOf(_))
+    }
+
+    pub(crate) fn value_at(self,at:usize)->u64{
+        let value = match self {
+            Written::Value(v) => v,
+            Written::GpuTimestamp => {
+                static START: std::sync::OnceLock<crate::clock::Instant> =
+                    std::sync::OnceLock::new();
+                let elapsed = START.get_or_init(crate::clock::Instant::now).elapsed();
+                let now =
+                    (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
+                #[cfg(all(windows, feature = "diagnostics"))]
+                crate::host::spans::stamped(at, now);
+                stamp(now, at)
+            }
+            Written::SystemTimestamp => system_timestamp(),
+            Written::Answer(from) => crate::query::landed(from),
+            Written::Own(_) | Written::Add(_) | Written::CopyOf(_) => unreachable!("not a native scalar write"),
+        };
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::timeline::told("written when its list had run", at, value);
+        value
+    }
+
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
         match self {
@@ -384,24 +431,7 @@ impl Written {
             }
             _ => {}
         }
-        let value = match self {
-            Written::Value(v) => v,
-            Written::GpuTimestamp => {
-                static START: std::sync::OnceLock<crate::clock::Instant> =
-                    std::sync::OnceLock::new();
-                let elapsed = START.get_or_init(crate::clock::Instant::now).elapsed();
-                let now =
-                    (elapsed.as_nanos() / (1_000_000_000 / u128::from(TIMESTAMP_FREQUENCY))) as u64;
-                #[cfg(all(windows, feature = "diagnostics"))]
-                crate::host::spans::stamped(at as usize, now);
-                stamp(now, at as usize)
-            }
-            Written::SystemTimestamp => system_timestamp(),
-            Written::Answer(from) => crate::query::landed(from),
-            Written::Own(_) | Written::Add(_) | Written::CopyOf(_) => return,
-        };
-        #[cfg(all(windows, feature = "diagnostics"))]
-        crate::timeline::told("written when its list had run", at as usize, value);
+        let value=self.value_at(at as usize);
         // SAFETY: the title names writable GPU memory (unified with ours).
         unsafe {
             if bytes == 4 {
@@ -555,6 +585,9 @@ extern "system" fn present(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
     crate::timeline::presented();
+    #[cfg(windows)]
+    #[cfg(feature = "diagnostics")]
+    crate::rootsize::presented();
     crate::faultbook::frame();
 }
 

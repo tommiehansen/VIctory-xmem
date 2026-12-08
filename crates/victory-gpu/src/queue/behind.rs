@@ -58,6 +58,7 @@ pub(super) trait Work: Send {
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
     fn met(ask: &Self::Ask) -> bool;
+    fn may_force(_ask: &Self::Ask) -> bool { true }
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
     /// Whether it is a submission.
@@ -401,7 +402,7 @@ impl<W: Work> Lane<W> {
                 // oldest goes on regardless: a wait is not kept across
                 // frames (`super::present`). (Not while there is work whose
                 // parts are not known: it may be what is waited for.)
-                if folded {
+                if folded || heads.first().and_then(|h|h.2.as_ref()).is_some_and(|ask|!W::may_force(ask)) {
                     for (_, _, ask, _) in &heads {
                         if let Some(ask) = ask {
                             W::boost_wait(ask);
@@ -595,6 +596,7 @@ impl<W: Work> Lane<W> {
 }
 
 type Recordings = std::sync::Arc<[std::sync::Arc<crate::list::thin::Recording>]>;
+use crate::semantic_heap::Boundary;
 
 /// What the title's queues put in the line.
 enum Job {
@@ -604,10 +606,10 @@ enum Job {
     Value(crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
     /// they run in.
-    Run(usize, Vec<crate::list::Detached>, Vec<usize>),
+    Run(usize, Vec<crate::list::Detached>, Vec<usize>,Boundary),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
     /// the parts of it are known when they are.
-    Lists(usize, Recordings),
+    Lists(usize, Recordings,Boundary),
     /// Parts taken along with a submission ([`crate::host::JOINS`]): the queue
     /// of the latest merged run, the lists and order, `parts` where a GPU
     /// `joint()` barrier is needed (after a folded Wait/Value or queue switch),
@@ -621,10 +623,12 @@ enum Job {
         Vec<(usize, u64)>,
         bool,
         usize,
+        Boundary,
     ),
     /// A signal of the queue's.
     Signal(usize, u64),
     Map(Box<dyn FnOnce() + Send>),
+    NativeCpuBoundary,
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
     Present(
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
@@ -651,7 +655,7 @@ impl Work for Job {
         match self {
             &Job::Wait(fence, value) => Some(Ask::Wait(fence, value)),
             Job::Value(wait) => Some(Ask::Value(*wait)),
-            Job::Lists(_, lists) => Some(Ask::Lists(lists.clone())),
+            Job::Lists(_, lists, _) => Some(Ask::Lists(lists.clone())),
             _ => None,
         }
     }
@@ -661,11 +665,11 @@ impl Work for Job {
     }
 
     fn unfold(self) -> Vec<Self> {
-        let Job::Lists(queue, recordings) = self else {
+        let Job::Lists(queue, recordings,boundary) = self else {
             return vec![self];
         };
         let lists: Vec<This> = recordings.iter().map(|r| r.back()).collect();
-        let jobs = jobs_of(queue as This, &lists);
+        let jobs = jobs_of(queue as This, &lists,boundary);
         // It stood for one submission not begun.
         let runs = jobs.iter().filter(|j| j.runs()).count() as u64;
         QUEUED.fetch_add(runs, Relaxed);
@@ -710,7 +714,7 @@ impl Work for Job {
 
     fn units(&self) -> usize {
         match self {
-            Job::Run(_, _, order) | Job::Joined(_, _, order, ..) => order.len(),
+            Job::Run(_, _, order,_) | Job::Joined(_, _, order, ..) => order.len(),
             _ => 0,
         }
     }
@@ -733,6 +737,8 @@ impl Work for Job {
         }
     }
 
+    fn may_force(ask:&Ask)->bool{!matches!(ask,Ask::Value(wait) if wait.is_native())}
+
     fn shows(&self) -> bool {
         matches!(self, Job::Present(..))
     }
@@ -747,16 +753,17 @@ impl Work for Job {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
-        let (count, lists, signals) = match self {
-            Job::Run(_, lists, order) => (1, (&*lists, &*order), &[][..]),
-            Job::Joined(_, lists, order, _, signals, _, merged) => {
-                (1 + *merged, (&*lists, &*order), &signals[..])
+        let (count, lists, signals,current_boundary) = match self {
+            Job::Run(_, lists, order,b) => (1, (&*lists, &*order), &[][..],*b),
+            Job::Joined(_, lists, order, _, signals, _, merged,b) => {
+                (1 + *merged, (&*lists, &*order), &signals[..],*b)
             }
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
         match &next {
             Job::Value(wait) => {
+                if wait.is_native(){return Err(next);}
                 let met = wait.met()
                     || crate::host::late_met_known(wait) == Some(true)
                     || hosts().any(|list| crate::host::will_meet(list, wait));
@@ -772,7 +779,8 @@ impl Work for Job {
                 }
             }
             Job::Signal(..) => {}
-            Job::Run(_, more, order) => {
+            Job::Run(_, more, order,next_boundary) => {
+                if crate::host::semantic_feed::admitted() && current_boundary!=*next_boundary{return Err(next);}
                 let runs: Vec<&crate::host::HostList> =
                     order.iter().map(|&i| more[i].host()).collect();
                 if count >= most
@@ -782,7 +790,7 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Map(..) | Job::NativeCpuBoundary => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (
@@ -793,12 +801,13 @@ impl Work for Job {
             mut signals,
             mut sync_pending,
             mut merged_runs,
+            mut boundary,
         ) = match taken {
-            Job::Run(queue, lists, order) => {
-                (queue, lists, order, Vec::new(), Vec::new(), false, 0usize)
+            Job::Run(queue, lists, order,boundary) => {
+                (queue, lists, order, Vec::new(), Vec::new(), false, 0usize,boundary)
             }
-            Job::Joined(queue, lists, order, parts, signals, sync_pending, merged_runs) => {
-                (queue, lists, order, parts, signals, sync_pending, merged_runs)
+            Job::Joined(queue, lists, order, parts, signals, sync_pending, merged_runs,boundary) => {
+                (queue, lists, order, parts, signals, sync_pending, merged_runs,boundary)
             }
             other => {
                 *self = other;
@@ -807,7 +816,8 @@ impl Work for Job {
         };
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(next_queue, more, then) => {
+            Job::Run(next_queue, more, then,next_boundary) => {
+                boundary=boundary.merge(next_boundary);
                 // Consecutive `ExecuteCommandLists` on the same title queue
                 // with no folded Wait/Value in between have no implicit GPU
                 // barrier in D3D12 (and each `HostList` resets `ran`/`dirty`
@@ -838,6 +848,7 @@ impl Work for Job {
             signals,
             sync_pending,
             merged_runs,
+            boundary,
         );
         Ok(run)
     }
@@ -850,6 +861,7 @@ impl Work for Job {
             Job::Present(..) => "the line: a present",
             Job::Signal(..) => "the line: a signal",
             Job::Map(..) => "the line: page mappings",
+            Job::NativeCpuBoundary => "the line: native CPU copy boundary",
             _ => "the line: a wait that is met",
         });
         if forced {
@@ -864,7 +876,7 @@ impl Work for Job {
         match self {
             // (A folded one is unfolded, never done.)
             Job::Wait(..) | Job::Value(..) | Job::Lists(..) => {}
-            Job::Run(queue, lists, order) => {
+            Job::Run(queue, lists, order,boundary) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
@@ -873,12 +885,12 @@ impl Work for Job {
                 #[cfg(feature = "diagnostics")]
                 crate::host::rtstamps::queued(queue, 1, lists.iter().map(|l| l.host().list.key()));
                 match crate::host::host() {
-                    Some(host) => host.execute_late(lists, order),
+                    Some(host) => crate::semantic_observer::with_submission_boundary(boundary,||host.execute_late(lists,order)),
                     None => drop(lists),
                 }
                 QUEUED.fetch_sub(1, Relaxed);
             }
-            Job::Joined(queue, lists, order, parts, signals, _, merged_runs) => {
+            Job::Joined(queue, lists, order, parts, signals, _, merged_runs,boundary) => {
                 let _ = queue;
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
@@ -896,7 +908,7 @@ impl Work for Job {
                     lists.iter().map(|l| l.host().list.key()),
                 );
                 match crate::host::host() {
-                    Some(host) => host.execute_parts(lists, order, &parts),
+                    Some(host) => crate::semantic_observer::with_submission_boundary(boundary,||host.execute_parts(lists,order,&parts)),
                     None => drop(lists),
                 }
                 // (A part that had no list is one all the same.)
@@ -906,6 +918,7 @@ impl Work for Job {
                 }
             }
             Job::Map(apply) => apply(),
+            Job::NativeCpuBoundary=>{if let Some(host)=crate::host::host(){host.settle_native_cpu_boundary();}}
             Job::Signal(fence, value) => late_or_now(fence, value),
             Job::Present(texture, overlay, shown) => {
                 if let Some((texture, state)) = texture {
@@ -1104,8 +1117,32 @@ pub(super) fn drain() {
 /// A submission of `lists` to queue `this`, by the names of their recordings
 /// ([`crate::list::thin`]: with a host every list of the title's is one): its
 /// parts are known when they are translated ([`Job::Lists`]).
+#[cfg(all(test,feature="diagnostics"))]
+pub(super) fn test_native_wait_probe(wait:crate::list::ValueWait)->bool{
+    use std::sync::{Arc,atomic::AtomicBool};
+    let lane=Lane::<Job>::new();
+    let passed=Arc::new(AtomicBool::new(false));
+    let observed=passed.clone();
+    lane.push(1,[Job::Value(wait),Job::Map(Box::new(move||observed.store(true,Relaxed)))]);
+    let limit=lane.lock().next;
+    let was=OURS.replace(true);
+    lane.look(limit);
+    OURS.set(was);
+    passed.load(Relaxed)
+}
+
+#[cfg(all(test,feature="diagnostics"))]
+pub(super) fn test_submit_translated(this:This,lists:&[This]){
+    let jobs=jobs_of(this,lists,crate::semantic_observer::submission_boundary());
+    let runs=jobs.iter().filter(|j|j.runs()).count() as u64;
+    assert!(runs!=0);
+    QUEUED.fetch_add(runs,Relaxed);
+    lane().push(this as usize,jobs);
+}
+
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
+    let boundary=crate::semantic_observer::submission_boundary();
     #[cfg(feature = "diagnostics")]
     crate::host::rtstamps::submitted(queue, super::queue(this).kind);
     let recordings = crate::list::thin::submitted(lists);
@@ -1115,7 +1152,7 @@ pub(super) fn submit(this: This, lists: &[This]) {
     let before = QUEUED.fetch_add(1, Relaxed);
     STATS[DEPTH].fetch_add(before, Relaxed);
     STATS[DEEPEST].fetch_max(before + 1, Relaxed);
-    lane().push(queue, [Job::Lists(queue, recordings)]);
+    lane().push(queue, [Job::Lists(queue, recordings,boundary)]);
     room(before + 1);
 }
 
@@ -1130,7 +1167,7 @@ fn room(queued: u64) {
 }
 
 /// What a submission of `lists` is in the line.
-fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
+fn jobs_of(this: This, lists: &[This],boundary:Boundary) -> Vec<Job> {
     let queue = this as usize;
     // In one piece up to the first list that waits for a memory value; the
     // rest part by part, each behind its waits.
@@ -1155,12 +1192,13 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     if first > 0 {
         let (taken, order) = crate::list::detach(&lists[..first]);
-        jobs.push(Job::Run(queue, taken, order));
+        jobs.push(Job::Run(queue, taken, order,boundary));
     }
     if first < lists.len() {
-        for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
+        for (waits,cpu_boundary,taken,order) in crate::list::detach_parts(&lists[first..]) {
+            if cpu_boundary{jobs.push(Job::NativeCpuBoundary);}
             jobs.extend(waits.into_iter().map(Job::Value));
-            jobs.push(Job::Run(queue, taken, order));
+            jobs.push(Job::Run(queue, taken, order,boundary));
         }
     }
     jobs
@@ -1278,6 +1316,7 @@ mod tests {
     enum T {
         /// Stands until the fence has the value.
         Wait(usize, u64),
+        StrictWait(usize,u64),
         Run(&'static str, Log),
         /// Runs once the gate is open: a submission that takes long.
         Slow(&'static str, Log, Arc<(Mutex<bool>, Condvar)>),
@@ -1288,16 +1327,18 @@ mod tests {
     }
 
     impl Work for T {
-        type Ask = (usize, u64);
-        fn ask(&self) -> Option<(usize, u64)> {
+        type Ask = (usize, u64,bool);
+        fn ask(&self) -> Option<Self::Ask> {
             match self {
-                &T::Wait(fence, value) => Some((fence, value)),
+                &T::Wait(fence, value) => Some((fence, value,false)),
+                &T::StrictWait(fence,value)=>Some((fence,value,true)),
                 _ => None,
             }
         }
-        fn met(ask: &(usize, u64)) -> bool {
+        fn met(ask: &Self::Ask) -> bool {
             crate::fence::completed(ask.0 as This) >= ask.1
         }
+        fn may_force(ask:&Self::Ask)->bool{!ask.2}
         fn shows(&self) -> bool {
             matches!(self, T::Present(..))
         }
@@ -1327,7 +1368,7 @@ mod tests {
         }
         fn go(self, forced: bool) {
             match self {
-                T::Wait(..) => {
+                T::Wait(..) | T::StrictWait(..) => {
                     if forced {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
                     }
@@ -1391,6 +1432,24 @@ mod tests {
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
         /// Where [`Work::submitted`] is told, if anywhere.
         static HOOKED: std::cell::RefCell<Option<Log>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn strict_wait_cannot_be_forced_by_present(){
+        let lane=Lane::new();
+        let log:Log=Default::default();
+        let f=fence();
+        FORCED_HERE.set(0);
+        lane.push(1,[T::StrictWait(f,5),T::Run("consumer",log.clone()),T::Present("present",log.clone())]);
+        look(&lane);
+        assert!(log.lock().unwrap().is_empty());
+        assert_eq!(FORCED_HERE.get(),0);
+        // A producer on another queue remains runnable even with an
+        // earlier blocked consumer and present.
+        lane.push(2,[T::Signal(f,5,log.clone())]);
+        look(&lane);
+        assert_eq!(*log.lock().unwrap(),["signal 5","consumer","present"]);
+        assert_eq!(FORCED_HERE.get(),0);
     }
 
     #[test]
