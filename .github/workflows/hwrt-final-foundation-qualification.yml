@@ -1,0 +1,75 @@
+name: HWRT final Foundation qualification
+on:
+  push:
+    branches:
+      - hwrt/final-foundation-qualification-20261208
+permissions:
+  contents: read
+jobs:
+  foundation:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      VICTORY_D3D12_WARP: "1"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dccebfed3ec506efda3c61aa67ee7b668a501357
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify standalone Foundation and compile physical fixtures
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "dccebfed3ec506efda3c61aa67ee7b668a501357"
+          test "$(git rev-parse HEAD^)" = "305dfcb828b253566b99edf4a9022ff6b87c5271"
+          test "$(git rev-parse HEAD^{tree})" = "e9f5bb2d9614681f40ec90097e48babb7932d147"
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib foundation_bench --no-run
+          cargo test --locked --release -p victory-shader --features host --lib rayquery_tests --no-run
+      - name: Original Foundation and disabled-manager exact oracles
+        shell: bash
+        run: |
+          set -euo pipefail
+          VICTORY_HW_RT=0 cargo test --locked --release -p victory-gpu --features diagnostics --lib foundation_manager_disabled_exact -- --ignored --nocapture --test-threads=1
+          cargo test --locked --release -p victory-gpu --lib hwrt -- --test-threads=1
+          cargo test --locked --release -p victory-hle --lib xboxbvh -- --test-threads=1
+          cargo test --locked --release -p victory-shader --features host --lib rayquery -- --test-threads=1
+      - name: Original twelve paired analysis performance gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-shader --features host --lib natural_loop_prefilter_bench -- --ignored --nocapture --test-threads=1 2>&1 | tee natural.log
+          cargo test --locked --release -p victory-shader --features host --lib dominator_chain_bench -- --ignored --nocapture --test-threads=1 2>&1 | tee dominator.log
+          python - <<'PY'
+          import re,statistics
+          med=statistics.median
+          failures=0
+          for name,count,pattern in [('natural',16,r'natural_loop,(\d+_(?:false|true)),(\d+),(false|true),(\d+),(\d+)'),('dominator',8,r'shader_dominator,(\d+,(?:false|true)),(\d+),(false|true),(\d+)')]:
+              rows={}
+              digests={}
+              for line in open(name+'.log',encoding='utf-8',errors='replace'):
+                  match=re.search(pattern,line)
+                  if not match: continue
+                  shape,block,arm,ns,*digest=match.groups()
+                  if digest: assert digests.setdefault(shape,digest[0])==digest[0]
+                  rows.setdefault((shape,int(block),arm),[]).append(int(ns))
+              shapes={k[0] for k in rows}
+              assert len(shapes)==6
+              for shape in sorted(shapes):
+                  deltas=[]
+                  for b in range(count):
+                      a=rows[shape,b,'false'];c=rows[shape,b,'true']
+                      assert len(a)==len(c)==2 and med(a)>0
+                      deltas.append(100*(med(c)/med(a)-1))
+                  d=med(deltas)
+                  print('FOUNDATION_GATE',name,shape,d,flush=True)
+                  failures+=d>0
+          assert failures==0, ('positive timing gates',failures)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: foundation-benchmarks
+          path: "*.log"
