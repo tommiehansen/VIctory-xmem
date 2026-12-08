@@ -248,6 +248,8 @@ mod tests {
         let (replay,stamp)=record(None,17);
         let ticket=stamp.ticket;
         submit(&replay,&stamp,2);
+        // D3D12 command-list resubmission itself requires completed execution.
+        wait(2);
         submit(&replay,&stamp,3);
         drop(stamp);
         pool.collect(1,frequency).unwrap();
