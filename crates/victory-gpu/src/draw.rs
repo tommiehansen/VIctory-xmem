@@ -3544,8 +3544,7 @@ impl State {
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         // Retain every rebound stride table with the existing refresh guard lock.
-        const ONCE: usize = usize::MAX - 0x5e;
-        if !list.keep_stride_table_and_first_use(host.strides_buffer(), ONCE) {
+        if !list.keep_stride_table_and_first_use(host.strides_buffer()) {
             return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a

@@ -2850,9 +2850,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
-    /// Most recently retained stride table; avoids hashing on repeated draws.
-    last_stride_table: Option<usize>,
-    /// Other distinct stride tables named by commands in this list.
+    /// The common one/two heap case does not need hashing or allocation.
+    first_stride_tables: [usize; 2],
+    stride_refreshed: bool,
+    /// Additional distinct stride tables named by commands in this list.
     stride_tables: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
@@ -6951,39 +6952,35 @@ impl HostList {
         }
     }
 
-    /// Retains each distinct stride table and checks the refresh guard under one lock.
+    /// Retain the table once, and refresh only on the first call of this recording.
     pub(crate) fn keep_stride_table_and_first_use(
         &self,
         buffer: Option<&ID3D12Resource>,
-        key: usize,
     ) -> bool {
         let mut deferred = self.deferred();
         if let Some(buffer) = buffer {
             let id = buffer.as_raw() as usize;
-            if deferred.last_stride_table != Some(id) {
-                let retained = deferred.stride_tables.contains(&id);
-                let held = retained || match buffer.cast::<windows::core::IUnknown>() {
-                    Ok(object) => {
-                        deferred.kept.push(object);
-                        true
-                    }
-                    Err(_) => false,
-                };
-                if held {
-                    deferred.stride_tables.remove(&id);
-                    if let Some(previous) = deferred.last_stride_table.replace(id) {
-                        deferred.stride_tables.insert(previous);
+            if id != deferred.first_stride_tables[0]
+                && id != deferred.first_stride_tables[1]
+                && !deferred.stride_tables.contains(&id)
+            {
+                if let Ok(object) = buffer.cast::<windows::core::IUnknown>() {
+                    deferred.kept.push(object);
+                    if let Some(slot) = deferred.first_stride_tables.iter_mut().find(|p| **p == 0) {
+                        *slot = id;
+                    } else {
+                        deferred.stride_tables.insert(id);
                     }
                 }
             }
         }
-        deferred.textures.insert(key)
+        !std::mem::replace(&mut deferred.stride_refreshed, true)
     }
 
     #[cfg(test)]
     pub(crate) fn stride_table_count(&self) -> usize {
         let deferred = self.deferred();
-        deferred.stride_tables.len() + usize::from(deferred.last_stride_table.is_some())
+        deferred.stride_tables.len() + deferred.first_stride_tables.iter().filter(|&&id| id != 0).count()
     }
 
     #[cfg(test)]
