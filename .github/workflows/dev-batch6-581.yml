@@ -17,6 +17,8 @@ jobs:
           cargo test --locked --release -p victory-gpu --lib write_watch_reservation_hints_keep_kernel_fallback -- --nocapture --test-threads=1
           cargo test --locked --release -p victory-gpu --lib write_watch_reservation_native_benchmark -- --ignored --nocapture --test-threads=1 2>&1 | tee watch-native.log
           cargo test --locked --release -p victory-gpu --lib write_watch_reservation_hint_benchmark -- --ignored --nocapture --test-threads=1 2>&1 | tee watch-planner.log
+          cargo test --locked --release -p victory-gpu --lib batch6_watch_native_controls -- --nocapture --test-threads=1 2>&1 | tee watch-controls.log
+          test "$(grep -c 'BATCH6_WATCH_CONTROL mode=' watch-controls.log)" = 96
           grep -q WRITE_WATCH_NATIVE_BENCH watch-native.log
           grep -q WRITE_WATCH_HINT_BENCH watch-planner.log
       - uses: actions/upload-artifact@v4

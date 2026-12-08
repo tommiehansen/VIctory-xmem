@@ -4057,6 +4057,55 @@ mod tests {
     }
 
     #[test]
+    fn batch6_watch_native_controls() {
+        const MEM_WRITE_WATCH:u32=0x20_0000;
+        for mode in ["single","no_hint","remapped","free_reuse"] {
+            let at=unsafe{VirtualAlloc(std::ptr::null(),8*PAGE,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE)} as usize;
+            assert_ne!(at,0);
+            let first=at/PAGE;
+            let pieces=[(first,first+1),(first+2,first+3),(first+4,first+5),(first+6,first+7)];
+            let expected=pieces.iter().map(|&(p,_)|(p,1u16)).collect::<Vec<_>>();
+            if mode=="single" {title_memory_watched(at,8*PAGE);}
+            if mode=="remapped" || mode=="free_reuse" {
+                title_memory_watched(at,4*PAGE);
+                title_memory_watched(at+4*PAGE,4*PAGE);
+                assert!(known_watch_cut(&pieces).is_some());
+                if mode=="remapped" {title_memory_remapped(at,8*PAGE);}
+                else {
+                    title_memory_freed(at,8*PAGE);
+                    assert_ne!(unsafe{VirtualFree(at as *mut _,0,MEM_RELEASE)},0);
+                    assert_eq!(unsafe{VirtualAlloc(at as *const _,8*PAGE,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE)} as usize,at);
+                }
+            }
+            assert!(known_watch_cut(&pieces).is_none());
+            {
+                let _hold=Asking::hold(first,first+7);
+                let measure=|legacy:bool|{
+                    let mut elapsed=0u128;
+                    for _ in 0..128 {
+                        for &(page,_) in &expected {unsafe{((page*PAGE) as *mut u8).write_volatile(1);}}
+                        let mut asked=Vec::new();let mut written=Vec::new();let mut queries=0;
+                        let mut query=|f,l|{queries+=1;kernel_written(f,l)};
+                        let mut hint=|pieces:&[(usize,usize)]|if legacy{None}else{known_watch_cut(pieces)};
+                        let began=std::time::Instant::now();
+                        ask_run_with(&pieces,&mut asked,&mut written,&mut query,&mut hint);
+                        elapsed+=began.elapsed().as_nanos();
+                        assert_eq!(asked,[(first,first+7)]);assert_eq!(written,expected);assert_eq!(queries,1);
+                    }
+                    elapsed
+                };
+                let _=(measure(true),measure(false));
+                for pair in 0..24{
+                    let (a,b)=if pair%2==0{(measure(true),measure(false))}else{let b=measure(false);(measure(true),b)};
+                    println!("BATCH6_WATCH_CONTROL mode={mode} pair={pair} base_ns={a} candidate_ns={b} exact");
+                }
+            }
+            title_memory_freed(at,8*PAGE);
+            assert_ne!(unsafe{VirtualFree(at as *mut _,0,MEM_RELEASE)},0);
+        }
+    }
+
+    #[test]
     #[ignore = "native Windows write-watch kernel timing"]
     fn write_watch_reservation_native_benchmark() {
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
