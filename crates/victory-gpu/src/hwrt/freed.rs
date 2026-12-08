@@ -123,6 +123,26 @@ pub(super) fn invalidate<K, V, S>(
     before - map.len()
 }
 
+// preserve the original flat-map fallback, including disabled indexing
+fn invalidate_flat<K, V, S>(
+    map: &mut HashMap<K, V, S>,
+    spans: &Spans,
+    mut address: impl FnMut(&K) -> u64,
+    mut removed: impl FnMut(u64, &V, Span),
+) -> usize {
+    let before = map.len();
+    map.retain(|key, value| {
+        let va = address(key);
+        if let Some(span) = spans.containing(va) {
+            removed(va, value, span);
+            false
+        } else {
+            true
+        }
+    });
+    before - map.len()
+}
+
 /// The ordered index sorts by address first, then any additional key fields.
 pub(super) trait AddressKey: Copy + Ord + Hash {
     fn address(self) -> u64;
@@ -754,7 +774,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
         self.iter().map(|(_, value)| value)
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn visit<'a>(&'a self, mut entry: impl FnMut(&'a K, &'a V)) {
         match &self.0 {
             Layout::Flat(map) | Layout::Learning(map) => {
@@ -792,7 +812,7 @@ impl<K: AddressKey, V> AddressMap<K, V> {
     ) -> usize {
         match &mut self.0 {
             Layout::Flat(map) | Layout::Learning(map) => {
-                invalidate(map, spans, |key| key.address(), removed)
+                invalidate_flat(map, spans, |key| key.address(), removed)
             }
             Layout::Dispersed(map) => invalidate(map, spans, |key| key.address(), removed),
             Layout::Partitioned(parts) => parts.invalidate(spans, &mut removed),
