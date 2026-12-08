@@ -1,0 +1,49 @@
+name: HWRT upstream shader blocker diagnosis
+on:
+  push:
+    branches:
+      - hwrt/foundation-upstream-blockers-f31bd1a5
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dc0047652e48c75ae54c530a7c54c93a2101d803
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Workspace all targets
+        run: cargo check --locked --release --workspace --all-targets
+      - name: Existing guard benchmark
+        run: cargo bench --locked -p victory-shader --bench guard_runs
+  shader:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      VICTORY_D3D12_DEBUG: "1"
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dc0047652e48c75ae54c530a7c54c93a2101d803
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Descriptor reuse exact shader and D3D12 debug messages
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p victory-shader --lib a_reused_descriptor_register_read_only_behind_its_flag -- --nocapture --test-threads=1 2>&1 | tee descriptor.log
+      - name: Sampler control-flow exact shader and D3D12 debug messages
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --release -p victory-shader --lib immediate_sampler_chosen_by_control_flow -- --nocapture --test-threads=1 2>&1 | tee sampler.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shader-blocker-logs
+          path: '*.log'
