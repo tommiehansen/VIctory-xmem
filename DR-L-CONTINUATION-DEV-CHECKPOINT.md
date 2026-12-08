@@ -12,3 +12,6 @@ Current upstream main f31bd1a5dbca386a3a3bb755f040b56abc4d49ac verified identica
 - Earlier published #767→#830, #729→#821, #774→#819, #767 and prior qualified results in immutable checkpoint. #716 physical GPU REJECT; #248 REJECT. Batch9/10 audit complete, prior #784/#585/#728 remain dependent, no resurrection of rejected work. See prior checkpoint on demand.
 
 One public Windows producer active; no active private Dev request. No PR-ready new candidate.
+
+## Issue #847 — user-directed restoration
+[Dev Batch 13](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH13-847.md) assigns #467, #545 targeted redesign, 454f72e bitcode optimization + dependent 526d816 assertion fix. No existing active owner found for these four; #545 Dev2 terminal reject explicitly reallocated for distinct causal redesign only. #547 already published #831; #546 Dev2 qualified, approved for PR #1 narrow correctness publication review; #603 existing #470 crash queue qualified, prioritize publication. No duplicate development or relaxed gates.
