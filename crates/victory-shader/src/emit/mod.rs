@@ -2578,7 +2578,14 @@ mod tests {
         let kind=USER_PIXEL_SAMPLES;
         let index=|dword| masked.user_data.iter().find(|u|u.root==RootType::Other(kind) && u.dword==dword).unwrap().index;
         let ms=triangle_mesh(TRIANGLE).unwrap();
-        let host=Host::new(true).expect("actual WARP device");
+        let physical = std::env::var_os("DEV2_858_NATIVE").is_some();
+        let host=Host::new(!physical).expect("sample coverage device");
+        if physical {
+            let name = host.adapter_name().expect("physical adapter name");
+            assert!(name.contains("RX 9060 XT"), "unexpected adapter: {name}");
+            assert!(host.translation_caps().is_some_and(|(_, rdna)| rdna));
+            println!("B9_TRANSLATED_PHYSICAL_ADAPTER name={name}");
+        }
         let root=host.root_signature_for(&[
             (&ms,D3D12_SHADER_VISIBILITY_MESH),(&masked,D3D12_SHADER_VISIBILITY_PIXEL)
         ]).expect("masked root signature");

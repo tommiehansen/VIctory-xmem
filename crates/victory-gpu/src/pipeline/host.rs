@@ -1953,11 +1953,34 @@ mod tests {
         let _ = offsets(&inputs);
     }
 
+    // Verify the exact adapter selected by the production device.
+    fn b9_verify_physical_adapter(device: &ID3D12Device) {
+        if std::env::var_os("DEV2_858_NATIVE").is_none() {
+            return;
+        }
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIFactory4,
+            IDXGIAdapter1, DXGI_ADAPTER_FLAG_SOFTWARE,
+        };
+        let desc = unsafe {
+            let factory: IDXGIFactory4 =
+                CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI factory");
+            factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())
+                .expect("actual adapter").GetDesc1().expect("adapter description")
+        };
+        let name = String::from_utf16_lossy(&desc.Description);
+        assert_eq!(desc.VendorId, 0x1002, "physical AMD adapter required");
+        assert_eq!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0);
+        assert!(name.contains("RX 9060 XT"), "unexpected adapter: {name}");
+        println!("B9_PHYSICAL_ADAPTER vendor={:#x} name={}", desc.VendorId, name.trim_end_matches('\0'));
+    }
+
     #[test]
     #[ignore = "requires WARP and SDK dxc"]
     fn b9_uniform_sample_mask_rendered_candidate() {
-        let host = host().expect("WARP host");
+        let host = host().expect("sample coverage host");
         let device = &host.device;
+        b9_verify_physical_adapter(device);
         let dxc = dxc().expect("SDK dxc");
         let dir = tempfile::tempdir().unwrap();
         // Pending::make uses the prepared PSO cache; unit tests do not initialize it.
@@ -2130,8 +2153,9 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
     #[test]
     #[ignore = "requires WARP and SDK dxc"]
     fn b9_nonuniform_sample_mask_selector_exact() {
-        let host = host().expect("WARP host");
+        let host = host().expect("sample coverage host");
         let device = &host.device;
+        b9_verify_physical_adapter(device);
         let dxc = dxc().expect("SDK dxc");
         let dir = tempfile::tempdir().unwrap();
         // Pending::make uses the prepared PSO cache; unit tests do not initialize it.
@@ -2310,8 +2334,9 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
     #[test]
     #[ignore = "requires WARP and SDK dxc"]
     fn b9_indirect_sample_mask_exact() {
-        let host = host().expect("WARP host");
+        let host = host().expect("sample coverage host");
         let device = &host.device;
+        b9_verify_physical_adapter(device);
         let dxc = dxc().expect("SDK dxc");
         let dir = tempfile::tempdir().unwrap();
         // Pending::make uses the prepared PSO cache; unit tests do not initialize it.
