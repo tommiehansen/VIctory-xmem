@@ -3169,6 +3169,17 @@ mod tests {
             DR42_QUERY_LEGACY.store(false,std::sync::atomic::Ordering::Release);
             (recorded,total)
         };
+        // Keep the 128-command workload intact; aggregate independent submissions
+        // per timing arm to reduce scheduler/timestamp noise.
+        let block=|legacy:bool,kind:u32,count:u32| {
+            let mut record=0u128;
+            let mut total=0u128;
+            for _ in 0..8 {
+                let (r,t)=run(legacy,kind,count);
+                record+=r; total+=t;
+            }
+            (record,total)
+        };
         let mut failures=Vec::new();
         let mut material=false;
         for kind in [0u32,1] {
@@ -3177,14 +3188,14 @@ mod tests {
                 let mut record=Vec::new();
                 let mut total=Vec::new();
                 let mut aa=Vec::new();
-                for pair in 0..16 {
-                    let (a,b)=if pair%2==0 {(run(true,kind,count),run(false,kind,count))}
-                        else {let b=run(false,kind,count);(run(true,kind,count),b)};
+                for pair in 0..32 {
+                    let (a,b)=if pair%2==0 {(block(true,kind,count),block(false,kind,count))}
+                        else {let b=block(false,kind,count);(block(true,kind,count),b)};
                     record.push((b.0 as f64/a.0 as f64-1.0)*100.0);
                     total.push((b.1 as f64/a.1 as f64-1.0)*100.0);
                     if pair%4==0 {
-                        let a=run(true,kind,count);
-                        let b=run(true,kind,count);
+                        let a=block(true,kind,count);
+                        let b=block(true,kind,count);
                         aa.push((b.1 as f64/a.1 as f64-1.0)*100.0);
                     }
                     println!("DR42_QUERY_PAIR kind={kind} count={count} pair={pair} record_ns={}/{} total_ns={}/{} exact",a.0,b.0,a.1,b.1);
@@ -3192,9 +3203,9 @@ mod tests {
                 record.sort_by(f64::total_cmp);
                 total.sort_by(f64::total_cmp);
                 aa.sort_by(f64::total_cmp);
-                let r=(record[7]+record[8])/2.0;
-                let t=(total[7]+total[8])/2.0;
-                println!("DR42_QUERY_GATE kind={kind} count={count} record_pct={r:+.6} total_pct={t:+.6} aa_pct={:+.6} exact",(aa[1]+aa[2])/2.0);
+                let r=(record[15]+record[16])/2.0;
+                let t=(total[15]+total[16])/2.0;
+                println!("DR42_QUERY_GATE kind={kind} count={count} record_pct={r:+.6} total_pct={t:+.6} aa_pct={:+.6} exact",(aa[3]+aa[4])/2.0);
                 material |= t<=-10.0;
                 if r>0.0||t>0.0 {failures.push((kind,count,r,t));}
             }
