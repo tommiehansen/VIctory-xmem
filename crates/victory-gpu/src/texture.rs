@@ -1581,6 +1581,15 @@ fn all_parts_spared(mask: u64, count: usize) -> bool {
     (1..=64).contains(&count) && mask == low_bits(count)
 }
 
+// test complete coverage without computing the partial upload mask twice
+fn all_parts_written(written: u64, first: u32, count: usize) -> bool {
+    if written == 0 || first >= 64 || !(1..=64).contains(&count) {
+        return false;
+    }
+    let needed = low_bits(count);
+    (written >> first) & needed == needed
+}
+
 /// Whether an upload of the levels from `first` on of `resource`, a texture
 /// the host copied into, still has a level to bring: one that no recorded
 /// copy or resolve writes. Not where nothing is told apart ([`GpuWritten`]:
@@ -1663,10 +1672,15 @@ impl PreludeUpload {
     /// A refresh has no consumer if every part would be left out of the
     /// upload. Include only copies in lists strictly before this one.
     pub(crate) fn needs_refresh(&self, earlier_in_submission: u64) -> bool {
+        let written = self.copy.gpu_written.submitted.load(std::sync::atomic::Ordering::Relaxed)
+            | earlier_in_submission;
+        // the ordinary texture has no prior GPU writes
+        if written == 0 {
+            return true;
+        }
         let parts = self.staging.footprints.len();
         let first = self.staging.first - self.staging.level0;
-        let mask = self.copy.gpu_written.before_upload(first, parts, earlier_in_submission);
-        !all_parts_spared(mask, parts)
+        !all_parts_written(written, first, parts)
     }
 
     /// Called on the submitting thread once any needed staging refresh has
@@ -3474,6 +3488,18 @@ mod gpu_written_tests {
         assert!(!all_parts_spared(0, 0));
         assert!(all_parts_spared(u64::MAX, 64));
         assert!(!all_parts_spared(u64::MAX, 65));
+    }
+
+    #[test]
+    fn refresh_coverage_matches_partial_mask() {
+        for written in [0, 1, 2, 3, 0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa, 1 << 63, u64::MAX] {
+            for first in 0..=72 {
+                for count in 0..=72 {
+                    let mask = written.checked_shr(first).unwrap_or(0) & low_bits(count);
+                    assert_eq!(all_parts_written(written, first, count), all_parts_spared(mask, count));
+                }
+            }
+        }
     }
 
     /// A texture streamed bigger (twelve levels): the title reads the three
