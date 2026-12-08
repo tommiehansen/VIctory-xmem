@@ -54,3 +54,5 @@ All four layers published: #825 ready, #833/#834/#842 drafts, all mergeable at p
 
 
 [Latest Lead runtime/dependency decision](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/LEAD-RUNTIME-DEPENDENCY-DECISION-20261208.md): shared runtime pending; Dev requalifies existing #866 on current main, external #870 not duplicated, HWRT four-layer conflicts require sequential reconciliation; no old-source promotion.
+
+**PR conflict handoff:** [current-main audit](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/pr-completion/MAIN-ADVANCE-12B7860F-PR-AUDIT.md). All four upstream HWRT PRs conflict. Reconcile Foundation first on 12b7860f, then P0 Memory, Geometry, Build; exact dependency chain and original gates. Old P0 Geometry physical PASS is historical, not promotion evidence. Preserve stable refs.
