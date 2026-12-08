@@ -4,8 +4,8 @@ $env:CARGO_INCREMENTAL = '0'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $payload | Out-Null
 $specs = @(
-    @{ name='baseline'; source='99b6d0b83fbf9be5a29b0f8a893633fbeed133a9'; path='crates/victory-gpu/src/host.rs'; blob='c9cb41fe95a221b984557be160a987746992407f'; fn='dr15_independent_upstream_exact'; end='let host=host()'; test='host::dr15_independent_upstream_exact' },
-    @{ name='semantic'; source='4cc0341f8eda287b6e89ecc4e41170694dbe302b'; path='crates/victory-gpu/src/host.rs'; blob='29a22d73d92a27ba78853c430ec13ccb5abb3d3e'; fn='dr15_title_native_replay_exact'; end='let host=host()'; test='host::dr15_title_native_replay_exact' }
+    @{ name='baseline'; source='87b44a58beefbb273277cf87ab2192a7126f0d55'; path='crates/victory-gpu/src/host.rs'; blob='40da9d08a7762f6c599d8185c340bca546ecfa93'; fn='dr15_independent_upstream_exact'; end='let host=host()'; test='host::dr15_independent_upstream_exact' },
+    @{ name='semantic'; source='b50935d52966b126334dd6f355c9d7ba853d563c'; path='crates/victory-gpu/src/host.rs'; blob='a5b4edb96125c3cf6f4f45b0ccb397a53ec92661'; fn='dr15_title_native_replay_exact'; end='let host=host()'; test='host::dr15_title_native_replay_exact' }
 )
 foreach ($spec in $specs) {
     $root = Join-Path $env:RUNNER_TEMP "dr15-$($spec.name)"
@@ -32,9 +32,9 @@ foreach ($spec in $specs) {
     if ($changed.Count -ne 1 -or $changed[0] -ne $spec.path) { throw 'unexpected source change' }
     git -C $root diff -- $spec.path | Set-Content -Encoding utf8 (Join-Path $payload "$($spec.name)-adapter-only.patch")
     if ($spec.name -eq 'semantic') {
-        if ((git -C $root hash-object crates/victory-gpu/src/host/send/native_event.rs).Trim() -ne '1ccaa0c6451006ed7d38e72bdd2c0c066d43aee1') { throw 'native staging mismatch' }
-        if ((git -C $root hash-object crates/victory-gpu/src/semantic_title.rs).Trim() -ne 'eba13bc0f00669b41b88e609ebd3225a30f8fd49') { throw 'title proof mismatch' }
-        if ((git -C $root hash-object crates/victory-gpu/src/shadow.rs).Trim() -ne '26ee7a5564598d02baec9e9029c1e88ac8c14330') { throw 'shadow mismatch' }
+        if ((git -C $root hash-object crates/victory-gpu/src/host/send/native_event.rs).Trim() -ne '58467d11b288b3ecd529baebc6e6ff12b91cebc4') { throw 'native staging mismatch' }
+        if ((git -C $root hash-object crates/victory-gpu/src/semantic_title.rs).Trim() -ne '055dbd0df00958eb679ca1611900ff531e3c44de') { throw 'title proof mismatch' }
+        if ((git -C $root hash-object crates/victory-gpu/src/shadow.rs).Trim() -ne 'cee8f9abbb9ee9372980b72f8e6571f7df8b77aa') { throw 'shadow mismatch' }
     }
     Push-Location $root
     try {
@@ -55,6 +55,7 @@ foreach ($spec in $specs) {
         if (-not ($listed -contains "$($spec.test): test")) { throw 'test missing' }
         if ($spec.name -eq 'semantic') {
             if (-not ($listed -contains 'host::dr15_title_native_fallback_and_flight_exact: test')) { throw 'actual fallback and async control missing' }
+            if (-not ($listed -contains 'host::send::native_event::dr15_native_cardplan_exact: test')) { throw 'historical cut and ordered control missing' }
         }
         $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
         @("source=$($spec.source)","fixture=$($spec.blob)","sha256=$hash") | Set-Content -Encoding utf8 (Join-Path $payload "$($spec.name)-source.txt")

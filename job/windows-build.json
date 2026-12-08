@@ -1,16 +1,16 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "4cc0341f8eda287b6e89ecc4e41170694dbe302b",
-  "baseline": "99b6d0b83fbf9be5a29b0f8a893633fbeed133a9",
-  "test_family": "Actual title-native canonical Shadow upload, full source independent replay and exact async/fallback",
+  "candidate": "b50935d52966b126334dd6f355c9d7ba853d563c",
+  "baseline": "87b44a58beefbb273277cf87ab2192a7126f0d55",
+  "test_family": "Current-main join-safe canonical Shadow native upload; exact ordered async, mixed-cut fallback, independent replay and strict A/A",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "29a22d73d92a27ba78853c430ec13ccb5abb3d3e",
-    "crates/victory-gpu/src/host/send/native_event.rs": "1ccaa0c6451006ed7d38e72bdd2c0c066d43aee1",
-    "crates/victory-gpu/src/semantic_title.rs": "eba13bc0f00669b41b88e609ebd3225a30f8fd49",
-    "crates/victory-gpu/src/shadow.rs": "26ee7a5564598d02baec9e9029c1e88ac8c14330",
+    "crates/victory-gpu/src/host.rs": "a5b4edb96125c3cf6f4f45b0ccb397a53ec92661",
+    "crates/victory-gpu/src/host/send/native_event.rs": "58467d11b288b3ecd529baebc6e6ff12b91cebc4",
+    "crates/victory-gpu/src/semantic_title.rs": "055dbd0df00958eb679ca1611900ff531e3c44de",
+    "crates/victory-gpu/src/shadow.rs": "cee8f9abbb9ee9372980b72f8e6571f7df8b77aa",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec"
   },
   "inputs": {
-    "job/windows.ps1": "a7128d66bf1b51e9e8e1707fae58ead6161020db"
+    "job/windows.ps1": "2846d4b0a8b40744cd10583ca2e1843ed53ab898"
   }
 }
