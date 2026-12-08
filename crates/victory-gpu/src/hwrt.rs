@@ -3921,6 +3921,33 @@ struct BatchOut {
 }
 
 static DUPLICATE_BLAS_SAVED: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static DUPLICATE_BLAS_SPECIALIZED: AtomicU64 = AtomicU64::new(0);
+
+// Cheap conservative admission, before the baseline wave path is entered.
+// Differing staged patch maps are left to the original post-patch proof.
+fn may_have_pending_duplicate(prepared: &[PreparedBlas]) -> bool {
+    prepared.windows(2).any(|p| {
+        let (a, b) = (&p[0], &p[1]);
+        if a.dest_va != b.dest_va || !Arc::ptr_eq(&a.dest, &b.dest)
+            || a.was_update_req || b.was_update_req || a.refit.is_some() || b.refit.is_some()
+            || a.source_va != 0 || b.source_va != 0 || a.base_flags != b.base_flags
+            || a.base_flags & (FLAG_ALLOW_UPDATE | FLAG_PERFORM_UPDATE) != 0
+            || a.geoms.is_empty() || a.geoms.len() != b.geoms.len()
+            || a.topology != b.topology
+        { return false; }
+        if a.patches != b.patches { return true; }
+        a.geoms.iter().zip(&b.geoms).all(|(g, h)| {
+            if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES || h.Type != g.Type
+                || g.Flags != D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE || h.Flags != g.Flags
+            { return false; }
+            let (x, y) = unsafe { (&g.Anonymous.Triangles, &h.Anonymous.Triangles) };
+            x.VertexBuffer.StartAddress == y.VertexBuffer.StartAddress
+                && x.VertexBuffer.StrideInBytes == y.VertexBuffer.StrideInBytes
+                && x.VertexCount == y.VertexCount
+        })
+    })
+}
 
 fn coalesce_identical_blas_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -9243,6 +9270,23 @@ impl HwRtManager {
         prepared: &mut Vec<PreparedBlas>,
         out: &mut BatchOut,
     ) {
+        if coalesce_identical_blas_on() && may_have_pending_duplicate(prepared) {
+            #[cfg(test)]
+            DUPLICATE_BLAS_SPECIALIZED.fetch_add(1, Ordering::Relaxed);
+            self.flush_blas_waves_impl::<true>(list, stage, prepared, out);
+        } else {
+            self.flush_blas_waves_impl::<false>(list, stage, prepared, out);
+        }
+    }
+
+    #[inline(never)]
+    fn flush_blas_waves_impl<const COALESCE: bool>(
+        &self,
+        list: &HostList,
+        stage: &mut Vec<u8>,
+        prepared: &mut Vec<PreparedBlas>,
+        out: &mut BatchOut,
+    ) {
         let stage_base = if !stage.is_empty() {
             let bytes = std::mem::take(stage);
             let Some((buf, at, ptr)) = list.scratch_at(bytes.len() as u64) else {
@@ -9274,7 +9318,6 @@ impl HwRtManager {
 
         let mut wave: Vec<ReadyBlas> = Vec::with_capacity(prepared.len());
         let mut wave_scratch = 0u64;
-        let coalesce = coalesce_identical_blas_on();
 
         for pb in prepared.drain(..) {
             let mut host_geoms = pb.geoms;
@@ -9413,7 +9456,7 @@ impl HwRtManager {
             };
             // Only the immediately preceding, still unrecorded operation.
             // Keep the last build and its original logical write multiplicity.
-            if coalesce
+            if COALESCE
                 && let Some(last) = wave.last_mut()
                 && last.dest_gpu_va == dest_gpu
                 && wave_scratch.checked_sub(last.scratch_off) == Some(need_aligned)
