@@ -591,6 +591,5 @@ mod tests {
     }
 }
 
-// Extracted staging contract; no runtime activation until ownership is qualified.
-#[cfg(test)]
-mod native_event;
+// Explicit exclusive native resource path; no automatic title admission.
+pub(super) mod native_event;
