@@ -48,3 +48,6 @@ PR #1 independent Windows48177094273 PASS: test-only 6a87d8a1, both bvh32/bvh64 
 
 ## PR1 ownership — main5c32461
 User directs PR1 to complete queue directly. PR1 has reapplied exact eight-file delta 68397458 onto 5c32461, preserving SQC clamps; fixture5c7269a2. Windows correctness/CPU jobs 48184006025/48184069676. Dev2 must not duplicate #898 replay; continue ALG tasks. PR1 owns final native admission/publication.
+
+## PR1 final-review intake — ALG-S5/S6
+Independent review: Windows48183885529 (S5) and 48183900936 (S6) PASS DXIL validation only, zero GPU dispatches. Both exporter manifests point to outdated fixture/script blobs; exact executed sources 7696fbab and 23180b56 respectively. PR1 takes ownership of S5 export-identity correction and native correctness admission; Dev2 should not duplicate that exporter/native test, continue production timing/other algorithms. No release claim until actual exact GPU execution and full paired production performance gates. S6 remains Dev2-owned: fix manifest before admission.
