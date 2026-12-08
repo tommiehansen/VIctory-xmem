@@ -45,3 +45,6 @@ Actual public replacement #898 clean Draft, 59e8a6fc on 677d43a, old #893 closed
 
 ## P0 main77 — PR #1 final review and cutover
 PR #1 independent Windows48177094273 PASS: test-only 6a87d8a1, both bvh32/bvh64 compute stages refuse sample coverage, ordinary DXIL and RayQueries unchanged after refusal. All old-base gates passed. Live main77f4035c includes d7aa2518 SQC descriptor safety fix in lower.rs/shader.rs. #898 GitHub mergeability clean after recalculation, but qualification base stale. Dev2: immediately reapply scoped coverage delta on exact new main, preserve all new clamps and translator revision, rerun exact original correctness/paired controls and PR1 refusal test. Reuse canonical new runtime only after CI Bazzite qualifies changed driver; no parallel Mesa build. Send fresh handoff to PR #1. No duplicate upstream PR or premature Ready.
+
+## PR1 ownership — main5c32461
+User directs PR1 to complete queue directly. PR1 has reapplied exact eight-file delta 68397458 onto 5c32461, preserving SQC clamps; fixture5c7269a2. Windows correctness/CPU jobs 48184006025/48184069676. Dev2 must not duplicate #898 replay; continue ALG tasks. PR1 owns final native admission/publication.
