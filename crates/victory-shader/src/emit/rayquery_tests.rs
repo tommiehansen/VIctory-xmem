@@ -300,3 +300,30 @@ fn the_local_shader_cache_lifts_its_ray_queries() {
     }
     assert_eq!(invalid, 0, "every lifted program validates");
 }
+
+#[test]
+fn sample_coverage_refuses_compute_rayquery_without_altering_plain_lowering() {
+    let _g = HwRt::on(true);
+    for wide in [true, false] {
+        let words = program(wide, WHOLE);
+        let native = native(&words);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = lower::Parts {
+            native: &native, p: &p, st: &st, io: &io, res: &res,
+            inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0,
+        };
+        let plain = lower::lower(&parts).expect("ordinary BVH lowering");
+        assert_eq!(plain.ray_queries.found, if wide { [1, 0] } else { [0, 1] });
+        let rejected = lower::with_sample_coverage(|| lower::lower(&parts));
+        assert!(matches!(rejected, Err(crate::ShaderError::Unsupported {
+            offset: 0, what: "sample coverage with incompatible stage or instrumentation"
+        })), "coverage must not enter compute RayQuery lowering");
+        let after = lower::lower(&parts).expect("ordinary lowering after refusal");
+        assert_eq!(plain.dxil, after.dxil);
+        assert_eq!(plain.ray_queries, after.ray_queries);
+        println!("PR898_RAYQUERY_STAGE_REFUSED wide={wide}");
+    }
+}
