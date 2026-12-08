@@ -1,13 +1,14 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "f6695acb1ec93c8af5d255490880a2eab084e637",
+  "candidate": "444b3853b0f63c7867cb42f876cb3466eeb1e4b7",
   "baseline": "d1416efbb16102d1ad25e2d7a2b38ae10648a642",
-  "test_family": "Source-independent exact native core replay and upstream A/A controls, adapter assertion only",
+  "test_family": "Source-independent singleton staged upload physical replay, exact sparse route and matched A/A",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host/semantic_feed.rs": "36a47bd22ff97c7dee0d39fb6f4bdd58b75c9fac",
-    "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec"
+    "crates/victory-gpu/src/host/semantic_feed.rs": "e7872a760868dc42b4e620a09c87c1d699228748",
+    "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
+    "crates/victory-gpu/src/host/send.rs": "6349fa7fe07030c266a661b60a451c2d42f9f324"
   },
   "inputs": {
-    "job/windows.ps1": "374e75d7aadc98c4fd6d3dc56d52e604394dbc7f"
+    "job/windows.ps1": "47a0e710340f8316b8b324df638436812d4bfa7e"
   }
 }
