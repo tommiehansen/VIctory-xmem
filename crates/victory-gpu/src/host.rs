@@ -7347,7 +7347,7 @@ impl HostList {
     }
 
     pub(crate) fn defer_directory_return(&self,ret:crate::semantic_observer::DirectoryReturn){
-        self.deferred().directory_returns.entry(ret.key()).or_insert(ret);
+        self.deferred().directory_returns.insert(ret.key(),ret);
     }
 
     pub(crate) fn defer_native_piece_value(&self,address:u64,lifetime:u64,what:crate::queue::Written,bytes:usize)->bool{

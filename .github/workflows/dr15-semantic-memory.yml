@@ -115,6 +115,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p victory-gpu --features diagnostics --lib dr15_directory_permission_retirement_warp_exact -- --ignored --nocapture --test-threads=1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native directory eager CPU return and replay
+        if: contains(github.ref, 'dev/dr15-scoped-directory-writes-20261208')
+        env:
+          VICTORY_SEMANTIC_NATIVE: '1'
+          VICTORY_D3D12_WARP: '1'
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib dr15_native_directory_return_warp_exact -- --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Native scoped nested buffer Map/Unmap WARP
         shell: pwsh
         env:

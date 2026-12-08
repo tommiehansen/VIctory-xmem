@@ -777,6 +777,7 @@ impl PersistentMapReadback{
     }
 
     pub(crate) fn land(self)->bool{
+        if self.eager.as_ref().is_some_and(|ticket|!ticket.valid()){return true;}
         let mut data=std::ptr::null_mut();
         if let Some(back)=&self.back{
             if unsafe{back.Map(0,None,Some(&mut data))}.is_err() || data.is_null(){return false;}
@@ -2170,4 +2171,64 @@ fn dr15_gpu_written_piece_warp_exact(){
     unsafe{buffer_releasing(object);}
     assert!(piece_view(address,1).is_none());
     println!("DR15_GPU_WRITTEN_PIECE_EXACT bytes=4096");
+}
+
+
+// Exercise the real memory::ready CPU-return path, including a recorded
+// list replay and retirement before submission. The writer copies known
+// bytes through the retained GPU placement, never through a CPU pointer.
+#[cfg(all(test,windows,feature="diagnostics"))]
+#[test]
+#[ignore="requires WARP and an isolated process"]
+fn dr15_native_directory_return_warp_exact(){
+    use crate::memory::{self,Use};
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    assert_eq!(std::env::var("VICTORY_SEMANTIC_NATIVE").as_deref(),Ok("1"));
+    let host=crate::host::host().expect("WARP device");
+    hooked();
+    assert!(unsafe{open_pieces(1<<36,1)});
+    const N:usize=4096;
+    let mut system=vec![0x11u8;N];
+    let neighbor=vec![0x33u8;N];
+    let object=system.as_ptr() as usize;
+    let other=neighbor.as_ptr() as usize;
+    let address=unsafe{test_allocate_piece(object,&system)}.expect("native allocation");
+    let other_address=unsafe{test_allocate_piece(other,&neighbor)}.expect("packed neighbor");
+    assert_eq!(address>>16,other_address>>16);
+    let heap=crate::descriptor::host::HostHeap::new(false,16).expect("directory heap");
+    let list=host.new_list().unwrap();
+    let at=address+256;
+    let len=N-256;
+    let ready=memory::ready(&list,&heap,&[at],&[at],&[],Use::Builds{back:true},
+        Some([1,1,1]),true).expect("actual scoped CPU return");
+    assert!(ready.write_scope.is_some());
+    assert!(list.needs_native_cpu_boundary());
+    let view=piece_view(at,len).unwrap();
+    assert!(view.gpu_owned);
+    let (upload,into)=host.upload_buffer(len as u64).unwrap();
+    unsafe{into.write_bytes(0x9a,len);}
+    list.keep(&upload);
+    unsafe{list.list.CopyBufferRegion(view.binding.buffer(),view.offset,&upload,0,len as u64);}
+    list.close();
+    assert_eq!(&system[..],&[0x11;N]);
+    host.execute(&[&list]);
+    assert_eq!(&system[..256],&[0x11;256]);
+    assert_eq!(&system[256..],&[0x9a;N-256]);
+    assert_eq!(&neighbor[..],&[0x33;N]);
+    unsafe{into.write_bytes(0xb7,len);}
+    host.execute(&[&list]);
+    assert_eq!(&system[..256],&[0x11;256]);
+    assert_eq!(&system[256..],&[0xb7;N-256]);
+    assert_eq!(&neighbor[..],&[0x33;N]);
+    // The closed list still owns its old GPU placement. A retired
+    // CPU mapping must not receive the old writer's replay.
+    with_registry(|r|r.release(object));
+    system.fill(0x44);
+    unsafe{into.write_bytes(0x55,len);}
+    host.execute(&[&list]);
+    assert_eq!(&system[..],&[0x44;N]);
+    assert_eq!(&neighbor[..],&[0x33;N]);
+    assert_eq!(unsafe{readback_piece(other_address,N)},Some(other));
+    with_registry(|r|r.release(other));
+    println!("DR15_NATIVE_DIRECTORY_RETURN_EXACT bytes={len} replay=1 retired=1 neighbor=1");
 }
