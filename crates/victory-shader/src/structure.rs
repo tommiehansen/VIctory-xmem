@@ -1140,7 +1140,10 @@ impl<'a> Lanes<'a> {
         for (i, &b) in order.iter().enumerate() {
             index[b] = i;
         }
-        check_reducible(p, &order, &index)?;
+        // Reuse the exact dominator table for both reducibility and structural queries
+        // when incoming edges agree with the program's predecessor lists.
+        let idom = crate::ir::idoms(blocks, &order, &index);
+        check_reducible_with_idoms(p, &order, &index, &idom)?;
         let mut incoming = vec![Vec::new(); blocks.len()];
         let (mut defs, mut phis) = (Map::default(), Map::default());
         for (b, block) in blocks.iter().enumerate() {
@@ -1156,7 +1159,14 @@ impl<'a> Lanes<'a> {
                 }
             }
         }
-        let idom = compute_idoms(&order, &index, &incoming);
+        let idom = if blocks.iter().zip(&incoming).all(|(block, edges)| {
+            block.preds.iter().copied().eq(edges.iter().map(|&(from, _)| from))
+        }) {
+            idom.into_iter().map(|x| (x != usize::MAX).then_some(x)).collect()
+        } else {
+            // Preserve the original separate structural predecessor interpretation.
+            compute_idoms(&order, &index, &incoming)
+        };
         Ok(Lanes {
             p,
             order,
@@ -3702,14 +3712,21 @@ const TOO_LARGE: ShaderError = ShaderError::Isa {
 
 /// `ir::build` splits irreducible loops; checked again because everything
 /// here assumes a reducible graph.
-fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), ShaderError> {
-    match crate::ir::irreducible_edge(&p.blocks, order, index) {
-        Some((from, _)) => Err(ShaderError::Unsupported {
-            offset: p.blocks[from].offset,
-            what: "irreducible control flow",
-        }),
-        None => Ok(()),
+fn check_reducible_with_idoms(p: &Program, order: &[usize], index: &[usize], idom: &[usize]) -> Result<(), ShaderError> {
+    let Some(&entry) = order.first() else { return Ok(()); };
+    for &b in order {
+        for target in p.blocks[b].exit.successors() {
+            if index[target] > index[b] { continue; }
+            let mut d = b;
+            while d != target && d != entry { d = idom[d]; }
+            if d != target {
+                return Err(ShaderError::Unsupported {
+                    offset: p.blocks[b].offset, what: "irreducible control flow",
+                });
+            }
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
