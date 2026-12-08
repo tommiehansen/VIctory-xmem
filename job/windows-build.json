@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "af015d201ae789040e5b6da61d77b2514efdc71b",
+  "inputs": {
+    "job/export.py": "233b76b6850fcb02682add8b318acf5a6f92d871",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch15-apu-ordered-burst-profile"
+}
