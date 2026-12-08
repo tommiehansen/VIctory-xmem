@@ -1,4 +1,4 @@
-name: Dev batch8 720 dead depth clear
+name: Dev batch8 720 independent depth clear baseline
 on:
   push:
     branches: ['dev/batch8-720-dead-clear-20261208']
@@ -11,16 +11,16 @@ jobs:
       VICTORY_D3D12_WARP: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - shell: bash
         run: |
           set -euo pipefail
-          cargo check --locked -p victory-gpu --all-targets
-          cargo check --locked -p victory-gpu --all-targets --features diagnostics
-          cargo test --locked --release -p victory-gpu --lib full_depth_clear_eliminates_dead_twin_copy -- --nocapture --test-threads=1 2>&1 | tee benchmark.log
+          python tools/batch8-clear/compare.py 2>&1 | tee benchmark.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: batch8-720-evidence
+          name: batch8-720-independent-evidence
           path: benchmark.log
