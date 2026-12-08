@@ -8448,12 +8448,12 @@ impl<'a> Lower<'a> {
             self.s.flags |= flags::WAVE_OPS;
             let yes = self.s.m.bool(true);
             let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-            let b = self
+            let ballot = self
                 .s
                 .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
             let mut count = self.s.m.i32(0);
             for k in 0..4 {
-                let w = self.s.m.extract(c, b, k);
+                let w = self.s.m.extract(c, ballot, k);
                 let n = self
                     .s
                     .op(c, "unaryBits.i32", Attr::ReadNone, i32t, 31, &[w]);
