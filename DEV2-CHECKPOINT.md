@@ -1,9 +1,9 @@
-# Dev #2 — clean restart (2026-12-08)
+# Dev #2 — batch 1 (2026-12-08)
 
-Read [P0 reset](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md) first. Active register maximum 16 KiB (16,384 UTF-8 bytes). Never load historical context automatically. No legacy queue resurrection.
+Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md) and [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md). Max 16 KiB per active register. Only the three assigned historical PRs; no other old queues. Each is a separate fresh branch from exact live upstream main (observed b2c61bcc49fdd8c687300132c1274f8cd0d06b9e; refresh before branching). Check if implementation already exists or is obsolete before porting. Extract only its scoped beneficial delta; no old ancestry merge. Each PR requires NEW synthetic benchmarks on the new base (baseline/candidate pinned, paired absolute and percent timing, exact production activation/correctness, fallback, unaffected cases and no known regression). Old results are not qualification. Physical RX 9060 XT 16 GB where GPU-sensitive; CPU/compiler tests for CPU-only work. No game tests or FPS extrapolation. Distinct scopes and branches; coordinate overlapping files, no cross-candidate dependencies unless explicitly approved. Three candidates per Dev per batch, individually evaluated; parallel independent work allowed, private CI max one active plus one waiting per owner. Report PASS / REJECT / ALREADY PRESENT / BLOCKED with evidence. Hand off only qualified candidates to sole PR #1 with exact base/head, CI links, benchmark table and source delta; PR verifies and creates NEW upstream PR, never reopens old PR. Dev does not publish. No fourth candidate until Lead assigns next batch; no force pushes or upstream merges.
 
-Status: stopped
-Active queue: empty.
-Active candidate: none.
-Active benchmark evidence: none.
-Pending assignments: none.
+| Old PR | Scope | Historical head | Required new tests | Status |
+|---|---|---|---|---|
+| [#351](https://github.com/lobomfz/VIctory-xmem/pull/351) | Shifted/strided vector guest loads | `c3c3f663743d0f71e29bad1c478f78ac86a3cb43` | New actual compiler/ISA and exact WARP tests; paired physical shader timing on RX 9060 XT, fallback and resource/fault identity. | assigned |
+| [#352](https://github.com/lobomfz/VIctory-xmem/pull/352) | Wide SMEM page lookup reuse | `8dfee4322d34abd25b89ccbdd56e68b80a900dc3` | Fresh wide/crossing/missing/fallback cases, exact WARP, AMD ISA and paired physical shader timing. | assigned |
+| [#646](https://github.com/lobomfz/VIctory-xmem/pull/646) | Bounded relative VGPR addressing | `60c334c8371cb1c86ead7f93e102dee4fc4b77d5` | Fresh paired shader preparation timing, exact WARP and fallback, final ISA/register/spill regression gates. | assigned |
