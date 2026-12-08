@@ -3623,33 +3623,47 @@ pub(crate) const JOINS: (usize, usize) = (24, 128);
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
-    if next.iter().any(|l| {
-        l.deferred()
-            .copies
-            .iter()
-            .any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))
-    }) {
-        return false;
+    // Match the existing blocked_by admission semantics. If no step tests
+    // earlier writes, constructing their union cannot affect admission.
+    let mut reads = false;
+    for list in next {
+        for step in &list.deferred().copies {
+            match step {
+                Step::Copy(..) | Step::Run(_) => return false,
+                Step::Fill(..) | Step::Texture(_) | Step::Placed(_) => reads = true,
+                Step::Refresh(..) | Step::Host(..) | Step::BvhLand(..) => {}
+            }
+        }
     }
-    let ahead: Vec<&HostList> = ahead.collect();
+    if !reads {
+        return true;
+    }
     let mut written: Vec<(usize, usize)> = Vec::new();
-    for list in &ahead {
+    for list in ahead {
         let deferred = list.deferred();
-        written.extend(
-            deferred
-                .writes
-                .iter()
-                .map(|&(at, _, bytes)| (at, at + bytes)),
-        );
-        written.extend(
-            deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
-                (at, at + rows.saturating_sub(1) * pitch + row)
-            }),
-        );
+        written.extend(deferred.writes.iter().filter_map(|&(at, _, bytes)| {
+            let to = at + bytes;
+            (at < to).then_some((at, to))
+        }));
+        written.extend(deferred.backs.iter().filter_map(|&(_, at, [row, rows, pitch])| {
+            let to = at + rows.saturating_sub(1) * pitch + row;
+            (at < to).then_some((at, to))
+        }));
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    // Same sorted union as join_ranges, without copying into two more vectors.
+    written.sort_unstable();
+    let mut kept = 0usize;
+    for i in 0..written.len() {
+        let (from, to) = written[i];
+        if kept != 0 && from <= written[kept - 1].1 {
+            written[kept - 1].1 = written[kept - 1].1.max(to);
+        } else {
+            written[kept] = (from, to);
+            kept += 1;
+        }
+    }
+    written.truncate(kept);
+    blocked_by(&written, next, false).is_none()
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -11053,5 +11067,81 @@ mod batch {
         assert!(!land_should_drain(BURY_LAG_MIN as usize + 1, 10, 10 + BURY_LAG_FRAMES - 1));
         assert!(land_should_drain(BURY_LAG_MIN as usize + 1, 10, 10 + BURY_LAG_FRAMES));
         assert!(land_should_drain(BURY_LAG as usize + 1, 10, 10));
+    }
+}
+
+#[cfg(test)]
+mod batch14_admission_tests {
+    use super::*;
+    fn legacy_joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+    if next.iter().any(|l| {
+        l.deferred()
+            .copies
+            .iter()
+            .any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))
+    }) {
+        return false;
+    }
+    let ahead: Vec<&HostList> = ahead.collect();
+    let mut written: Vec<(usize, usize)> = Vec::new();
+    for list in &ahead {
+        let deferred = list.deferred();
+        written.extend(
+            deferred
+                .writes
+                .iter()
+                .map(|&(at, _, bytes)| (at, at + bytes)),
+        );
+        written.extend(
+            deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+                (at, at + rows.saturating_sub(1) * pitch + row)
+            }),
+        );
+    }
+    let mut joined = Vec::new();
+    join_ranges(&mut joined, written);
+    blocked_by(&joined, next, false).is_none()
+}
+
+
+    #[test]
+    fn exact_submission_admission() {
+        let host=host().expect("D3D12 host");
+        let lists:Vec<_>=(0..24).map(|_|host.new_list().unwrap()).collect();
+        let refs:Vec<_>=lists.iter().collect();
+        for (i,l) in lists.iter().enumerate() {
+            let mut d=l.deferred();
+            for n in 0..32 {
+                let at=0x10000+i*4096+n*64;
+                d.writes.push((at,crate::queue::Written::Value(n as u64),32));
+                d.writes.push((at+16,crate::queue::Written::Value(1),32));
+            }
+            d.writes.push((0x80,crate::queue::Written::Value(0),0));
+        }
+        let next=host.new_list().unwrap();
+        for count in [0,1,2,8,24] {
+            for (at,len,expected) in [
+                (0x10000,4,count==0),
+                (0x10030,16,true),
+                (0x1002f,2,count==0),
+                (0x10000,0,true),
+                (0x80,1,true),
+                (0x800000,64,true),
+                (0x11000,16,count<2),
+            ] {
+                next.deferred().copies=vec![Step::Fill(0,at,len)];
+                assert_eq!(legacy_joinable(refs[..count].iter().copied(),&[&next]),expected);
+                assert_eq!(joinable(refs[..count].iter().copied(),&[&next]),expected);
+            }
+            next.deferred().copies.clear();
+            assert!(joinable(refs[..count].iter().copied(),&[&next]));
+            next.deferred().copies.push(Step::Host(Box::new(||{}),(0,0)));
+            assert_eq!(joinable(refs[..count].iter().copied(),&[&next]),legacy_joinable(refs[..count].iter().copied(),&[&next]));
+            next.deferred().copies.push(Step::Copy(0x900000,0x800000,4));
+            assert!(!joinable(refs[..count].iter().copied(),&[&next]));
+            next.deferred().copies=vec![Step::Run(Box::new(||{}))];
+            assert!(!joinable(refs[..count].iter().copied(),&[&next]));
+        }
+        println!("BATCH14_JOINABLE_EXACT 5 batch sizes, 35 range decisions, empty/host/copy/run controls");
     }
 }
