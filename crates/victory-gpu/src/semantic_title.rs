@@ -502,13 +502,19 @@ mod tests {
         r.written(Span::new(0x1000,64).unwrap(),0);
         let later = r.cut();
         assert_ne!(cut,later);
-        // Joining across differing revisions would lose a producer cut.
-        assert!(!super::joinable(cut,later));
-        assert!(super::joinable(cut,cut));
-        assert!(super::joinable(Boundary::default(),Boundary::default()));
+        // Join scheduling remains upstream's; mixed or unknown cuts are
+        // explicitly ineligible for native transport, never promoted.
+        let none=Boundary::default();
+        assert_eq!(super::merged_boundary(cut,later),none);
+        assert_eq!(super::merged_boundary(cut,cut),cut);
+        assert_eq!(super::merged_boundary(none,cut),none);
+        assert_eq!(super::merged_boundary(later,none),none);
+        assert_eq!(super::merged_boundary(none,none),none);
         r.invalidate(None);
         assert!(!r.valid(cut));
     }
 }
 
-pub(crate) fn joinable(a: Boundary, b: Boundary) -> bool { a == b }
+pub(crate) fn merged_boundary(a: Boundary, b: Boundary) -> Boundary {
+    if a == b { a } else { Boundary::default() }
+}
