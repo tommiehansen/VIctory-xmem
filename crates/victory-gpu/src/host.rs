@@ -5225,6 +5225,22 @@ impl Host {
         if late && reads_under_placed(runs) {
             relay_wait(WHY_READ, |_| !reads_under_placed(runs));
         }
+        // CPU writes through a still-open Map are visible at the next
+        // ordered native consumer, not only at Unmap. Flush before any
+        // recorded PieceWriter advances its actual submission stamp.
+        if crate::semantic_pieces::native::maps_active(){
+            let mut ids=std::collections::BTreeSet::new();
+            let mut directory=false;
+            for list in runs{
+                let d=list.deferred();
+                directory|=d.piece_directory_reader.is_some();
+                if let Some(leases)=&d.piece_leases{ids.extend(leases.keys().copied());}
+            }
+            if (directory || !ids.is_empty()) &&
+                !crate::semantic_observer::flush_persistent_maps(self,if directory{None}else{Some(&ids)}){
+                fail(format_args!("persistent native Map write lacks a current ownership proof"));
+            }
+        }
         ahead.part(split::FLIGHTS);
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted.
