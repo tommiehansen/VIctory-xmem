@@ -1,24 +1,50 @@
-# Dev #2 — batch 1 fresh-base checkpoint (2026-12-08)
+# Dev #2 — batch 1 qualification checkpoint (2026-12-08)
 
 Authority: [Lead register](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md), [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md), [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md). Only #351/#352/#646. Do not reopen old PRs or publish upstream. Max 16 KiB register; one active plus one waiting test request per owner. All required new correctness/activation/fallback/ISA/register/spill/performance gates before handoff to PR #1. Physical synthetic timing for #351/#352; actual shader preparation for #646. No old results as qualification.
 
 ## Fresh source
 
-Exact upstream main `b2c61bcc49fdd8c687300132c1274f8cd0d06b9e` verified before each branch. Each compare is ahead=1 behind=0, no old ancestry. Historical PRs all unmerged. Relevant mechanisms absent from inspected new baseline.
+Initial exact new upstream baseline `b2c61bcc49fdd8c687300132c1274f8cd0d06b9e`. Upstream advanced to `56f83d7a82ec77c785d439f53d381813538ea9ae`: three descendant commits, no affected shader production files changed. #352 moved to that baseline. Reverify live main and production/test dependency equivalence before handoff; no old ancestry merge.
 
 | Old PR | Independent branch / exact head | Disposition |
 |---|---|---|
-| #351 | [dev2/batch1-351-vector-guest-loads](https://github.com/tommiehansen/VIctory-xmem/tree/dev2/batch1-351-vector-guest-loads) `75de4cab2b6b8227e8a95d87647392c22331ef85` | Pending qualification |
-| #352 | [dev2/batch1-352-wide-smem](https://github.com/tommiehansen/VIctory-xmem/tree/dev2/batch1-352-wide-smem) `8290c382c3e697f6a5f81bfd83708f86a5b97259` | Pending qualification; no test result yet |
-| #646 | [dev2/batch1-646-bounded-vgpr](https://github.com/tommiehansen/VIctory-xmem/tree/dev2/batch1-646-bounded-vgpr) `b9d286b9c742edf889c549bdaa45c61731446cb7` | Pending qualification |
+| #351 | [dev2/batch1-351-vector-guest-loads](https://github.com/tommiehansen/VIctory-xmem/tree/dev2/batch1-351-vector-guest-loads) `75de4cab2b6b8227e8a95d87647392c22331ef85` | Fresh exact and ISA passed; physical pending |
+| #352 | [dev2/batch1-352-wide-smem-56f83d7](https://github.com/tommiehansen/VIctory-xmem/tree/dev2/batch1-352-wide-smem-56f83d7) `d88117e506600b7868b97a885d22436bc2d51239` | Fresh exact and activation passed; ISA pending; physical required |
+| #646 | [dev2/batch1-646-bounded-vgpr](https://github.com/tommiehansen/VIctory-xmem/tree/dev2/batch1-646-bounded-vgpr) `b9d286b9c742edf889c549bdaa45c61731446cb7` | Fresh CPU/Windows timing and correctness passed; final ISA and unaffected controls pending |
 
-- #351: new main bitcode.rs has older single-constant low-bit proof, not mask propagation for both operands and multiplication. Extract known-bit proof, historical scoped tests, cache version; leave clustering admission and scalar fallback unchanged. Three changed files.
-- #352: new main memory_smem performs independent per-four-word address/view. Port wide one-page reuse to current address_plus/memory_view API; preserve number of fault notes; explicitly decline diagnostic loop-probe/fault-tag modes. Add historical scoped tests and cache version. Two changed files.
-- #646: new main ir.rs uses rename and allocation-returning effects, not rename_with_order/effects_into. Port relative proof module to current interfaces; preserve original default-off fallback and cache separation, literal narrowing pre-SSA, conservative remaining proof. Add historical exact and preparation tests. Five changed files. Attribution preserved in module.
+- #351: new main bitcode.rs has older single-constant low-bit proof, not mask propagation for both operands and multiplication. Extract known-bit proof, scoped tests, cache version. Leave clustering admission and scalar fallback unchanged. Three changed files.
+- #352: new main memory_smem does independent four-word address/view. Port one-page reuse to address_plus/memory_view API; preserve fault note count and diagnostic fallback. First fresh test attempt failed compilation, missing uniform-load test hook in new main. Correct test-only hook and baseline fixture; restore historical masked constant shift-count proof only for wide SMEM, not vector path. No measured regression from first failed run. Original fork candidate retained.
+- #646: new main ir.rs uses rename and allocation-returning effects, not rename_with_order/effects_into. Port relative proof to current interfaces; preserve original default-off fallback and cache separation, literal narrowing pre-SSA, conservative remaining proof. Attribution preserved.
 
-## Current qualification
+## New results (not historical evidence)
 
-- #646: fresh pinned baseline and candidate full Linux tests, 48 paired IR build blocks; Windows exact 140 supported Wave64 arms, 128 full-preparation timing arms, production compile requested. Still awaiting evidence. Final AMD ISA/register/spill and exact remaining supported cases not yet qualified. Candidate flag-off/on measurements must be distinguished from independent pinned baseline comparison.
-- #351: fresh Windows base/disabled/enabled 15 exact and 15 production exports, 90 final ACO compiles across three AMD targets and both host waves requested. Still awaiting evidence. Host test-only fixture adapted to new baseline rather than importing old implementation. Export records matched root constants, expected words and fault arrays for future physical native execution. Physical timing and compiler/preparation regression gates remain.
-- #352: production candidate created; independent fresh test request not submitted yet, respecting capacity. Required exact wide/crossing/missing/fallback cases, final AMD ISA and physical elapsed timing.
-- No candidate qualified or handed off; no upstream publication, merge or reopen. Never treat pending tests as PASS. Process results and correct concrete defects before retry. Use exact current source SHA, independently review fixture changes, compare disabled and fallback against independent baseline, do not claim gameplay FPS. Recheck upstream before eventual handoff.
+### #351
+90 AMD ACO compiles, 30 independent baseline/disabled/enabled triplets across Navi31/GFX1200/GFX1201 Wave32/64. All 30 instruction wins, no disabled differences in measured metrics; instruction totals 3179 -> 1607 (-49.45%), inverse throughput totals 6468 -> 3948 (-38.96%). Allocated SGPRs/VGPRs unchanged in every pair, zero spill/scratch/LDS. 15 actual exact WARP execution cases, 2400 independently checked output words; all five cases activate (4 handles -> 1 or 2), explicit scalar-base fallback unit test passes. Physical native translated shader execution and timestamp job submitted, not yet complete. It uses exact independent CPU output/fault arrays, reflected descriptor ABI, pinned translator, actual RADV, 24 counterbalanced six-arm blocks per shape/wave. No gameplay or FPS claim. No final preparation-regression result yet.
+
+### #352
+Corrected fresh Windows export and exact execution passed 24/24 (eight cases x base/disabled/enabled). Handles aligned x8 2->1, x16 4->1, end-page x8 2->1, missing x16 4->1; cross8/cross16/cross-missing/shifted fallback unchanged. Side-effect/resource/fault oracle exact. Fresh 144 ACO compiles and strict register/ISA/fallback gates queued; no final result yet. Physical translated shader timing still required.
+
+### #646
+Fresh Linux full suite 299 baseline passed / 307 candidate passed, no failures. 48 paired IR build blocks; 140 exact supported Wave64 WARP arms and 128 full-preparation exact comparison arms; production compile passed. All 14 timing groups passed.
+
+| Workload | Median before (us) | Median after (us) | Paired reduction |
+|---|---:|---:|---:|
+| Linux Wave32 1 site | 17.624 | 16.710 | 1.60% |
+| Linux Wave32 16 sites | 107.853 | 104.690 | 2.82% |
+| Linux Wave32 64 sites | 401.626 | 389.186 | 3.08% |
+| Linux Wave64 1 site | 17.032 | 16.281 | 4.29% |
+| Linux Wave64 16 sites | 103.580 | 97.271 | 3.44% |
+| Linux Wave64 64 sites | 326.089 | 320.034 | 2.44% |
+| Windows translation Wave32 phi | 1176.925 | 1059.425 | 12.33% |
+| Windows translation Wave32 literal | 917.225 | 832.650 | 9.35% |
+| Windows translation Wave64 phi | 1194.075 | 918.925 | 22.78% |
+| Windows translation Wave64 literal | 886.000 | 834.375 | 8.23% |
+| Windows full prep Wave32 phi | 2838.900 | 2180.225 | 23.30% |
+| Windows full prep Wave32 literal | 2082.925 | 1921.550 | 7.09% |
+| Windows full prep Wave64 phi | 2580.925 | 1992.050 | 21.94% |
+| Windows full prep Wave64 literal | 1937.875 | 1861.300 | 4.07% |
+
+Timing within candidate flag off/on. Independent exact base tree full suite passes; final independent baseline byte equivalence and ACO/register/spill gates remain. Final test fixtures prepared (not dispatched due owner capacity): 24 exports (phi/literal/unknown/unaffected x guest wave x base/disabled/enabled), 72 AMD compiles, physical native Wave32/64 exact output, 192 paired IR/lower prep blocks including unaffected controls. Do not count prepared tests as passed.
+
+## Next
+Process both outstanding runs' actual logs/verdicts first. One active plus one waiting limit. Submit prepared #646 final request when capacity permits; #352 physical timing after native harness verified. If physical or compiler results regress, diagnose before retrying; retain negative evidence. All candidates still NOT qualified; no handoff, upstream publication, merge, or reopen. Never treat green technical CI with not_requested or rejected qualification as PASS.
