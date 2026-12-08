@@ -5,11 +5,11 @@ out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 git init -q "$RUNNER_TEMP/atomic-elected-pilot"
 cd "$RUNNER_TEMP/atomic-elected-pilot"
-git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 158501cbfa34ce5d4f243a812826eaca214fcfc8
+git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 9ed3aa559ce829c3a9c6a6920be463f50c0389e7
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "158501cbfa34ce5d4f243a812826eaca214fcfc8"
+test "$(git rev-parse HEAD)" = "9ed3aa559ce829c3a9c6a6920be463f50c0389e7"
 git rev-parse HEAD > "$out/candidate.source.txt"
-sha256sum crates/victory-shader/src/emit/{lower.rs,atomic_census.rs} > "$out/candidate.source.sha256"
+sha256sum crates/victory-shader/src/emit/{lower.rs,atomic_census.rs,counted.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
 cargo test --locked --release -p victory-shader --lib --no-run --message-format=json > "$out/build.json"
 exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="victory_shader"]; assert len(xs)==1,xs; print(xs[0])' "$out/build.json")"
