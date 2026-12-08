@@ -288,4 +288,106 @@ mod tests {
         }
         assert_eq!(r.snapshot(),oracle);
     }
+    #[test]
+    #[ignore = "paired native timing of the actual lean ownership registry"]
+    fn lean_real_lifetime_paired_bench() {
+        use std::{hint::black_box, time::Instant};
+
+        // The reference is the original HashSet with exact half-open free semantics.
+        // Set-up and full state comparison are outside the measured interval.
+        for mixed in [false, true] {
+            let keys: Vec<u64> = (0..8192u64)
+                .map(|n| n * STRIDE + if mixed && n % 7 == 0 { n % 255 + 1 } else { 0 })
+                .collect();
+            for work in ["lookup", "insert", "remove", "sparse", "dense"] {
+                let mut expected = keys.iter().copied().collect::<BTreeSet<_>>();
+                match work {
+                    "lookup" => {}
+                    "insert" => {
+                        expected.extend((8192..10240u64).map(|n| n * STRIDE));
+                    }
+                    "remove" => {
+                        for key in keys.iter().step_by(4) { expected.remove(key); }
+                    }
+                    "sparse" => {
+                        for n in 0..64u64 {
+                            let lo = n * 32 * STRIDE;
+                            expected.retain(|v| *v < lo || *v >= lo + 1024);
+                        }
+                    }
+                    "dense" => {
+                        expected.retain(|v| *v < 1024 * STRIDE || *v >= 7168 * STRIDE);
+                    }
+                    _ => unreachable!(),
+                }
+                let run = |candidate: bool| -> u128 {
+                    let mut flat: HashSet<u64> = HashSet::new();
+                    let mut indexed = LeanReal::default();
+                    for &key in &keys {
+                        if candidate { indexed.insert(key); } else { flat.insert(key); }
+                    }
+                    let mut hits = 0usize;
+                    let now = Instant::now();
+                    if candidate {
+                        match work {
+                            "lookup" => for &key in &keys {
+                                hits += usize::from(indexed.contains(black_box(&key)));
+                                hits += usize::from(indexed.contains(black_box(&(key + (1 << 40)))));
+                            },
+                            "insert" => for n in 8192..10240u64 {
+                                black_box(indexed.insert(black_box(n * STRIDE)));
+                            },
+                            "remove" => for key in keys.iter().step_by(4) {
+                                black_box(indexed.remove(black_box(key)));
+                            },
+                            "sparse" => for n in 0..64u64 {
+                                let lo = n * 32 * STRIDE;
+                                black_box(indexed.forget(black_box(lo), black_box(lo + 1024)));
+                            },
+                            "dense" => { black_box(indexed.forget(black_box(1024 * STRIDE), black_box(7168 * STRIDE))); },
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        match work {
+                            "lookup" => for &key in &keys {
+                                hits += usize::from(flat.contains(black_box(&key)));
+                                hits += usize::from(flat.contains(black_box(&(key + (1 << 40)))));
+                            },
+                            "insert" => for n in 8192..10240u64 {
+                                black_box(flat.insert(black_box(n * STRIDE)));
+                            },
+                            "remove" => for key in keys.iter().step_by(4) {
+                                black_box(flat.remove(black_box(key)));
+                            },
+                            "sparse" => for n in 0..64u64 {
+                                let lo = black_box(n * 32 * STRIDE);
+                                let hi = black_box(lo + 1024);
+                                flat.retain(|v| *v < lo || *v >= hi);
+                            },
+                            "dense" => {
+                                let lo = black_box(1024 * STRIDE);
+                                let hi = black_box(7168 * STRIDE);
+                                flat.retain(|v| *v < lo || *v >= hi);
+                            },
+                            _ => unreachable!(),
+                        }
+                    }
+                    let ns = now.elapsed().as_nanos();
+                    if work == "lookup" { assert_eq!(hits, keys.len()); }
+                    let actual = if candidate { indexed.snapshot() } else { flat.into_iter().collect() };
+                    assert_eq!(actual, expected);
+                    ns
+                };
+                for arm in [false, true] { black_box(run(arm)); }
+                for block in 0..8 {
+                    let arms = if block % 2 == 0 { [false, true, true, false] } else { [true, false, false, true] };
+                    for arm in arms {
+                        let ns = run(arm);
+                        println!("LEAN_LIFETIME,{mixed},{work},{block},{arm},{ns}");
+                    }
+                }
+            }
+        }
+    }
+
 }
