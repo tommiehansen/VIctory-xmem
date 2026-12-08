@@ -3931,25 +3931,23 @@ fn coalesce_identical_blas_on() -> bool {
 // no transform, no update or retained inputs. Both remain in the SAME pending
 // wave, after all geometry preparation and before either GPU build is emitted.
 // Host AS destinations are manager-owned resources, distinct from guest geometry.
-fn same_pending_blas(a: &ReadyBlas, b: &ReadyBlas) -> bool {
-    if a.was_update_req || b.was_update_req || a.is_refit || b.is_refit
-        || a.source_gpu_va != 0 || b.source_gpu_va != 0
-        || a.source_va != 0 || b.source_va != 0
-        || a.src_as.is_some() || b.src_as.is_some()
-        || a.inputs.is_some() || b.inputs.is_some()
+fn same_pending_prepared_blas(a: &ReadyBlas, b: &PreparedBlas) -> bool {
+    if a.was_update_req || b.was_update_req || a.is_refit || b.refit.is_some()
+        || a.source_gpu_va != 0 || a.source_va != 0 || b.source_va != 0
+        || a.src_as.is_some() || a.inputs.is_some() || b.inputs.is_some()
         || a.base_flags & (FLAG_ALLOW_UPDATE | FLAG_PERFORM_UPDATE) != 0
-        || a.base_flags != b.base_flags || a.flags != b.flags
-        || a.self_compact != b.self_compact
-        || a.dest_va != b.dest_va || a.dest_gpu_va != b.dest_gpu_va
-        || !Arc::ptr_eq(&a.dest_as, &b.dest_as)
-        || a.keys != b.keys || a.geoms.is_empty() || a.geoms.len() != b.geoms.len()
+        || a.base_flags != b.base_flags || a.flags.0 != b.base_flags
+        || a.dest_va != b.dest_va || !Arc::ptr_eq(&a.dest_as, &b.dest)
+        || a.geoms.is_empty() || a.geoms.len() != b.geoms.len()
+        || a.keys.len() != a.geoms.len() || b.topology.len() != b.geoms.len()
     {
         return false;
     }
-    a.geoms.iter().zip(&b.geoms).all(|(g, h)| {
+    a.geoms.iter().zip(&b.geoms).zip(a.keys.iter().zip(&b.topology)).all(|((g,h),(key,topology))| {
         if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
             || h.Type != g.Type || g.Flags != D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
             || h.Flags != g.Flags
+            || !matches!(key, GeomKey::Triangles { index_buffer, .. } if index_buffer == topology)
         {
             return false;
         }
@@ -9276,12 +9274,11 @@ impl HwRtManager {
         let mut wave_scratch = 0u64;
         let coalesce = coalesce_identical_blas_on();
 
-        for pb in prepared.drain(..) {
-            let mut host_geoms = pb.geoms;
+        for mut pb in prepared.drain(..) {
             if stage_base != 0 {
-                for (gi, kind) in pb.patches {
+                for &(gi, kind) in &pb.patches {
                     // SAFETY: patched entries are `TRIANGLES` descriptions.
-                    let tri = unsafe { &mut host_geoms[gi].Anonymous.Triangles };
+                    let tri = unsafe { &mut pb.geoms[gi].Anonymous.Triangles };
                     match kind {
                         1 => tri.VertexBuffer.StartAddress += stage_base,
                         2 => tri.IndexBuffer += stage_base,
@@ -9290,6 +9287,17 @@ impl HwRtManager {
                     }
                 }
             }
+            // Prove identical pending input before allocating keys, querying prebuild
+            // sizes or cloning retained resources. The previous ready operation has
+            // already validated the same destination, descriptors and device sizes.
+            if coalesce && let Some(last) = wave.last_mut()
+                && last.dest_va == pb.dest_va && same_pending_prepared_blas(last, &pb)
+            {
+                last.logical_writes += 1;
+                DUPLICATE_BLAS_SAVED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let host_geoms = pb.geoms;
             let geom_keys = geom_keys_from_descs(&host_geoms, &pb.topology);
             // The refit the tap planned, unless the source's last build as
             // translated has other flags or layout: then built in full
@@ -9411,20 +9419,6 @@ impl HwRtManager {
                 keys: geom_keys,
                 inputs: pb.inputs.filter(|_| base_flags & FLAG_ALLOW_UPDATE != 0),
             };
-            // Only the immediately preceding, still unrecorded operation.
-            // Keep the last build and its original logical write multiplicity.
-            if coalesce
-                && let Some(last) = wave.last_mut()
-                && last.dest_gpu_va == dest_gpu
-                && wave_scratch.checked_sub(last.scratch_off) == Some(need_aligned)
-                && same_pending_blas(last, &ready)
-            {
-                ready.scratch_off = last.scratch_off;
-                ready.logical_writes = last.logical_writes + 1;
-                *last = ready;
-                DUPLICATE_BLAS_SAVED.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
             let hazard = wave.iter().any(|w| {
                 w.dest_gpu_va == dest_gpu
                     || (source_gpu_va != 0 && w.dest_gpu_va == source_gpu_va)
