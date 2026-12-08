@@ -958,14 +958,22 @@ fn complete_sparse_snapshot(bytes:&mut[u8],last:&[u8],runs:&[(usize,usize)]){
 // one memcmp. Changed blocks still use exactly the reference page and
 // coalescing rules; no hashes, sampled bytes or inferred equality.
 fn dedup_changed_runs(last:&[u8],now:&[u8])->Vec<(usize,usize)>{
+    // Reject a changed prefix without a variable-size memcmp call.
+    // An equal prefix proves nothing: the complete aligned interval
+    // must still compare equal, including the final partial page.
+    #[inline]
+    fn exact_equal(a:&[u8],b:&[u8])->bool{
+        if a.len()>=8 && a[..8]!=b[..8]{return false;}
+        a==b
+    }
     assert_eq!(last.len(),now.len());
     let mut runs:Vec<(usize,usize)>=Vec::new();
     for block in (0..now.len()).step_by(64<<10){
         let limit=(block+(64<<10)).min(now.len());
-        if last[block..limit]==now[block..limit]{continue;}
+        if exact_equal(&last[block..limit],&now[block..limit]){continue;}
         for at in (block..limit).step_by(4096){
             let end=(at+4096).min(limit);
-            if now[at..end]!=last[at..end]{
+            if !exact_equal(&last[at..end],&now[at..end]){
                 match runs.last_mut(){
                     Some(run) if at-run.1<=64<<10=>run.1=end,
                     _=>runs.push((at,end)),
@@ -1878,6 +1886,36 @@ mod tests {
         g.reserve(s(100,50));g.reserve(s(150,50));
         g.cards_own(&[(130,140)]);
         g
+    }
+
+    #[test]
+    fn exact_prefix_delta_late_and_partial_pages(){
+        let n=(1<<20)+37;
+        let prior:Vec<u8>=(0..n).map(|i|((i*37)^(i>>12)) as u8).collect();
+        for offset in [0usize,1,7,8,31,63,64,127,2047,4095]{
+            let mut now=prior.clone();
+            for page in [0,15,16,63,127,255]{
+                now[page*4096+offset]^=0x5a;
+            }
+            now[n-1]^=0x6a;
+            let mut expected:Vec<(usize,usize)>=Vec::new();
+            for at in (0..n).step_by(4096){
+                let end=(at+4096).min(n);
+                if prior[at..end]!=now[at..end]{
+                    if let Some(run)=expected.last_mut().filter(|run|at-run.1<=64<<10){run.1=end;}
+                    else{expected.push((at,end));}
+                }
+            }
+            assert_eq!(dedup_changed_runs(&prior,&now),expected,"offset {offset}");
+            assert!(dedup_changed_runs(&now,&now).is_empty());
+        }
+        for n in 1..8{
+            let a=vec![0x31;n];
+            let mut b=a.clone();b[n-1]=0x92;
+            assert_eq!(dedup_changed_runs(&a,&b),[(0,n)]);
+            assert!(dedup_changed_runs(&a,&a).is_empty());
+        }
+        println!("DR15_PREFIX_EXACT offsets=10 partial=7");
     }
 
     #[test]
