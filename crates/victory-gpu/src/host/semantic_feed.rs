@@ -942,6 +942,10 @@ fn dr15_submission_replay_exact() {
     let timed=std::env::var("DR15_REPLAY_TIMESTAMPS").as_deref()==Ok("1");
     if timed {super::stamps::replay_enable();}
     let mut gpu_trace=Vec::with_capacity(frames);
+    // Diagnostic only: snapshot existing production counters outside
+    // the timed work. Keep the primary replay and all exactness checks.
+    let phase_control=std::env::var("DR15_REPLAY_PHASES").as_deref()==Ok("1");
+    let mut phase_trace=Vec::with_capacity(if phase_control{frames}else{0});
     let mut policy_counts=[0u64;3];
     for frame in 0..WARM+frames {
         let kind=frame%4;
@@ -961,6 +965,7 @@ fn dr15_submission_replay_exact() {
         super::DR15_EMPTY_PREP_SKIPPED.store(0,Ordering::Relaxed);
         super::DR15_EMPTY_DEFERRED_SKIPPED.store(0,Ordering::Relaxed);
         let stamp_start=if timed {super::stamps::replay_begin()}else{0};
+        let phases_before=phase_control.then(||super::SPLIT.each_ref().map(|n|n.load(Ordering::Relaxed)));
         let begin=std::time::Instant::now();
         let mut announce_calls=0u64;
         for (at,len) in ranges {
@@ -1005,6 +1010,14 @@ fn dr15_submission_replay_exact() {
             assert_eq!(clock_watch_after,1,"legacy path must retain its clock waiter");
         }
         let wall_ns=begin.elapsed().as_nanos() as u64;
+        if let Some(before)=phases_before{
+            let after=super::SPLIT.each_ref().map(|n|n.load(Ordering::Relaxed));
+            if frame>=WARM{
+                let elapsed:[u64;super::split::PARTS]=std::array::from_fn(|i|
+                    after[i].checked_sub(before[i]).expect("exclusive replay counters must not reset"));
+                phase_trace.push((frame,kind,elapsed));
+            }
+        }
         assert_eq!(super::DR15_IDLE_BVH_SKIPPED.replace(0),usize::from(semantic && idle_proof),"write scan must follow the same closed idle proof");
         assert_eq!(super::DR15_IDLE_EFFECTS_SKIPPED.replace(0),usize::from(semantic && idle_proof),
             "exact idle proof must activate only on native recordings without publication effects");
@@ -1099,6 +1112,14 @@ fn dr15_submission_replay_exact() {
             back.Unmap(0,None);
         }
         println!("DR15_STAGED_OVERLAY_EXACT captured=192 uploaded=128 regions=3");
+    }
+    if phase_control{
+        assert_eq!(phase_trace.len(),frames);
+        for (frame,kind,p) in phase_trace{
+            use super::split::*;
+            println!("DR15_PHASE_SAMPLE mode={mode} scenario={kind} frame={frame} lock_ns={} flights_ns={} records_ns={} find_ns={} ask_ns={} steps_ns={} refresh_ns={} fills_ns={} card_ns={} heaps_ns={} send_ns={}",
+                p[LOCK],p[FLIGHTS],p[RECORDS],p[FIND],p[ASK],p[STEPS],p[REFRESHES],p[FILLS],p[CARD],p[HEAPS],p[SEND]);
+        }
     }
     for (frame,kind,upload,consumer,gap,wait,[pre_queue,body_queue,signal]) in gpu_trace {
         println!("DR15_GPU_SAMPLE mode={mode} scenario={kind} frame={frame} upload_ns={upload} consumer_ns={consumer} queue_gap_ns={gap} cpu_wait_ns={wait} pre_queue_cpu_ns={pre_queue} body_queue_cpu_ns={body_queue} signal_cpu_ns={signal} separate={}",u8::from(separate));
