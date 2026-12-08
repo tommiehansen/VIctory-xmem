@@ -657,7 +657,7 @@ fn mapped_view_compatible(current:&crate::semantic_pieces::native::View,
         current.version.lifetime==expected.version.lifetime &&
         current.version.span==expected.version.span &&
         (current.version.owner==expected.version.owner || (!current.read_only && !expected.read_only &&
-            expected.version.owner==Ownership::Immutable && current.version.owner==Ownership::GpuMutable)) &&
+            expected.version.owner==crate::semantic_memory::Ownership::Immutable && current.version.owner==crate::semantic_memory::Ownership::GpuMutable)) &&
         current.version.generation>=expected.version.generation &&
         current.binding.read_stamp()==Some(stamp)
 }
