@@ -343,6 +343,24 @@ fn plan_copy<'a>(
     at: &mut u64,
     work: &mut Vec<PairChunk<'a>>,
 ) -> Copy {
+    if ranges.len() <= 1 {
+        let Some(&(a, b)) = ranges.first() else {
+            return Copy { runs: Vec::new(), pairs: (*at, 0) };
+        };
+        let len = b - a;
+        if short(a, len) {
+            let words = len / 4;
+            let pairs = (*at, words as u32);
+            if words != 0 {
+                work.push((from, ranges, *at));
+                *at += (words as u64 * 8).next_multiple_of(16);
+            }
+            return Copy { runs: Vec::new(), pairs };
+        }
+        let offset = *at;
+        *at += (len as u64).next_multiple_of(16);
+        return Copy { runs: vec![(a, offset, len)], pairs: (*at, 0) };
+    }
     let mut runs = Vec::new();
     let mut words = 0usize;
     let first_work = work.len();
