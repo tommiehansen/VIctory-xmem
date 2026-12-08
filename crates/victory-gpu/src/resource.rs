@@ -704,6 +704,15 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    // Limit this experimental fast path to the physically profiled shapes.
+    // Other formats, rectangles and small copies keep the original path.
+    #[cfg(windows)]
+    pub(crate) fn direct_source_profiled(&self) -> bool {
+        self.depth == 1 && self.width == self.height
+            && matches!((self.format, self.width),
+                (28, 1024 | 2048) | (71 | 98, 2048))
+    }
+
     #[cfg(windows)]
     pub(crate) fn exact_host_copy(&self, native: &windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT) -> bool {
         self.format == native.Format.0 as u32 && self.width == native.Width
@@ -7899,5 +7908,23 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(mips3.note_direct_at(0, 50, 49));
         assert_eq!(mips3.landed_at(49), Some(1));
         assert_eq!(mips3.landed_at(50), Some(0));
+    }
+}
+
+
+#[cfg(all(test, windows))]
+#[test]
+fn direct_source_profiled_shapes() {
+    for format in [28u32, 71, 98, 29, 72, 99] {
+        for size in [0u32, 256, 512, 1024, 2048, 4096] {
+            let footprint = PlacedFootprint {
+                offset: 0, format, width: size, height: size, depth: 1, row_pitch: 256,
+            };
+            let expected = (format == 28 && (size == 1024 || size == 2048))
+                || ((format == 71 || format == 98) && size == 2048);
+            assert_eq!(footprint.direct_source_profiled(), expected);
+            assert!(!PlacedFootprint { depth: 2, ..footprint }.direct_source_profiled());
+            assert!(!PlacedFootprint { height: size + 1, ..footprint }.direct_source_profiled());
+        }
     }
 }
