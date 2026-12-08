@@ -1023,8 +1023,20 @@ pub(crate) fn round(required: bool) {
 /// Both ranges are `bytes` long, a multiple of 32, and do not overlap.
 pub(crate) unsafe fn copy_slots(from: usize, to: usize, bytes: usize) {
     use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_storeu_si256};
-    for at in (0..bytes).step_by(32) {
-        // SAFETY: the caller's; AVX is part of the build's target.
+    // Keep the original load/store order and 32-byte slot granularity.
+    // No non-temporal writes: a previously published heap can be in flight.
+    let bulk = bytes & !127;
+    for at in (0..bulk).step_by(128) {
+        // SAFETY: four complete slots inside the caller's ranges.
+        unsafe {
+            for offset in [0, 32, 64, 96] {
+                let slot = _mm256_loadu_si256((from + at + offset) as *const __m256i);
+                _mm256_storeu_si256((to + at + offset) as *mut __m256i, slot);
+            }
+        }
+    }
+    for at in (bulk..bytes).step_by(32) {
+        // SAFETY: the remaining complete slots are inside the ranges.
         unsafe {
             let slot = _mm256_loadu_si256((from + at) as *const __m256i);
             _mm256_storeu_si256((to + at) as *mut __m256i, slot);
