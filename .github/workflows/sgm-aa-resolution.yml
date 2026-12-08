@@ -1,0 +1,40 @@
+name: SGM - same-runner baseline resolution calibration
+on:
+  push:
+    branches:
+      - 'ci/sgm-aa-resolution-20261209'
+    paths:
+      - 'validation/sgm-aa-resolution.py'
+      - '.github/workflows/sgm-aa-resolution.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  calibrate:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify exact already compiled baseline
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $r = gh api repos/${{ github.repository }}/actions/runs/48185514752 | ConvertFrom-Json
+          if ($r.head_sha -ne '550c8fa7514c24984d0e3a18c335b62268861a57' -or $r.status -ne 'completed' -or $r.conclusion -ne 'failure') { throw 'source run mismatch' }
+          $a = gh api repos/${{ github.repository }}/actions/artifacts/16229820981 | ConvertFrom-Json
+          if ($a.name -ne 'windows-input' -or $a.expired -or $a.workflow_run.id -ne 48185514752 -or $a.digest -ne 'sha256:c9c567285d450183e57966ac79f856a8626f4c6185d42e70a6d567e4564fa651') { throw 'artifact identity mismatch' }
+          Invoke-WebRequest -Uri 'https://api.github.com/repos/${{ github.repository }}/actions/artifacts/16229820981/zip' -Headers @{Authorization="Bearer $env:GH_TOKEN";Accept="application/vnd.github+json"} -OutFile exact.zip
+          if ((Get-FileHash exact.zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'c9c567285d450183e57966ac79f856a8626f4c6185d42e70a6d567e4564fa651') { throw 'archive digest mismatch' }
+          Expand-Archive exact.zip windows-output
+          Get-CimInstance Win32_Processor | Select-Object Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed | ConvertTo-Json | Out-File cpu.json
+      - name: Fixed 32-process A/A calibration, raw precision and intervals
+        run: python validation/sgm-aa-resolution.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sgm-aa-resolution
+          path: |
+            calibration/
+            cpu.json
