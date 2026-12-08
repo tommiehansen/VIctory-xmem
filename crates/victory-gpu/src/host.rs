@@ -11727,19 +11727,32 @@ fn dr15_title_native_fallback_and_flight_exact() {
     mutate(256,64,0x72,&mut expected);
     read(events::submission_boundary(),true,&expected);
     assert_eq!(events::native_sends(),2);
-    // Explicitly GPU-owned, stale and invalidated structural proofs never
-    // change the legacy transport; every byte must still match.
+    // Several disjoint announced intervals travel together in a single
+    // immutable plan. The exact GPU-side sentinel and gaps stay unchanged.
+    mutate(896,64,0x77,&mut expected);
+    mutate(1024,64,0x78,&mut expected);
+    mutate(1152,64,0x79,&mut expected);
+    read(events::submission_boundary(),true,&expected);
+    assert_eq!(events::native_sends(),3);
+    // A group covering a GPU-owned gap must take the legacy route, even
+    // though its actual dirty bytes do not themselves overlap that gap.
+    mutate(1280,64,0x7a,&mut expected);
     mutate(4200,64,0x73,&mut expected);
     read(events::submission_boundary(),false,&expected);
-    assert_eq!(events::native_sends(),2);
+    assert_eq!(events::native_sends(),3);
+    // Explicitly GPU-owned, stale and invalidated structural proofs never
+    // change the legacy transport; every byte must still match.
+    mutate(4352,64,0x76,&mut expected);
+    read(events::submission_boundary(),false,&expected);
+    assert_eq!(events::native_sends(),3);
     mutate(512,64,0x74,&mut expected);
     let stale=events::submission_boundary();
     events::written(base+768,64,0);
     read(stale,false,&expected);
-    assert_eq!(events::native_sends(),2);
+    assert_eq!(events::native_sends(),3);
     mutate(640,64,0x75,&mut expected);
     events::invalidated(base,n);
     read(events::submission_boundary(),false,&expected);
-    assert_eq!(events::native_sends(),2);
-    println!("DR15_TITLE_NATIVE_EXACT default=1 sync=1 async=1 gpu_owned_fallback=1 stale_fallback=1 remap_fallback=1");
+    assert_eq!(events::native_sends(),3);
+    println!("DR15_TITLE_NATIVE_EXACT default=1 sync=1 async=1 ordered_async=1 mixed_fallback=1 gpu_owned_fallback=1 stale_fallback=1 remap_fallback=1");
 }
