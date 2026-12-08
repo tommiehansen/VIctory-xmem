@@ -672,6 +672,47 @@ pub(crate) fn mapped_piece_current(address:u64,len:usize,
     }).unwrap_or(false)
 }
 
+// An open D3D12 Map is a CPU write source even without Unmap. Capture
+// only live, consumed DEFAULT pieces, with the original submission lock
+// held and before recorded GPU writers advance their submission stamp.
+// A dynamic directory consumer may address any live piece.
+#[cfg(windows)]
+pub(crate) fn flush_persistent_maps(host:&crate::host::Host,wanted:Option<&std::collections::BTreeSet<usize>>)->bool{
+    if !crate::semantic_pieces::native::maps_active(){return true;}
+    let planned=crate::watch::stable_mapping(||read_registry(|r|{
+        let mut writes=Vec::new();
+        for view in r.mapped_piece_views(wanted){
+            if !r.piece_readback_allowed(view.version) ||
+                !private_piece_system(view.system,view.len) ||
+                !crate::texture::committed(view.system as *const u8,view.len){return None;}
+            let (stamp,changes)=view.binding.mapped_changes()?;
+            for (span,bytes) in changes{writes.push((view.clone(),stamp,span,bytes));}
+        }
+        Some(writes)
+    }).flatten()).flatten();
+    let Some(planned)=planned else{return false;};
+    if planned.is_empty(){return true;}
+    let Some(size)=planned.iter().try_fold(0usize,|sum,(_,_,span,_)|
+        sum.checked_add(span.len().checked_next_multiple_of(16)?))else{return false;};
+    let Some(mut arena)=crate::host::send::EventStaging::reserve_piece(host,size)else{return false;};
+    let mut writes=Vec::new();
+    if writes.try_reserve_exact(planned.len()).is_err(){return false;}
+    for (view,stamp,span,bytes) in planned{
+        let Some(source)=arena.capture_snapshot(&bytes)else{return false;};
+        writes.push((view,stamp,span,bytes,source));
+    }
+    crate::watch::stable_mapping(||{
+        if writes.iter().any(|(view,_,_,_,_)|!private_piece_system(view.system,view.len) ||
+            !crate::texture::committed(view.system as *const u8,view.len)){return false;}
+        let mut queued=false;
+        with_registry(|r|{
+            queued=r.queue_persistent_map_writes(writes);
+            if queued{PIECE_UPLOADS_PENDING.store(true,Ordering::Release);}
+        });
+        queued
+    }).unwrap_or(false)
+}
+
 // Exact explicit written range only. Allocation and staging retry happen
 // outside the mapping/registry locks; publication revalidates the original
 // snapshot and advances its generation as one transaction.
@@ -699,7 +740,15 @@ pub(crate) fn unmap_piece_written(address:u64,len:usize,
                 let Some(view)=r.piece_view(address,len)else{return;};
                 if !mapped_view_compatible(&view,expected,stamp) ||
                     !r.piece_readback_allowed(view.version){return;}
+                // The caller's written interval is stable throughout
+                // Unmap; retain its baseline so a nested/persistent scope
+                // does not subsequently publish the same bytes again.
+                let mut baseline=Vec::new();
+                if baseline.try_reserve_exact(span.len()).is_err(){return;}
+                baseline.resize(span.len(),0);
+                if !read_exact(span.start(),&mut baseline){return;}
                 if r.queue_piece_fill(span,view.version,span,arena.take()){
+                    view.binding.mapped_published(span,&baseline);
                     PIECE_UPLOADS_PENDING.store(true,Ordering::Release);
                     result=r.piece_view(address,len);
                 }else{
