@@ -45,3 +45,5 @@ User explicitly permits +100% throughput: minimum **2.00x (50% time reduction)**
 
 
 **Latest Lead decision:** [New main 12b7860f — mandatory overlap and requalification review](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/LEAD-MAIN-ADVANCE-12B7860F.md). Existing gates unchanged; no old-baseline promotion, no duplicate upstream work. 
+
+[Latest Lead runtime/dependency decision](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/LEAD-RUNTIME-DEPENDENCY-DECISION-20261208.md): shared runtime pending; Dev requalifies existing #866 on current main, external #870 not duplicated, HWRT four-layer conflicts require sequential reconciliation; no old-source promotion.
