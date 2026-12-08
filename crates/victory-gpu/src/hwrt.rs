@@ -8980,6 +8980,7 @@ impl HwRtManager {
     }
 
     #[inline]
+    #[inline(always)]
     fn record_wave_postbuild_sizes<const FAST_SINGLE: bool, const FAST_RUN: bool>(
         l: &ID3D12GraphicsCommandList4,
         sized: &mut [(ID3D12Resource, ID3D12Resource, u64, u64, u64)],
@@ -8988,30 +8989,45 @@ impl HwRtManager {
         if sized.is_empty() {
             return;
         }
-        // A single deferred postbuild query cannot benefit from batching.
-        // Keep the original query/copy order without allocating run, source,
-        // page or barrier vectors, or publishing a zero saved-count.
-        if FAST_SINGLE && batch_sizes && let [(buffer, readback, off, at, source)] = &*sized {
-            // SAFETY: the wave's UAV barrier ended the build; the live size
-            // page and readback are already kept on the list.
-            unsafe {
-                l.EmitRaytracingAccelerationStructurePostbuildInfo(
-                    &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                        DestBuffer: *at,
-                        InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-                    },
-                    &[*source],
-                );
-                l.ResourceBarrier(&[crate::host::transition(
-                    buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                l.CopyBufferRegion(readback, *off, buffer, *off, 8);
-                l.ResourceBarrier(&[crate::host::transition(
-                    buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )]);
-            }
+        // Both planner variants share precisely the same singleton recorder.
+        if FAST_SINGLE && batch_sizes && let [slot] = &*sized {
+            Self::record_one_wave_size(l, slot);
             return;
         }
+        Self::record_wave_postbuild_sizes_bulk::<FAST_RUN>(l, sized, batch_sizes);
+    }
+
+    #[inline(never)]
+    fn record_one_wave_size(
+        l: &ID3D12GraphicsCommandList4,
+        slot: &(ID3D12Resource, ID3D12Resource, u64, u64, u64),
+    ) {
+        let (buffer, readback, off, at, source) = slot;
+        // The build ended at its UAV barrier; both resources are list-held.
+        unsafe {
+            l.EmitRaytracingAccelerationStructurePostbuildInfo(
+                &D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: *at,
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                },
+                &[*source],
+            );
+            l.ResourceBarrier(&[crate::host::transition(
+                buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            l.CopyBufferRegion(readback, *off, buffer, *off, 8);
+            l.ResourceBarrier(&[crate::host::transition(
+                buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+        }
+    }
+
+    #[inline(never)]
+    fn record_wave_postbuild_sizes_bulk<const FAST_RUN: bool>(
+        l: &ID3D12GraphicsCommandList4,
+        sized: &mut [(ID3D12Resource, ID3D12Resource, u64, u64, u64)],
+        batch_sizes: bool,
+    ) {
         let (can_batch,already_sorted)=if batch_sizes {
             wave_sizes_order(sized, |(buffer,readback,off,at,_)| {
                 (buffer.as_raw() as usize,readback.as_raw() as usize,*off,*at)
