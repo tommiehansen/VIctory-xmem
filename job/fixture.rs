@@ -11,7 +11,7 @@
         let candidate=std::env::var("STENCIL_CANDIDATE").as_deref()==Ok("1");
         let expected_direct=format==20 && mips==1 && slices==1;
         let null=std::ptr::null();
-        let desc=ResourceDesc{flags:6,depth_or_array_size:slices,..texture(width,height,format,mips)};
+        let desc=ResourceDesc{flags:6,depth_or_array_size:slices,..texture(u64::from(width),height,format,mips)};
         let mut depth=null;
         assert_eq!(create_committed(null,&PROPERTIES,0,&desc,0x10,null.cast(),&RESOURCE_IIDS[0],&mut depth),S_OK);
         let source=host_copy(depth).expect("source");

@@ -5,7 +5,7 @@
   "inputs": {
     "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2",
     "job/export.py": "7e47dceb33739b09ae58bc01c5f2368f3153a039",
-    "job/fixture.rs": "c7595c7c27c1c8a4d9149913e7f8d31fe3bee855",
+    "job/fixture.rs": "98cce857a88fa6485d009ccadf3646c98fd70432",
     "job/timestamps.rs": "00e1a88c3ed69dde460eb0cc5b558b3f349788d5"
   },
   "test_family": "ordinary-stencil-prelude-exact-and-timestamps"
