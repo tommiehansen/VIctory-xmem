@@ -843,3 +843,197 @@ fn batch12_copy_barrier_sync_access_exact() {
         }
     }
 }
+
+#[cfg(test)]
+impl HostList {
+    fn b10_baseline_staged_source(&self, src: usize, len: usize, from: std::sync::Arc<Shadow>) -> Option<ID3D12Resource> {
+        let host = host()?;
+        let between = self.between(host, len as u64)?;
+        if !from.in_place() {
+            from.refresh(self, src as u64, len as u64);
+        }
+        self.keep(&from.buffer);
+        STATS[3].fetch_add(1, Ordering::Relaxed);
+        let (ran, dirty) = self.since_wait();
+        // SAFETY: an open list; live buffers, ranges inside them.
+        unsafe {
+            wait_before_copy(host, &self.list, ran, dirty, &from.buffer, Some(&between));
+            self.list.CopyBufferRegion(
+                &between,
+                0,
+                &from.buffer,
+                from.offset(src as u64),
+                len as u64,
+            );
+            self.list.ResourceBarrier(&[transition(
+                &between,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        self.ran(crate::waits::COPIES);
+        Some(between)
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "explicit native physical direct source shape matrix"]
+fn b10_direct_source_independent() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT,DXGI_SAMPLE_DESC};
+    let host=host().expect("host");
+    const SIZE:u64=(16<<20)+65536;
+    const SOURCE:u64=0x2000000000;
+    const TEXTURE:u64=SOURCE+SIZE;
+    let placed=|at:u64| {
+        let mut heap:Option<ID3D12Heap>=None;
+        unsafe {host.device.CreateHeap(&D3D12_HEAP_DESC {
+            SizeInBytes:SIZE,Properties:D3D12_HEAP_PROPERTIES {
+                Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()
+            },Alignment:0,Flags:D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS
+        },&mut heap).unwrap();}
+        let heap=heap.unwrap();
+        let desc=D3D12_RESOURCE_DESC {
+            Dimension:D3D12_RESOURCE_DIMENSION_BUFFER,Width:SIZE,Height:1,DepthOrArraySize:1,
+            MipLevels:1,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Layout:D3D12_TEXTURE_LAYOUT_ROW_MAJOR,Flags:D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer:Option<ID3D12Resource>=None;
+        unsafe {host.device.CreatePlacedResource(&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,None,&mut buffer).unwrap();}
+        let buffer=buffer.unwrap();
+        let gpu=unsafe{buffer.GetGPUVirtualAddress()};
+        Shadow::test_direct_source(crate::inplace::Placed{buffer,heap,gpu,bias:0},at,SIZE)
+    };
+    let queue:ID3D12CommandQueue=unsafe{host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC{
+        Type:D3D12_COMMAND_LIST_TYPE_DIRECT,..Default::default()})}.unwrap();
+    let fence:ID3D12Fence=unsafe{host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)}.unwrap();
+    let event=unsafe{CreateEventW(None,false,false,None)}.unwrap();
+    let mut tick=0u64;
+    let mut submit=|list:&HostList| {
+        tick+=1;
+        unsafe{
+            if let Err(e) = list.list.Close() {
+                panic!("B10_CLOSE_FAILURE submission={tick} error={e:?} debug={:?}",host.log_messages());
+            }
+            let command:ID3D12CommandList=list.list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(command)]);
+            queue.Signal(&fence,tick).unwrap();
+            fence.SetEventOnCompletion(tick,event).unwrap();
+            assert_eq!(WaitForSingleObject(event,INFINITE).0,0);
+        }
+    };
+    use std::time::Instant;
+    let physical = std::env::var("DEV2_DIRECT_SOURCE_AMD").as_deref()==Ok("1");
+    if physical { assert_eq!(u32::from_le_bytes(host.adapter_id()[..4].try_into().unwrap()),0x1002); }
+    println!("B5_DIRECT_ADAPTER id={:?} physical={physical}",host.adapter_id());
+    let hz=unsafe{queue.GetTimestampFrequency().unwrap()};
+    assert!(hz>0);
+    let mut stamps:Option<ID3D12QueryHeap>=None;
+    unsafe {host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+        Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:2,NodeMask:0,
+    },&mut stamps).unwrap();}
+    let stamps=stamps.unwrap();
+    let stamp_back=host.read_back_buffer(16).unwrap();
+    for data_seed in [0u32, 1] {
+    for format in [28,71,98] {
+      for size in [256u32,1024,2048] {
+        let (width,height)=(size,size);
+        let desc=D3D12_RESOURCE_DESC {
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:u64::from(width),Height:height,
+            DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT(format),
+            SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},..Default::default()
+        };
+        let mut footprint=D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let(mut rows,mut row,mut len)=(0u32,0u64,0u64);
+        unsafe {host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut footprint),Some(&mut rows),Some(&mut row),Some(&mut len));}
+        let fp=footprint.Footprint;
+        assert!(rows>0 && len>0 && len+512<=SIZE);
+        assert!(row<=u64::from(fp.RowPitch));
+        let source=placed(SOURCE);
+        let (upload,ptr)=host.upload_buffer(len).unwrap();
+        let pattern:Vec<u8>=(0..len as usize).map(|i|(i.wrapping_mul(if data_seed == 0 {37} else {113})^(i>>6)^(i>>16)^(data_seed as usize * 157)) as u8).collect();
+        unsafe { std::ptr::copy_nonoverlapping(pattern.as_ptr(),ptr,pattern.len()); }
+        let seed=host.new_list().unwrap();
+        unsafe { seed.list.CopyBufferRegion(&source.buffer,512,&upload,0,len); }
+        println!("B10_STAGE seed shape={width}x{height}");
+        submit(&seed);
+        let guest=crate::resource::PlacedFootprint::direct_source_test_native(&fp);
+        assert_eq!(guest.bytes(),Some(len));
+        let rb=host.read_back_buffer(len).unwrap();
+        let mut run=|| {
+            let mut tex:Option<ID3D12Resource>=None;
+            unsafe {host.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES {
+                Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()
+            },D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+                Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:u64::from(width),Height:height,
+                DepthOrArraySize:1,MipLevels:1,Format:DXGI_FORMAT(format),
+                SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},..Default::default()
+            },D3D12_RESOURCE_STATE_COPY_DEST,None,&mut tex).unwrap();}
+            let tex=tex.unwrap();
+            let list=host.new_list().unwrap();
+            let start=Instant::now();
+            unsafe {list.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0);}
+            let activated=false;
+            let (buffer,offset)=(list.b10_baseline_staged_source((SOURCE+512) as usize,len as usize,source.clone()).unwrap(),0);
+            let prep=start.elapsed().as_nanos();
+            assert_eq!(offset,if activated{512}else{0});
+            let from=D3D12_TEXTURE_COPY_LOCATION{
+                pResource:unsafe{std::mem::transmute_copy(&buffer)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:offset,Footprint:fp}}
+            };
+            let to=D3D12_TEXTURE_COPY_LOCATION{
+                pResource:unsafe{std::mem::transmute_copy(&tex)},Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+            };
+            unsafe {list.list.CopyTextureRegion(&to,0,0,0,&from,None);}
+            list.ran(crate::waits::COPIES);
+            unsafe {
+                list.list.EndQuery(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
+                list.list.ResolveQueryData(&stamps,D3D12_QUERY_TYPE_TIMESTAMP,0,2,&stamp_back,0);
+            }
+            let record=start.elapsed().as_nanos();
+            println!("B10_STAGE timed shape={width}x{height}");
+            submit(&list);
+            let total=start.elapsed().as_nanos();
+            let mut stamp_ptr=std::ptr::null_mut();
+            let gpu_ns=unsafe {
+                stamp_back.Map(0,None,Some(&mut stamp_ptr)).unwrap();
+                let a=stamp_ptr.cast::<u64>().read();let b=stamp_ptr.cast::<u64>().add(1).read();
+                stamp_back.Unmap(0,None);
+                u128::from(b.checked_sub(a).expect("ordered GPU timestamps"))*1_000_000_000/u128::from(hz)
+            };
+            assert!(gpu_ns>0);
+            // Full readback on a separate submission, outside candidate timing.
+            let check=host.new_list().unwrap();
+            let back=D3D12_TEXTURE_COPY_LOCATION{
+                pResource:unsafe{std::mem::transmute_copy(&rb)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:0,Footprint:fp}}
+            };
+            unsafe {
+                check.list.ResourceBarrier(&[transition(&tex,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                check.list.CopyTextureRegion(&back,0,0,0,&to,None);
+            }
+            println!("B10_STAGE verify shape={width}x{height}");
+            submit(&check);
+            let mut data=std::ptr::null_mut();
+            unsafe {
+                host.device.GetDeviceRemovedReason().unwrap();
+                rb.Map(0,None,Some(&mut data)).unwrap();
+                let got=std::slice::from_raw_parts(data.cast::<u8>(),len as usize);
+                for y in 0..rows as usize {
+                    let at=y*fp.RowPitch as usize;
+                    assert_eq!(&got[at..at+row as usize],&pattern[at..at+row as usize]);
+                }
+                rb.Unmap(0,None);
+            }
+            (prep,record,total,gpu_ns,activated)
+        };
+        run(); run();
+        let (prep,record,total,gpu,activated)=run();
+        println!("B10_INDEPENDENT seed={data_seed} format={format} size={size} bytes={len} prep_ns={prep} record_ns={record} total_ns={total} gpu_ns={gpu} activated={activated} exact=1");
+      }
+    }
+    }
+    unsafe {windows::Win32::Foundation::CloseHandle(event).unwrap();}
+}
