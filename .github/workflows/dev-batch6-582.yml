@@ -1,0 +1,22 @@
+name: Dev batch6 borrowed remap run qualification
+on:
+  push:
+    branches: ['dev/batch6-582-remap-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p victory-hle --all-targets
+          cargo test --locked --release -p victory-hle --lib batch6_remap_paired -- --nocapture --test-threads=1 2>&1 | tee remap.log
+          test "$(grep -c 'BATCH6_REMAP mode=' remap.log)" = 128
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: remap-evidence
+          path: remap.log
