@@ -1,14 +1,14 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "444b3853b0f63c7867cb42f876cb3466eeb1e4b7",
-  "baseline": "d1416efbb16102d1ad25e2d7a2b38ae10648a642",
-  "test_family": "Source-independent singleton staged upload physical replay, exact sparse route and matched A/A",
+  "candidate": "cff629c394fb151ca5b1a271a659ae77323bcaa9",
+  "baseline": "99b6d0b83fbf9be5a29b0f8a893633fbeed133a9",
+  "test_family": "Fresh current-main ordered CardPlan physical diagnosis; independent 16384 frame replay and strict A/A",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host/semantic_feed.rs": "e7872a760868dc42b4e620a09c87c1d699228748",
-    "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
-    "crates/victory-gpu/src/host/send.rs": "6349fa7fe07030c266a661b60a451c2d42f9f324"
+    "crates/victory-gpu/src/host/send/native_event.rs": "e850fb42010e4e9de6064c9046e17502e66b3539",
+    "crates/victory-gpu/src/host.rs": "db385f599380ab79aff6e92209b8914b3ccaee13",
+    "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec"
   },
   "inputs": {
-    "job/windows.ps1": "47a0e710340f8316b8b324df638436812d4bfa7e"
+    "job/windows.ps1": "8c439ba69b31e0d371a157ac24fe836e4e32ca74"
   }
 }
