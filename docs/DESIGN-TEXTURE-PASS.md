@@ -103,3 +103,7 @@ draws in the run before it):
 - Seen: fewer textures that arrive late or sharpen late. No new flicker.
 
 If frame time goes up or lock waits do: the change comes out and is kept as `docs/tried/texture-pass-thread.patch`.
+
+### Experimental direct texture source
+
+`VICTORY_TEXTURE_DIRECT_SOURCE=1` opts in to whole, exact-footprint copies from retained placed buffers into ready private committed 2D textures. Region, alias, unsupported format, unaligned, and initialization cases retain staging. Readbacks are unchanged. Off by default.

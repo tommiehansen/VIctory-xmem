@@ -704,6 +704,18 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    #[cfg(windows)]
+    pub(crate) fn exact_host_copy(&self, native: &windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT) -> bool {
+        self.format == native.Format.0 as u32 && self.width == native.Width
+            && self.height == native.Height && self.depth == native.Depth
+            && self.row_pitch == native.RowPitch
+    }
+
+    #[cfg(all(windows, test))]
+    pub(crate) fn direct_source_test_footprint(height: u32) -> Self {
+        Self { offset: 0, format: 28, width: 64, height, depth: 1, row_pitch: 256 }
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -4272,6 +4284,10 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    pub(crate) fn private_copy_target(&self) -> bool {
+        self.piece.is_none() && self.base == 0
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
@@ -4756,6 +4772,18 @@ fn host_texture_in(
         });
     }
     texture.map(|t| (t, castable_r9g9b9e5, applied_casts, override_state))
+}
+
+/// A private committed title texture with a known, non-wrapping allocation.
+#[cfg(windows)]
+pub(crate) fn direct_texture_copy_span(this: This) -> Option<(u64, u64)> {
+    if this.is_null() { return None; }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || !matches!(&r.backing, Backing::Committed(_)) { return None; }
+    texture_layout(&r.desc)?;
+    let len = footprint(&r.desc)?.size;
+    let start = r.data() as u64;
+    (len != 0 && start != 0 && start.checked_add(len).is_some()).then_some((start, len))
 }
 
 /// A texture's console memory and description; `None` for buffers.
