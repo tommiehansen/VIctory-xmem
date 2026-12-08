@@ -89,6 +89,8 @@ use crate::object::This;
 
 pub(crate) mod lean_real;
 mod decoded_cache;
+#[cfg(test)]
+mod decoded_cache_bench;
 use decoded_cache::DecodedCache;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
