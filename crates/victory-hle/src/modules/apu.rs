@@ -1035,4 +1035,92 @@ mod tests {
             }
         }
     }
+
+    // Concurrent producers share a stream; each PCM packet must match the order of returned slots.
+    #[test]
+    fn batch15_apu_concurrent_producers_exact() {
+        use std::sync::Barrier;
+        use windows_sys::Win32::System::Threading::WaitForSingleObject;
+        const PACKETS: usize = 12;
+        const FRAMES: usize = 960;
+        const BYTES: usize = FRAMES * 8;
+        let tone: Vec<f32> = (0..FRAMES * 2)
+            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut packet = [0u8; 1500];
+        let n = encoder.encode(&tone, FRAMES, &mut packet).unwrap();
+        for round in 0..8 {
+            let input = ConnectInput {
+                process: DECODE_OPUS, streams: 2, commands_per_stream: 16,
+                memory: (4096 + PACKETS * BYTES) as u32, frames_per_output: 0, options: RESULT_EVENT,
+            };
+            let mut output = ConnectOutput { memory: std::ptr::null_mut(), result_event: std::ptr::null_mut() };
+            let mut handle = std::ptr::null_mut();
+            assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+            assert!(!output.result_event.is_null());
+            let base = output.memory.cast::<u8>();
+            unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, n) };
+            let activate = Activate {
+                id: id(ACTIVATE, 0), channels: 2, init_length: 0, init: std::ptr::null(),
+                start_pitch: 1.0, processing_length: 0, processing: std::ptr::null_mut(),
+            };
+            assert_eq!(XApuEnqueueCommand(handle, (&raw const activate).cast(), std::ptr::null_mut()), S_OK);
+            let mut result = std::mem::MaybeUninit::<ApuResult>::zeroed();
+            assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+            let error = unsafe { result.assume_init() }.error;
+            assert_eq!(error, S_OK);
+            let barrier = Barrier::new(3);
+            let address = base as usize;
+            let connection = handle as usize;
+            std::thread::scope(|scope| {
+                for producer in 0..2 {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        for i in 0..PACKETS/2 {
+                            let sequence = producer * (PACKETS/2) + i;
+                            let mut command_id = id(PROCESS, 0);
+                            command_id.sequence = sequence as u32;
+                            command_id.options = SIGNAL;
+                            let command = Process {
+                                id: command_id, pitch_ramp: 0.0, target_pitch: 1.0,
+                                first_frame: 0, frame_count: FRAMES as u32, input_length: n as u32,
+                                input: address as *const u8, output_length: BYTES as u32,
+                                output: (address as *mut u8).wrapping_add(4096 + sequence * BYTES),
+                            };
+                            assert_eq!(XApuEnqueueCommand(connection as *mut Connection, (&raw const command).cast(), std::ptr::null_mut()), S_OK);
+                        }
+                    });
+                }
+                barrier.wait();
+            });
+            assert_eq!(XApuGetResultCount(handle, std::ptr::null_mut()), PACKETS as u32);
+            assert_eq!(unsafe { WaitForSingleObject(output.result_event, 1000) }, 0);
+            let mut decoder = OpusDecoder::new(48_000, 2).unwrap();
+            let mut pcm = vec![0.0f32; MAX_FRAMES * 2];
+            let mut seen = [false; PACKETS];
+            let mut last = [None; 2];
+            for _ in 0..PACKETS {
+                assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), S_OK);
+                let row = unsafe { result.assume_init() };
+                let (kind, stream, sequence, error, frames, bytes) =
+                    (row.id.kind, row.id.stream, row.id.sequence as usize, row.error, row.frames, row.output_length);
+                assert_eq!((kind, stream, error, frames, bytes), (PROCESS, 0, S_OK, FRAMES as u32, BYTES as u32));
+                assert!(sequence < PACKETS && !seen[sequence]);
+                seen[sequence] = true;
+                let producer = sequence / (PACKETS/2);
+                if let Some(previous) = last[producer] { assert_eq!(sequence, previous + 1); }
+                last[producer] = Some(sequence);
+                assert_eq!(decoder.decode(&packet[..n], MAX_FRAMES, &mut pcm).unwrap(), FRAMES);
+                let expected: Vec<_> = pcm[..FRAMES*2].iter().flat_map(|x| x.to_le_bytes()).collect();
+                let actual = unsafe { std::slice::from_raw_parts(base.wrapping_add(4096 + sequence * BYTES), BYTES) };
+                assert_eq!(actual, expected.as_slice(), "round {round}, sequence {sequence}");
+            }
+            assert!(seen.into_iter().all(|v| v));
+            assert_eq!(XApuDequeueResult(handle, result.as_mut_ptr()), PENDING_RESULTS);
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+        println!("BATCH15_APU_CONCURRENT_EXACT workers={} rounds=8 packets=96", decode_threads());
+    }
 }
