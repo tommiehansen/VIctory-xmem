@@ -82,7 +82,9 @@ pub(super) fn allows(s:&mut Shader,c:usize,scope:V,lo:V,hi:V,width:u32)->V{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[cfg(windows)]
     use super::super::{HostShader,host::{Dispatch,Host,Root,View},bitcode::Term};
+    #[cfg(windows)]
     use crate::native::HwStage;
 
     #[test]
@@ -98,6 +100,7 @@ mod tests{
         assert!(encode(None,&[]).unwrap().iter().all(|&x|x==0));
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore="explicit WARP qualification"]
     fn dr15_native_scope_shader_warp_exact(){
