@@ -2688,6 +2688,27 @@ mod tests {
     }
 
     #[test]
+    fn camera_axes_reach_current_reading_with_or_without_one_pad() {
+        for one_pad in [false, true] {
+            let (hub, host) = fake_with(one_pad);
+            let device = if one_pad { FALLBACK } else { 0 };
+            for (x, y) in [(0.8, -0.5), (-0.4, 0.9), (0.0, 0.0)] {
+                host.lock().unwrap().pads[0] = Some(PadState {
+                    left_y: 0.5,
+                    right_x: x,
+                    right_y: y,
+                    ..Default::default()
+                });
+                hub.poll();
+                let reading = current(hub, GAMEPAD_KIND, device).unwrap();
+                let p = pad(reading);
+                assert_eq!((p.right_x, p.right_y, p.left_y), (x, y, 0.5));
+                release(reading);
+            }
+        }
+    }
+
+    #[test]
     fn a_host_pad_feeds_the_one_pad_which_never_goes() {
         let (hub, host) = fake_with(true);
         let log = Log::default();
