@@ -2,7 +2,7 @@ import os,pathlib,subprocess,json,hashlib,shutil,re
 root=pathlib.Path(os.environ['RUNNER_TEMP'])/'batch16-readback-arena-source'
 payload=pathlib.Path(os.environ['CI_ARTIFACT_DIR'])
 root.mkdir()
-for arm,pin,blob in [('A','f0e71590bf19688f0a4ffbd6355eaf9187b0d843','0441342db2ad486142019396a2feb48030d6be3b'),('B','0788d41f0c145467919d0c31eb4d241261630831','f5ecc4a2a364018be838419f366de9938aa2b282')]:
+for arm,pin,blob in [('A','f0e71590bf19688f0a4ffbd6355eaf9187b0d843','0441342db2ad486142019396a2feb48030d6be3b'),('B','f0d744391edcea47a8d6c5456c17630eb0e44a43','841d7105ccb2300099329183e5fc653b13aacac4')]:
     env=dict(os.environ,CARGO_INCREMENTAL='0',CARGO_TARGET_DIR=str(root/('target-'+arm)),VICTORY_D3D12_WARP='1',VICTORY_WARP='1',VICTORY_D3D12_DEBUG='1')
     tree=root/arm;tree.mkdir()
     def git(*args):return subprocess.check_output(['git','-C',str(tree),*args],text=True).strip()
