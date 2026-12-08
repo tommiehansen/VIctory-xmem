@@ -1192,6 +1192,62 @@ pub(crate) fn run_joined(host: &Host, lists: Vec<Option<ID3D12CommandList>>, cut
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "explicit recording-owned readback allocation benchmark"]
+    fn batch16_readback_arena_exact() {
+        use std::{collections::HashSet, time::Instant};
+        use windows::core::Interface;
+        let host = super::host().expect("actual D3D12 adapter");
+        let shapes = [(16usize, 1usize, 32usize), (80, 1, 96), (256, 3, 288), (2560, 1, 2592), (8192, 1, 8224)];
+        for variant in [0u32, 1] {
+            for (kind, &(row, rows, pitch)) in shapes.iter().enumerate() {
+                let src_pitch = row.next_multiple_of(256);
+                let bytes = src_pitch * rows;
+                let stride = pitch * rows + 32;
+                for regions in [1usize, 2, 8, 32, 128, 160] {
+                    let list = host.new_list().expect("host list");
+                    for sample in 0..8 {
+                        let mut out = vec![0xa5u8; stride * regions];
+                        let mut expected = out.clone();
+                        let (upload, ptr) = list.upload(host, (bytes*regions) as u64).expect("upload");
+                        for r in 0..regions {
+                            for y in 0..rows {
+                                for x in 0..row {
+                                    let value=(variant.wrapping_mul(65537) ^ (sample as u32).wrapping_mul(257) ^ (r as u32).wrapping_mul(17) ^ ((y*row+x) as u32)).rotate_left((x%13) as u32) as u8;
+                                    unsafe { ptr.add(r*bytes+y*src_pitch+x).write(value); }
+                                    expected[r*stride+y*pitch+x]=value;
+                                }
+                            }
+                        }
+                        let mut unique=HashSet::new();
+                        let started=Instant::now();
+                        for r in 0..regions {
+                            let (buffer,offset)=if bytes==256 { list.read_back_slice(host,bytes as u64) } else { host.read_back_buffer(bytes as u64).map(|b|(b,0)) }.expect("readback slice");
+                            unique.insert(buffer.as_raw() as usize);
+                            assert_eq!(offset%512,0);
+                            assert!(unsafe { buffer.GetDesc() }.Width >= offset + bytes as u64);
+                            unsafe { list.list.CopyBufferRegion(&buffer,offset,&upload,(r*bytes) as u64,bytes as u64); }
+                            list.ran_buf_copy();
+                            if offset==0 { list.defer_read_back(buffer,out.as_mut_ptr().wrapping_add(r*stride),[row,rows,pitch]); } else { list.defer_read_back_at(buffer,offset as usize,out.as_mut_ptr().wrapping_add(r*stride),[row,rows,pitch]); }
+                        }
+                        list.close();
+                        let record_ns=started.elapsed().as_nanos();
+                        let submit=Instant::now();
+                        host.execute(&[&list]);
+                        let submit_ns=submit.elapsed().as_nanos();
+                        let wall_ns=started.elapsed().as_nanos();
+                        assert_eq!(out,expected);
+                        let buffers=unique.len();
+                        assert_eq!(buffers, if bytes == 256 && regions > 2 { 3+regions.saturating_sub(129) } else { regions });
+                        println!("BATCH16_READBACK_ARENA variant={variant} kind={kind} regions={regions} sample={sample} buffers={buffers} bytes={} record_ns={record_ns} submit_ns={submit_ns} wall_ns={wall_ns}",bytes*regions);
+                        list.reset();
+                    }
+                }
+            }
+        }
+    }
+
+
     /// A joint stands before the list each cut names, and nothing moves.
     #[test]
     fn joints_go_before_the_lists_that_begin_parts() {

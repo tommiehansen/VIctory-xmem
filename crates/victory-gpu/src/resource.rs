@@ -5803,6 +5803,89 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+    // exact full and partial texture readback through the production caller
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "explicit title texture readback oracle"]
+    fn batch16_title_mixed_texture_readback_exact() {
+        let _host=crate::host::host().expect("actual D3D12 adapter");
+        let null=std::ptr::null();
+        let iid=&RESOURCE_IIDS[0];
+        let mut image=null;
+        assert_eq!(create_committed(null,&PROPERTIES,0,&texture(4,4,28,1),0x400,null.cast(),iid,&mut image),S_OK);
+        let source=test_buffer(1024);
+        let dest=test_buffer(1024*160);
+        let (src,_)=buffer_bytes(source).unwrap();
+        let (dst,n)=buffer_bytes(dest).unwrap();
+        let allocator_iid=guid(0x6102dee4,0xaf59,0x4b09,[0xb9,0x99,0xb4,0x4d,0x73,0xf0,0x9b,0x24]);
+        let list_iid=guid(0x5b160d0f,0xac1b,0x4185,[0x8b,0xa8,0xb3,0xae,0x42,0xa5,0xa4,0x55]);
+        let queue_iid=guid(0x0ec870a6,0x5d7e,0x4c22,[0x8c,0xfc,0x5b,0xaa,0xe0,0x76,0x16,0xed]);
+        let mut queue=null;
+        let queue_desc=[0u32;4];
+        assert_eq!(crate::queue::create(null,queue_desc.as_ptr().cast(),&queue_iid,&mut queue),S_OK);
+        let mut allocator=null;
+        let mut list=null;
+        assert_eq!(crate::list::create_allocator(null,0,&allocator_iid,&mut allocator),S_OK);
+        assert_eq!(crate::list::create_list(null,0,0,allocator,null,&list_iid,&mut list),S_OK);
+        #[repr(C)]
+        struct Location {
+            resource: This,
+            kind: u32,
+            footprint: PlacedFootprint,
+        }
+        let full=PlacedFootprint { offset:0,format:28,width:4,height:4,depth:1,row_pitch:256 };
+        let image_location=Location { resource:image,kind:0,footprint:full };
+        let src_location=Location { resource:source,kind:1,footprint:full };
+        type Copy=extern "system" fn(This,*const Location,u32,u32,u32,*const Location,*const u8);
+        let copy=slot::<Copy>(list,0x80);
+        let close=slot::<extern "system" fn(This)->HRESULT>(list,0x48);
+        let reset=slot::<extern "system" fn(This,This,This)->HRESULT>(list,0x50);
+        let release=|o:This|slot::<extern "system" fn(This)->u32>(o,0x10)(o);
+        for variant in [0u32,1] {
+            for mode in [0u32,1,2] { for regions in [1usize,2,8,32,128,160] {
+                // Use a fresh recording and fresh source values for each case.
+                let mut expected=vec![0xa5u8;n as usize];
+                unsafe {
+                    dst.write_bytes(0xa5,n as usize);
+                    for i in 0..1024 {
+                        src.add(i).write((i as u32*17+variant*31+mode*19+regions as u32) as u8);
+                    }
+                }
+                copy(list,&image_location,0,0,0,&src_location,null.cast());
+                assert_eq!(close(list),S_OK);
+                slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
+                crate::queue::before_sync();
+                crate::host::settle_for_fence();
+                assert_eq!(reset(list,allocator,null),S_OK);
+                for i in 0..regions {
+                    let partial = match mode { 0 => true, 1 => i%2==1, _ => i%17!=0 };
+                    let (width,height,origin) = if partial {(2u32,1u32,1usize)} else {(4,4,0)};
+                    // Every fifth copy overwrites bytes from the preceding copy.
+                    let destination = if i%5==4 { (i-1)*1024 } else { i*1024 };
+                    let footprint=PlacedFootprint{offset:destination as u64,width,height,..full};
+                    let target=Location{resource:dest,kind:1,footprint};
+                    let box_=[1u32,1,0,3,2,1];
+                    copy(list,&target,0,0,0,&image_location,if partial {box_.as_ptr().cast()} else {null.cast()});
+                    for y in 0..height as usize {
+                        for x in 0..width as usize*4 {
+                            expected[destination+y*256+x]=unsafe { src.add((origin+y)*256+origin*4+x).read() };
+                        }
+                    }
+                }
+                assert_eq!(close(list),S_OK);
+                slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
+                // Drain thin translation and settle the actual submitted flight before observation.
+                crate::queue::before_sync();
+                crate::host::settle_for_fence();
+                assert_eq!(unsafe { std::slice::from_raw_parts(dst,n as usize) },expected.as_slice(),"variant={variant} regions={regions}");
+                assert_eq!(reset(list,allocator,null),S_OK);
+                println!("BATCH16_TITLE_MIXED_TEXTURE_EXACT variant={variant} mode={mode} regions={regions} bytes={n}");
+            }}
+        }
+        for object in [list,allocator,queue,source,dest,image] { assert_eq!(release(object),0); }
+    }
+
+
     use super::*;
     use crate::object::slot;
 
