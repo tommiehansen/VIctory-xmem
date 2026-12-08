@@ -5,9 +5,9 @@ out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 git init -q "$RUNNER_TEMP/mesh-hook-review"
 cd "$RUNNER_TEMP/mesh-hook-review"
-git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 8d7ce0ef6362adf7f853e29cbb4790ab5d23c5ff
+git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git e97eaf79280b2118d76d0ba29127398ed67db0d3
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "8d7ce0ef6362adf7f853e29cbb4790ab5d23c5ff"
+test "$(git rev-parse HEAD)" = "e97eaf79280b2118d76d0ba29127398ed67db0d3"
 git rev-parse HEAD > "$out/candidate.source.txt"
 sha256sum crates/victory-gpu/src/{host.rs,host/mesh_stamps.rs,draw.rs,pipeline/host.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
@@ -34,7 +34,16 @@ sha256sum "$out"/{mesh,pixel}.{hlsl,dxil} > "$out/mesh-fixture.sha256"
 export DEV2_MESH_MS_DXIL="$(cygpath -w "$out/mesh.dxil")"
 export DEV2_MESH_PS_DXIL="$(cygpath -w "$out/pixel.dxil")"
 export VICTORY_D3D12_WARP=1 VICTORY_MESH_TIMESTAMPS=1
-for test in b9_mesh_query_pool_actual_fence b9_mesh_query_actual_dispatches b9_mesh_host_occurrence_hooks b9_mesh_production_hook_dispatches; do
+"$out/candidate.exe" --list | tr -d '\r' > "$out/test-list.txt"
+for test in b9_mesh_query_pool_actual_fence b9_mesh_query_actual_dispatches b9_mesh_host_occurrence_hooks b9_mesh_production_hook_dispatches b9_mesh_recovered_fence_hooks b9_mesh_host_disabled_hooks; do
+  grep -Fx "host::mesh_stamps::tests::$test: test" "$out/test-list.txt"
+done
+for name in host::dr20_fence_oracle::failed_event_registration_must_not_reach_retirement host::dr20_fence_oracle::completion_interval_excludes_removed_sentinel; do
+  grep -Fx "$name: test" "$out/test-list.txt"
+  "$out/candidate.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/${name##*::}.log"
+  grep -F '1 passed; 0 failed' "$out/${name##*::}.log"
+done
+for test in b9_mesh_query_pool_actual_fence b9_mesh_query_actual_dispatches b9_mesh_host_occurrence_hooks b9_mesh_production_hook_dispatches b9_mesh_recovered_fence_hooks; do
   "$out/candidate.exe" --exact "host::mesh_stamps::tests::$test" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/$test.log"
   grep -F '1 passed; 0 failed' "$out/$test.log"
 done
@@ -44,6 +53,9 @@ grep -F B9_MESH_HOST_HOOKS_EXACT "$out/b9_mesh_host_occurrence_hooks.log"
 grep -F B9_MESH_PRODUCTION_HOOK_DISPATCH_EXACT "$out/b9_mesh_production_hook_dispatches.log"
 VICTORY_MESH_TIMESTAMPS=0 "$out/candidate.exe" --exact host::mesh_stamps::tests::b9_mesh_host_disabled_hooks --ignored --nocapture --test-threads=1 2>&1 | tee "$out/disabled.log"
 grep -F B9_MESH_DISABLED_EXACT "$out/disabled.log"
+grep -F "B9_MESH_RECOVERED_FENCE_EXACT groups=24 samples=1 released=1" "$out/b9_mesh_recovered_fence_hooks.log"
+grep -F "DR20_FENCE_FALLBACK actual pending fence" "$out/b9_mesh_recovered_fence_hooks.log"
+grep -F "1 passed; 0 failed" "$out/disabled.log"
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
 if ($LASTEXITCODE -ne 0) { throw "Windows diagnostic review failed: $LASTEXITCODE" }
