@@ -4909,6 +4909,11 @@ impl<T: Clone> Ledger<T> {
         self.at = seq;
         let n = self.frees.partition_point(|f| f.0 < seq);
         if n == 0 { return; }
+        if n >= 16 && n <= 64 && (16..=256).contains(&self.map.len())
+            && self.try_bounded_disjoint_frees(n)
+        {
+            return;
+        }
         for (_, lo, hi) in self.frees.drain(..n) {
             let width = hi.saturating_sub(lo);
             if width == 0 || self.map.is_empty() { continue; }
@@ -4922,6 +4927,41 @@ impl<T: Clone> Ledger<T> {
                 self.version += 1;
             }
         }
+    }
+
+    // disjoint address-ordered ranges can share one discovery scan.
+    // retain the original free order, per-range version bumps and drop ownership.
+    #[inline(never)]
+    fn try_bounded_disjoint_frees(&mut self, n: usize) -> bool {
+        let due = &self.frees[..n];
+        if due.iter().any(|&(_, lo, hi)| lo >= hi)
+            || due.windows(2).any(|w| w[0].2 > w[1].1)
+        {
+            return false;
+        }
+        let mut keys = [(0usize, 0usize, 0u64); 256];
+        let mut count = 0;
+        for (ordinal, &va) in self.map.keys().enumerate() {
+            let at = due.partition_point(|&(_, lo, _)| lo <= va);
+            if at != 0 && va < due[at - 1].2 {
+                keys[count] = (at - 1, ordinal, va);
+                count += 1;
+            }
+        }
+        keys[..count].sort_unstable();
+        let mut pos = 0;
+        for index in 0..n {
+            let mut blas = false;
+            while pos < count && keys[pos].0 == index {
+                if let Some(placed) = self.map.remove(&keys[pos].2) {
+                    blas |= placed.blas;
+                }
+                pos += 1;
+            }
+            if blas { self.version += 1; }
+        }
+        self.frees.drain(..n);
+        true
     }
 
     /// The events of call `seq`, in their order.
@@ -12106,6 +12146,38 @@ mod tests {
                     assert!(a.map.iter().all(|(key, value)| b.map.get(key).is_some_and(|v| v.serial == value.serial && v.host == value.host)));
                     assert_eq!(a.frees,b.frees);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn ledger_bounded_disjoint_frees_match_original_with_mixed_and_surviving_entries() {
+        for mode in 0..5 {
+            let make = || {
+                let mut ledger = Ledger::new();
+                for i in 0..128u64 {
+                    let va = 0x10000 + i * 128;
+                    let mut placed = Placed::new(i + 1, i + 100, i % 3 != 0, 0, Vec::new());
+                    placed.seq = 1;
+                    ledger.map.insert(va, placed);
+                }
+                for i in (0..32u64).rev() {
+                    let lo = 0x10000 + i * 256;
+                    let hi = lo + if mode == 1 { 384 } else if mode == 2 { 0 } else { 128 };
+                    ledger.free(2, if mode == 3 { 0x20000 - lo } else { lo }, hi);
+                }
+                ledger.free(4, 0x10000, 0x20000);
+                ledger
+            };
+            let mut a = make();
+            let mut b = make();
+            for seq in [3, 5] {
+                collecting_catch_up(&mut a, seq);
+                b.catch_up(seq);
+                assert_eq!((a.at, a.version, a.map.len(), &a.frees),
+                           (b.at, b.version, b.map.len(), &b.frees));
+                assert!(a.map.iter().all(|(k, p)| b.map.get(k).is_some_and(|q|
+                    (p.serial, p.host, p.blas) == (q.serial, q.host, q.blas))));
             }
         }
     }
