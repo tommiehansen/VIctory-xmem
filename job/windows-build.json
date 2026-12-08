@@ -1,0 +1,15 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "candidate": "a780658b4a042c07bb85a69579a02cd1a2a4d0d5",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "test_family": "SGM exact production conservative journal alternating full-half and sustained fallback",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/host/semantic_feed.rs": "6830005dbdfabd42e0247abaf37ddc57925d1bb3",
+    "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
+    "validation/dr15-journal-assess.py": "e51670d213ea43bc743c8ef1fb3adcbaab020cb6",
+    "crates/victory-gpu/src/semantic_heap.rs": "e0631f39c9b8a6acc1eee78fe1a3cde843bda84f"
+  },
+  "inputs": {
+    "job/windows.ps1": "225f1f8d93aa4c34e56bbe673cb982a930befd66"
+  }
+}
