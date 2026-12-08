@@ -1,0 +1,64 @@
+name: HWRT exact physical wave32 test export
+on:
+  push:
+    branches:
+      - hwrt/research-wave32-export-f31bd1a5
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arm: baseline
+            pin: f31bd1a5dbca386a3a3bb755f040b56abc4d49ac
+          - arm: foundation
+            pin: 305dfcb828b253566b99edf4a9022ff6b87c5271
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.pin }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Apply exact test-only adapter guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.pin }}"
+          path=crates/victory-shader/src/emit/waterfall_tests.rs
+          test "$(git hash-object "$path")" = 647c0aeeedd4d863af218d6c1a4d5a85cf86a6cb
+          git show 38125d4c4d87e9e8c57e7a0273194d06df79bb4b:"$path" > "$path"
+          test "$(git hash-object "$path")" = cad39be5ff766be4d11e27a497ec341eb9c84876
+          test "$(git diff --name-only)" = "$path"
+          git diff --check
+      - name: Build original tests without running on WARP
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-shader --lib --no-run --message-format=json > cargo.json
+          python - <<'PY'
+          import json, pathlib, shutil, hashlib
+          payload=pathlib.Path("payload")
+          payload.mkdir()
+          targets=[]
+          for line in open("cargo.json",encoding="utf-8"):
+              row=json.loads(line)
+              if row.get("reason")=="compiler-artifact" and row.get("profile",{}).get("test") and row.get("executable"):
+                  targets.append(row["executable"])
+          assert len(targets)==1, targets
+          dest=payload/"shader-tests.exe"
+          shutil.copyfile(targets[0],dest)
+          (payload/"source.txt").write_text("base=${{ matrix.pin }}\nfixture=38125d4c4d87e9e8c57e7a0273194d06df79bb4b\nsha256="+hashlib.sha256(dest.read_bytes()).hexdigest()+"\n")
+          PY
+          ./payload/shader-tests.exe --list > payload/tests.txt
+          grep -F 'emit::size_tests::a_reused_descriptor_register_read_only_behind_its_flag: test' payload/tests.txt
+          grep -F 'emit::waterfall_tests::immediate_sampler_chosen_by_control_flow: test' payload/tests.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: physical-wave32-${{ matrix.arm }}
+          path: payload/
+          if-no-files-found: error
