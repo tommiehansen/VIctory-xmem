@@ -1,0 +1,12 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "48ab05acb178af41b184746da66d155dc430e799",
+  "inputs": {
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2",
+    "job/export.py": "3ec3f721a685e02d9e4a3f67592a7f96f80a1820",
+    "job/fixture.rs": "98cce857a88fa6485d009ccadf3646c98fd70432",
+    "job/timestamps.rs": "00e1a88c3ed69dde460eb0cc5b558b3f349788d5"
+  },
+  "test_family": "ordinary-stencil-prelude-exact-and-timestamps"
+}
