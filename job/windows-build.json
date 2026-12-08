@@ -3,6 +3,6 @@
   "baseline": "cad7816b3b59a0384f4d52e27651b2ad04e09a7a",
   "candidate": "8c38f35681fc499310c60c2e871726293e46ae8a",
   "inputs": {
-    "job/windows.ps1": "3e2c0d7a447848acef49076055d5bfc1e7d2fafa"
+    "job/windows.ps1": "b17c824ef71baeea2e6b45db278313d3f295c7eb"
   }
 }

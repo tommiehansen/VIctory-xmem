@@ -45,31 +45,6 @@ print('DEV2_ATOMIC_BROAD_SELECTED',len(names))
 PY
 mkdir -p "$out/corpus"
 while IFS= read -r name; do
-  name="${name%
-  "$out/candidate.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/corpus/$short.log"
-  grep -F '1 passed; 0 failed' "$out/corpus/$short.log"
-done < "$out/selected-tests.txt"
-python - "$out" <<'PY'
-import json,re,sys
-from pathlib import Path
-out=Path(sys.argv[1])
-rows=[]
-for path in sorted((out/'corpus').glob('*.log')):
- for line in path.read_text().splitlines():
-  if 'DEV2_ATOMIC_CENSUS ' not in line: continue
-  row={k:int(v) for k,v in re.findall(r'([a-z_]+)=(\d+)',line)}
-  assert 'adds' in row and 'loop_leads' in row and row['external_proof']==0
-  rows.append(row)
-assert rows
-assert len(list((out/'corpus').glob('*.log')))==len((out/'selected-tests.txt').read_text().splitlines())
-summary={'tests':len(list((out/'corpus').glob('*.log'))),'lowerings':len(rows),'atomic_lowerings':sum(r['adds']>0 for r in rows),'adds':sum(r['adds'] for r in rows),'nonreturning':sum(r['nonreturning'] for r in rows),'local_leads':sum(r['local_leads'] for r in rows),'loop_leads':sum(r['loop_leads'] for r in rows),'external_proof':0}
-(out/'census.json').write_text(json.dumps(summary,indent=2))
-print('DEV2_ATOMIC_BROAD_RESULT',json.dumps(summary))
-PY
-'@
-& 'C:/Program Files/Git/bin/bash.exe' -lc $script
-if ($LASTEXITCODE -ne 0) { throw "Decoded atomic loop and broad corpus census failed: $LASTEXITCODE" }
-\r'}"
   grep -Fx "$name: test" "$out/test-list.txt"
   short="${name//::/_}"
   "$out/candidate.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/corpus/$short.log"
@@ -87,6 +62,7 @@ for path in sorted((out/'corpus').glob('*.log')):
   assert 'adds' in row and 'loop_leads' in row and row['external_proof']==0
   rows.append(row)
 assert rows
+assert len(list((out/'corpus').glob('*.log')))==len((out/'selected-tests.txt').read_text().splitlines())
 summary={'tests':len(list((out/'corpus').glob('*.log'))),'lowerings':len(rows),'atomic_lowerings':sum(r['adds']>0 for r in rows),'adds':sum(r['adds'] for r in rows),'nonreturning':sum(r['nonreturning'] for r in rows),'local_leads':sum(r['local_leads'] for r in rows),'loop_leads':sum(r['loop_leads'] for r in rows),'external_proof':0}
 (out/'census.json').write_text(json.dumps(summary,indent=2))
 print('DEV2_ATOMIC_BROAD_RESULT',json.dumps(summary))
