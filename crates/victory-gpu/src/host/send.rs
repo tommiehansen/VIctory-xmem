@@ -78,6 +78,74 @@ fn pass(host: &Host) -> Option<&'static Pass> {
     .as_ref()
 }
 
+// One group per independent destination, using only existing root UAVs.
+const FUSED_DESTINATIONS: usize = 16;
+const FUSED_SCATTER: &str = r#"
+#define RS "RootConstants(num32BitConstants=20, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), UAV(u4), UAV(u5), UAV(u6), UAV(u7), UAV(u8), UAV(u9), UAV(u10), UAV(u11), UAV(u12), UAV(u13), UAV(u14), UAV(u15)"
+cbuffer Parts : register(b0) { uint4 offsets[4]; uint4 counts; };
+ByteAddressBuffer pairs : register(t0);
+RWByteAddressBuffer card0 : register(u0);
+RWByteAddressBuffer card1 : register(u1);
+RWByteAddressBuffer card2 : register(u2);
+RWByteAddressBuffer card3 : register(u3);
+RWByteAddressBuffer card4 : register(u4);
+RWByteAddressBuffer card5 : register(u5);
+RWByteAddressBuffer card6 : register(u6);
+RWByteAddressBuffer card7 : register(u7);
+RWByteAddressBuffer card8 : register(u8);
+RWByteAddressBuffer card9 : register(u9);
+RWByteAddressBuffer card10 : register(u10);
+RWByteAddressBuffer card11 : register(u11);
+RWByteAddressBuffer card12 : register(u12);
+RWByteAddressBuffer card13 : register(u13);
+RWByteAddressBuffer card14 : register(u14);
+RWByteAddressBuffer card15 : register(u15);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID) {
+    uint d = group.y;
+    uint count = (counts[d >> 2] >> ((d & 3u) * 8u)) & 255u;
+    if (id.x >= count) return;
+    uint2 p = pairs.Load2(offsets[d >> 2][d & 3u] + id.x * 8u);
+    switch (d) {
+    case 0: card0.Store(p.x, p.y); break;
+    case 1: card1.Store(p.x, p.y); break;
+    case 2: card2.Store(p.x, p.y); break;
+    case 3: card3.Store(p.x, p.y); break;
+    case 4: card4.Store(p.x, p.y); break;
+    case 5: card5.Store(p.x, p.y); break;
+    case 6: card6.Store(p.x, p.y); break;
+    case 7: card7.Store(p.x, p.y); break;
+    case 8: card8.Store(p.x, p.y); break;
+    case 9: card9.Store(p.x, p.y); break;
+    case 10: card10.Store(p.x, p.y); break;
+    case 11: card11.Store(p.x, p.y); break;
+    case 12: card12.Store(p.x, p.y); break;
+    case 13: card13.Store(p.x, p.y); break;
+    case 14: card14.Store(p.x, p.y); break;
+    case 15: card15.Store(p.x, p.y); break;
+    }
+}
+"#;
+
+fn fused_pass(host: &Host) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let code = compile(FUSED_SCATTER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+        // SAFETY: the embedded root signature and shader outlive creation.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).ok()?;
+            name(&pso, || "victory: fused independent changed-word sends".into());
+            Some(Pass { root, pso })
+        }
+    }).as_ref()
+}
+
 /// Memory a submission's sends come from, mapped.
 pub(super) struct Memory {
     buffer: ID3D12Resource,
@@ -418,6 +486,31 @@ pub(super) fn take(
 }
 
 impl Own {
+    // Only complete groups of small sends to distinct two-sided committed buffers.
+    // These are created by two_sided from shared_buffer/uav_buffer, not placed aliases.
+    fn fused_eligible(&self, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> bool {
+        let n = dirty.len();
+        if n < FUSED_DESTINATIONS || n > 256 || n != self.copies.len() || n % FUSED_DESTINATIONS != 0 {
+            return false;
+        }
+        let mut spans = [(0u64, 0u64); 256];
+        for (i, ((shadow, _), copy)) in dirty.iter().zip(&self.copies).enumerate() {
+            let (at, words) = copy.pairs;
+            if words == 0 || words > 64 || at > u64::from(u32::MAX) - u64::from(words) * 8
+                || shadow.card_side().is_none()
+            {
+                return false;
+            }
+            // SAFETY: a live buffer owned by this two-sided shadow.
+            let start = unsafe { shadow.buffer.GetGPUVirtualAddress() };
+            let Some(end) = start.checked_add(shadow.width()) else { return false };
+            if start == 0 || end <= start { return false; }
+            spans[i] = (start,end);
+        }
+        spans[..n].sort_unstable();
+        !spans[..n].windows(2).any(|w| w[0].1 > w[1].0)
+    }
+
     /// Records the sends into `list`; the copies start in the common state.
     ///
     /// # Safety
@@ -446,7 +539,23 @@ impl Own {
             if !first.is_empty() {
                 list.ResourceBarrier(&first);
             }
-            if let Some(pass) = pass(host)
+            if self.fused_eligible(dirty) && let Some(fused) = fused_pass(host) {
+                list.SetComputeRootSignature(&fused.root);
+                list.SetPipelineState(&fused.pso);
+                list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+                for (destinations, copies) in dirty.chunks_exact(FUSED_DESTINATIONS)
+                    .zip(self.copies.chunks_exact(FUSED_DESTINATIONS))
+                {
+                    let mut constants = [0u32; 20];
+                    for (i, ((shadow, _), copy)) in destinations.iter().zip(copies).enumerate() {
+                        constants[i] = copy.pairs.0 as u32;
+                        constants[16 + i / 4] |= copy.pairs.1 << ((i % 4) * 8);
+                        list.SetComputeRootUnorderedAccessView(2 + i as u32, shadow.buffer.GetGPUVirtualAddress());
+                    }
+                    list.SetComputeRoot32BitConstants(0, 20, constants.as_ptr().cast(), 0);
+                    list.Dispatch(1, FUSED_DESTINATIONS as u32, 1);
+                }
+            } else if let Some(pass) = pass(host)
                 && self.copies.iter().any(|c| c.pairs.1 > 0)
             {
                 list.SetComputeRootSignature(&pass.root);
