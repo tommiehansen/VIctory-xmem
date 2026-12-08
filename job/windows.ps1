@@ -33,7 +33,15 @@ grep -Fx "$name: test" "$out/victory-shader.test-list.txt"
 "$out/victory-shader.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/translated.log"
 test "$(grep -c 'B9_TRANSLATED_MASK bits=' "$out/translated.log")" -eq 240
 grep -F '1 passed; 0 failed' "$out/translated.log"
-"$out/victory-gpu.exe" --exact draw::tests::quad_mask_classifies_whole_zero_and_partial_quads --nocapture --test-threads=1 2>&1 | tee "$out/selector.log"
+selector_suffix=quad_mask_classifies_whole_zero_and_partial_quads
+mapfile -t selector_matches < <(grep -E "(^|::)${selector_suffix}: test$" "$out/victory-gpu.test-list.txt" | sed 's/: test$//')
+if [[ "${#selector_matches[@]}" -ne 1 ]]; then
+  echo "Expected exactly one selector test in verified candidate binary; found ${#selector_matches[@]}" >&2
+  cat "$out/victory-gpu.test-list.txt" >&2
+  exit 1
+fi
+printf 'B9_SELECTOR_TEST=%s\n' "${selector_matches[0]}"
+"$out/victory-gpu.exe" --exact "${selector_matches[0]}" --nocapture --test-threads=1 2>&1 | tee "$out/selector.log"
 grep -F '1 passed; 0 failed' "$out/selector.log"
 cargo check --locked -p victory-gpu --features diagnostics 2>&1 | tee "$out/diagnostics-check.log"
 echo DEV2_858_CURRENT_WARP_EXACT selector=844 translated=240 refused=3
