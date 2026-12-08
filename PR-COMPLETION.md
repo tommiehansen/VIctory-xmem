@@ -95,3 +95,6 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 
 
 **Dev #866 handoff:** [qualified shared dependency and exact latest-main source](DEV-866-MAINCAD-DEPENDENCY-HANDOFF.md). Previous base12b7860f WARP/native9/9 each PASS; new main cad7816b, identical place.rs and runtime patch blobs; fresh common production3353c60c, fixture9a2b72cf, latest integration qualification pending. Dev2 may prepare both #724 arms with same new production pin; no new-base performance claim or duplicate PR. Preserve current timestamp integrity policy.
+
+
+**P0 #856 CPU PASS; pre-review:** [latest-main source/evidence](DEV-856-MAIN677-HANDOFF.md). All 48/48 CPU paired wins, Facts +22.6046%, all +44.4023%, 1024 exact paired masks and 128 exact process outputs. New exact delivery6dc09394 on 677d43a, shader compiler inputs identical to tested cad7816b. WARP48165864799 pending; Lead/PR review source-equivalence before publication. No stale-base claim or publication yet.
