@@ -3061,6 +3061,7 @@ struct CardPlan {
     list: Prelude,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    native: Option<send::native_event::Batch>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4713,16 +4714,21 @@ impl Host {
     /// the last submission goes to their card side (a list of ours, run
     /// now; the submission's lists follow it on the queue). `None` if there
     /// is nothing to do.
-    fn card_before(&self) -> Option<CardPlan> {
+    fn card_before(&self, native: Option<send::native_event::Batch>) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let dirty = crate::shadow::card_dirty();
         gathering.end();
-        if dirty.is_empty() {
+        if dirty.is_empty() && native.is_none() {
             return None;
+        }
+        if let Some(upload) = &native {
+            if dirty.iter().any(|(shadow, _)| &shadow.buffer == upload.destination()) {
+                fail(format_args!("native upload aliases legacy card send"));
+            }
         }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = send::take(self, &dirty);
+        let own = if dirty.is_empty() { None } else { send::take(self, &dirty) };
         taking.end();
         let kept = CARD_LISTS.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let Some(sync) = kept.or_else(|| self.make_prelude()) else {
@@ -4741,6 +4747,9 @@ impl Host {
                 list.Reset(allocator, None)?;
                 if let Some(own) = &own {
                     own.record(self, list, &dirty);
+                }
+                if let Some(upload) = &native {
+                    upload.record(list);
                 }
                 for (shadow, ranges) in &dirty {
                     let Some(staging) = shadow.card_side() else {
@@ -4778,6 +4787,7 @@ impl Host {
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             list: sync,
             sends: own.map(send::Own::memory),
+            native,
         })
     }
 
@@ -4785,6 +4795,10 @@ impl Host {
     fn card_done(&self, plan: CardPlan) {
         if let Some(memory) = plan.sends {
             send::give_back(memory);
+        }
+        if let Some(native) = plan.native {
+            // Native batches are admitted only by the checked synchronous path.
+            unsafe { native.finish(); }
         }
         CARD_LISTS
             .lock()
@@ -4910,7 +4924,17 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false, true);
+        let _ = self.submit(runs, &[], false, true, None);
+    }
+
+    /// Explicit exclusive native replica. Not a title-address admission API.
+    /// The caller records a single closed consumer of this private buffer,
+    /// without GPU writes or other aliases; the cut is the original producer
+    /// boundary. No async or joined submission until those contracts qualify.
+    unsafe fn execute_native(&self, list: &HostList, replica: &mut send::native_event::Replica,
+                             cut: send::native_event::Cut) {
+        crate::queue::before_sync();
+        let _ = self.submit(&[list], &[], false, true, Some((replica, cut)));
     }
 
     /// A queue's submission with [`Flight`]: the host lists `lists`, taken
@@ -4950,7 +4974,7 @@ impl Host {
                 .chain(order.iter().map(|&i| lists[i].host()))
                 .collect();
             let parts: Vec<usize> = parts.iter().map(|part| part + riders.len()).collect();
-            self.submit(&runs, &parts, true, true)
+            self.submit(&runs, &parts, true, true, None)
         };
         let Some((submitted, sent)) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -5014,7 +5038,7 @@ impl Host {
         late_threads();
         // Host-only display/present/FSR4 lists never read the title's descriptor
         // heap, so skip triggering a synchronous heap-sync round on Present.
-        let Some((submitted, sent)) = self.submit(&[list], &[], true, false) else {
+        let Some((submitted, sent)) = self.submit(&[list], &[], true, false, None) else {
             return 0;
         };
         let number = sent.number;
@@ -5101,7 +5125,10 @@ impl Host {
         parts: &[usize],
         late: bool,
         sync_heaps: bool,
+        native: Option<(&mut send::native_event::Replica, send::native_event::Cut)>,
     ) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        let native_mode = native.is_some();
+        assert!(!native_mode || (!late && parts.is_empty() && runs.len() == 1));
         let called = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -5296,7 +5323,10 @@ impl Host {
         stage.next("submit: copies in the card's memory");
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists.
-        let card = self.card_before();
+        let native = native.and_then(|(replica, cut)| {
+            replica.prepare(cut).unwrap_or_else(|_| fail(format_args!("native producer cut is no longer valid")))
+        });
+        let card = self.card_before(native);
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -5461,6 +5491,15 @@ impl Host {
                     working(true);
                 }
                 Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+            }
+        }
+        // Do not recycle an explicit native arena on an unobserved fence.
+        // This is a local native lifetime check, not a change to the
+        // upstream synchronous wait policy or the external #870 work.
+        if native_mode {
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if completed == u64::MAX || completed < *submitted {
+                fail(format_args!("native consumer completion was not observed"));
             }
         }
         let _ = &firsts;
