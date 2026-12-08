@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Cross-branch Windows compiler-object snapshots for public validation."""
+import base64
 import hashlib
 import json
 import os
@@ -68,6 +69,19 @@ def inventory(root):
 		files[rel] = {"size": size, "sha256": sha(path)}
 	return files
 
+def exporter_root(script):
+	match = re.search(r"(?m)^\s*\$root\s*=\s*Join-Path\s+\$env:RUNNER_TEMP\s+'([A-Za-z0-9_.-]+)'\s*$", script)
+	return match.group(1).lower() if match else None
+
+def producer_root(commit):
+	path = "/contents/job/windows.ps1?" + urllib.parse.urlencode({"ref": commit})
+	try:
+		obj = api(path)
+		require(obj.get("encoding") == "base64", "unknown exporter encoding")
+		return exporter_root(base64.b64decode(obj["content"]).decode("utf-8-sig"))
+	except (OSError, ValueError, KeyError, UnicodeError):
+		return None
+
 def plan():
 	require(os.name == "nt" and os.environ.get("RUNNER_ARCH") == "X64", "Windows x64 cache only")
 	ROOT.mkdir(parents=True, exist_ok=True)
@@ -79,7 +93,13 @@ def plan():
 		print("WINDOWS_COMPILER_CACHE disabled: declared cold-compile protocol")
 		return
 	try:
-		items = api("/actions/artifacts?" + urllib.parse.urlencode({"name": NAME, "per_page": 40}))["artifacts"]
+		current_branch = os.environ.get("GITHUB_REF_NAME", "")
+		hwrt = current_branch.lower().startswith("ci-windows/hwrt-")
+		root = exporter_root(pathlib.Path("job/windows.ps1").read_text(encoding="utf-8-sig")) if hwrt else None
+		if hwrt:
+			require(root is not None, "HWRT exporter must declare stable build root")
+			print(f"WINDOWS_COMPILER_CACHE affinity root={root}")
+		items = api("/actions/artifacts?" + urllib.parse.urlencode({"name": NAME, "per_page": 100 if hwrt else 40}))["artifacts"]
 		for artifact in sorted(items, key=lambda a: a["id"], reverse=True):
 			if artifact["name"] != NAME or artifact["expired"] or artifact["size_in_bytes"] > MAX_BYTES + 32*1024*1024:
 				continue
@@ -87,6 +107,13 @@ def plan():
 			rid = producer.get("id")
 			if not rid or rid == RUN:
 				continue
+			if hwrt:
+				# Rust keys include source/build paths. Never download an unrelated
+				# owner's newest snapshot merely because its artifact is recent.
+				if not str(producer.get("head_branch", "")).lower().startswith("ci-windows/hwrt-"):
+					continue
+				if not producer.get("head_sha") or producer_root(producer["head_sha"]) != root:
+					continue
 			run = api(f"/actions/runs/{rid}")
 			if run["path"] != ".github/workflows/ci-windows-export.yml" or run["head_sha"] != producer.get("head_sha") or not run["head_branch"].startswith("ci-windows/"):
 				continue
@@ -96,7 +123,7 @@ def plan():
 				continue
 			(ROOT / "producer.json").write_text(json.dumps({"run_id": rid, "attempt": run["run_attempt"], "artifact_id": artifact["id"], "queue_sha": run["head_sha"]}), encoding="utf-8")
 			out("GITHUB_OUTPUT", run_id=rid)
-			print(f"WINDOWS_COMPILER_CACHE found prior snapshot run={rid} bytes={artifact['size_in_bytes']}")
+			print(f"WINDOWS_COMPILER_CACHE found prior snapshot run={rid} bytes={artifact['size_in_bytes']} root={root or 'legacy'}")
 			return
 	except (OSError, ValueError, KeyError) as err:
 		print(f"::warning::Compiler-cache lookup unavailable; clean compile: {type(err).__name__}")
