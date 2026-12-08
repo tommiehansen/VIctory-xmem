@@ -94,11 +94,16 @@ def plan():
 		return
 	try:
 		current_branch = os.environ.get("GITHUB_REF_NAME", "")
-		hwrt = current_branch.lower().startswith("ci-windows/hwrt-")
+		pin_path = pathlib.Path("job/windows-cache-source.json")
+		pin = json.loads(pin_path.read_text(encoding="utf-8")) if pin_path.is_file() else None
+		hwrt = pin is not None or current_branch.lower().startswith("ci-windows/hwrt-")
 		root = exporter_root(pathlib.Path("job/windows.ps1").read_text(encoding="utf-8-sig")) if hwrt else None
 		if hwrt:
 			require(root is not None, "HWRT exporter must declare stable build root")
 			print(f"WINDOWS_COMPILER_CACHE affinity root={root}")
+		if pin is not None:
+			require(set(pin) == {"run_id", "artifact_id", "queue_sha", "archive_digest", "root"} and pin["root"] == root, "invalid pinned cache source")
+			print(f"WINDOWS_COMPILER_CACHE pinned geometry predecessor run={pin['run_id']}")
 		items = api("/actions/artifacts?" + urllib.parse.urlencode({"name": NAME, "per_page": 100 if hwrt else 40}))["artifacts"]
 		for artifact in sorted(items, key=lambda a: a["id"], reverse=True):
 			if artifact["name"] != NAME or artifact["expired"] or artifact["size_in_bytes"] > MAX_BYTES + 32*1024*1024:
@@ -106,6 +111,8 @@ def plan():
 			producer = artifact.get("workflow_run") or {}
 			rid = producer.get("id")
 			if not rid or rid == RUN:
+				continue
+			if pin is not None and (rid != pin["run_id"] or artifact["id"] != pin["artifact_id"] or producer.get("head_sha") != pin["queue_sha"] or artifact.get("digest") != pin["archive_digest"]):
 				continue
 			if hwrt:
 				# Rust keys include source/build paths. Never download an unrelated

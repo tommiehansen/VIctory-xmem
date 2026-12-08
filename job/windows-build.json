@@ -4,6 +4,7 @@
   "candidate": "4589d0c110b042a1bfd9fee26179c190fd9f9c3a",
   "production": "d714bb18a50bd0a5f7d21f63b79e533b37545ffa",
   "inputs": {
-    "job/windows.ps1": "bb63fb57425bccaf6efdc1d85139a492ccd46a98"
+    "job/windows.ps1": "bb63fb57425bccaf6efdc1d85139a492ccd46a98",
+    "job/windows-cache-source.json": "ea0c0fee202ed5147c037a0dcfa985163fc6341d"
   }
 }
