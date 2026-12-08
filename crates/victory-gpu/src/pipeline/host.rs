@@ -1534,13 +1534,14 @@ void main(out vertices V v[3],out indices uint3 t[1]){
         let stage=|stage,hw_stage,dxil,pixel| Arc::new(Shader {
             stage,hash:format!("pr-root-graphics-{stage}"),material_fields:None,
             container:Vec::new(),ambient:None,probe:None,bake:false,
+            quad:std::sync::OnceLock::new(),
             translated:std::sync::OnceLock::from(Some(Translated{
                 host:HostShader {
                     stage:hw_stage,dxil,user_data:Vec::new(),samplers:Vec::new(),static_samplers:Vec::new(),
                     root_cbvs:Vec::new(),root_srvs:if pixel{vec![0]}else{Vec::new()},
                     root_uavs:if pixel{vec![1]}else{Vec::new()},root_indexed_views:Vec::new(),half_views:Vec::new(),
                 },threads:None,used:Vec::new(),tables:crate::draw::TablePlan::new(&[],&[]),
-                stores:pixel,stores_by_address:false,
+                stores:pixel,writes_uav:pixel,stores_by_address:false,
             })),
         });
         let vs=stage("vertex",HwStage::Vs,compile(&dxc,dir.path(),VS,"vs_6_6"),false);
@@ -1567,7 +1568,7 @@ void main(out vertices V v[3],out indices uint3 t[1]){
         const N:usize=64;
         let rb=host.read_back_buffer((N*1024+64) as u64).unwrap();
         for (kind,shaders) in [("graphics",vec![vs,ps.clone()]),("mesh",vec![ms,ps])] {
-            let p=HostPipeline::new(&shaders,Some(&g)).expect("actual root table graphics PSO");
+            let p=HostPipeline::new(&shaders,Some(&g),false).expect("actual root table graphics PSO");
             assert_eq!(p.mesh,kind=="mesh");
             let ps=p.stages.last().unwrap();
             let srv=ps.root_srvs[0].1;
