@@ -438,7 +438,7 @@ impl<'a> Lower<'a> {
             40,
             &[high, top],
         );
-        let (handle, byte) = self.memory(low, high, guard, false);
+        let (handle, byte) = self.memory(low, high, guard, 0);
         let mapped = self.page_there.expect("memory says");
         (handle, byte, mapped)
     }
