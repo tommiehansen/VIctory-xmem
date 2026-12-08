@@ -74,7 +74,7 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 
 **Dev Batch 13 — published #856:** [full evidence](DEV-BATCH13-BITCODE-HANDOFF.md), exact 7157578d; optimizer −52.97%, full arithmetic lowering −18.64%, 128 exact process outputs, 48/48 CPU paired wins, 12/12 selected WARP tests; historical result; current #856 conflicts. Prior details preserved in Git history.
 
-**#858 → #893 → [#898](https://github.com/lobomfz/VIctory-xmem/pull/898):** current draft clean, 59e8a6fc on 677d43a. cad7816 WARP 1084 exact +3 refusals; CPU median -33.13..-39.94%, 69/72 wins; first-block positive timings and AA outlier need review. Latest-base physical and qualification pending. Old #893 closed.
+**#858 → #893 → [#898](https://github.com/lobomfz/VIctory-xmem/pull/898):** clean Draft 59e8a6fc on 677d43a. Current-base WARP48169547163 1084 exact +3 refusals; CPU48169578823 576 raw rows independently recomputed, 72/72 paired wins, medians -39.47..-55.33%, max |AA median| 1.80%, max individual |AA| 43.54%; no discards. Updated public PR evidence; physical current-base correctness and explicit unsupported RayQuery/coverage test pending.
 
 
 **Dev #747 — published [#864](https://github.com/lobomfz/VIctory-xmem/pull/864):** [handoff](DEV-BATCH12-747-HANDOFF.md), exact df89ec2e (production a3b1ae3d), 3/3 tests each WARP/RX9060XT, 4 dispatches, 64+64 exact texels and 4 refusals. Original fork commits credited; #665 still uses ordinary binding. No FPS claim.
@@ -94,7 +94,7 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 **P0 #837 → [#890](https://github.com/lobomfz/VIctory-xmem/pull/890) — RESOLVED:** [Dev delivery](DEV-MAIN12B-837-HANDOFF.md), exact 420e8fb2 on 12b7860f; full Mesa compile, 2,827,009 boundary cases +400,000 allocations, physical native 60 samples/40,529,920 exact words. User explicitly authorized replacement PRs and closure of old conflicts after qualification. #890 verified open/Ready/mergeable clean, old #837 closed with reference to #890; new PR references #837. No force or history rewrite. Remaining draft qualifications #898/#899/#900. [Live checkpoint](PR1-CUTOVER-CHECKPOINT.md).
 
 
-**Dev #866 handoff:** [dependency evidence](DEV-866-MAINCAD-DEPENDENCY-HANDOFF.md); 3353c60c common source, integration gate pending. No duplicate PR.
+**Dev #866 handoff:** [dependency evidence](DEV-866-MAINCAD-DEPENDENCY-HANDOFF.md); 3353c60c common source; fresh main677 Windows48169873174 9/9 exact, native48172118671 queued. No duplicate PR.
 
 
 **#856 → [#897](https://github.com/lobomfz/VIctory-xmem/pull/897) RESOLVED:** c744095a on 677d43a, exact shader input equivalence to qualified 0e61479a; 48/48 CPU wins, +44.40% throughput, WARP 12/12. PR #1 updated evidence and promoted Ready, verified mergeable; old #856 closed and linked. [Review](DEV-856-MAIN677-HANDOFF.md). User: PR #1 sole final-review and upstream publication owner; no Lead final-review gate. All substantive qualification gates remain.
