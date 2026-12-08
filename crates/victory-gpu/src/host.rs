@@ -425,6 +425,10 @@ fn start_sweep() {
                 std::thread::sleep(std::time::Duration::from_millis(1000));
                 if host().is_some() {
                     sweep();
+                    static RECLAIM_DYNAMIC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    if *RECLAIM_DYNAMIC.get_or_init(|| crate::switch::on("VICTORY_RECLAIM_DYNAMIC")) {
+                        let _ = crate::descriptor::with_view_heap(|heap| heap.reclaim_free_dynamic_budgeted());
+                    }
                 }
             });
     });

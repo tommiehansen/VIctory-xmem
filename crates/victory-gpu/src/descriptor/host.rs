@@ -208,6 +208,8 @@ pub(crate) struct HostHeap {
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
+    /// Independent cursor for bounded idle-slot reclamation.
+    reclaim_cursor: std::sync::atomic::AtomicU32,
     /// How many dynamic slots are free (changed under `next`'s lock): with
     /// fewer than a table needs, the search is not made. Once the world
     /// had taken them all, every later table of the frame searched every
@@ -2511,6 +2513,7 @@ impl HostHeap {
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
+            reclaim_cursor: std::sync::atomic::AtomicU32::new(0),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
@@ -3996,6 +3999,70 @@ impl HostHeap {
                 .store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
             slots.fill(false);
         }
+    }
+
+    /// Claim under the allocator lock, but null and retire outside it.
+    fn reclaim_free_dynamic_window(&self, scan: usize, try_only: bool) -> ReclaimWork {
+        use std::sync::TryLockError;
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.sampler || self.dynamic == 0 {
+            return ReclaimWork::default();
+        }
+        let (claimed, scanned) = {
+            let mut guard = if try_only {
+                match self.next.try_lock() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::Poisoned(err)) => err.into_inner(),
+                    Err(TryLockError::WouldBlock) => return ReclaimWork::default(),
+                }
+            } else {
+                self.next.lock().unwrap_or_else(|e| e.into_inner())
+            };
+            let cursor = self.reclaim_cursor.load(Relaxed) as usize;
+            let (claimed, next, scanned) = claim_idle_dynamic(&mut guard.1, cursor, scan, 128, |at| {
+                self.kept[self.count as usize + at]
+                    .try_lock()
+                    .is_ok_and(|slot| slot.is_some())
+            });
+            self.reclaim_cursor.store(next as u32, Relaxed);
+            self.free.fetch_sub(claimed.len() as u32, Relaxed);
+            (claimed, scanned)
+        };
+        // No allocator can publish a replacement while these slots are claimed.
+        for &at in &claimed {
+            self.make_null(self.count + at as u32);
+        }
+        if !claimed.is_empty() {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            for &at in &claimed {
+                guard.1[at] = false;
+            }
+            self.free.fetch_add(claimed.len() as u32, Relaxed);
+            self.too_long.store(u32::MAX, Relaxed);
+        }
+        ReclaimWork { reclaimed: claimed.len(), scanned }
+    }
+
+    #[cfg(test)]
+    fn reclaim_free_dynamic(&self) -> usize {
+        self.reclaim_free_dynamic_window(8192, false).reclaimed
+    }
+
+    /// Bound unproductive scanning independently of the time and reclaim caps.
+    /// A busy allocator stops the sweep without moving its cursor.
+    pub(crate) fn reclaim_free_dynamic_budgeted(&self) -> usize {
+        let start = std::time::Instant::now();
+        let work = reclaim_budgeted(
+            |scan| self.reclaim_free_dynamic_window(scan, true),
+            || start.elapsed() >= std::time::Duration::from_millis(1),
+        );
+        tracing::debug!(
+            reclaimed = work.reclaimed,
+            scanned = work.scanned,
+            elapsed_us = start.elapsed().as_micros() as u64,
+            "idle dynamic descriptor sweep"
+        );
+        work.reclaimed
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -6959,6 +7026,69 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
 }
 
+const RECLAIM_SCAN_WINDOW: usize = 2048;
+const RECLAIM_WASTED_SCAN_BUDGET: usize = 8192;
+
+#[derive(Default, Debug, PartialEq, Eq)]
+struct ReclaimWork {
+    reclaimed: usize,
+    scanned: usize,
+}
+
+/// Keep the 4096-slot dense backlog cap, but bound clean/taken/locked slots
+/// visited across a sweep. A zero scan means the allocator was unavailable.
+fn reclaim_budgeted(
+    mut batch: impl FnMut(usize) -> ReclaimWork,
+    mut expired: impl FnMut() -> bool,
+) -> ReclaimWork {
+    let mut total = ReclaimWork::default();
+    for _ in 0..32 {
+        let remaining = RECLAIM_WASTED_SCAN_BUDGET - (total.scanned - total.reclaimed);
+        if remaining == 0 || expired() {
+            break;
+        }
+        let work = batch(remaining.min(RECLAIM_SCAN_WINDOW));
+        if work.scanned == 0 {
+            break;
+        }
+        total.reclaimed += work.reclaimed;
+        total.scanned += work.scanned;
+    }
+    total
+}
+
+/// Claim only free slots with a retained resource; return the first unvisited
+/// slot so bounded sweeps make progress even when a window is dense.
+fn claim_idle_dynamic(
+    taken: &mut [bool],
+    cursor: usize,
+    scan: usize,
+    limit: usize,
+    mut dirty: impl FnMut(usize) -> bool,
+) -> (Vec<usize>, usize, usize) {
+    if taken.is_empty() || limit == 0 || scan == 0 {
+        return (Vec::new(), cursor, 0);
+    }
+    let mut at = cursor % taken.len();
+    let mut claimed = Vec::new();
+    let mut scanned = 0;
+    for _ in 0..scan.min(taken.len()) {
+        scanned += 1;
+        if !taken[at] && dirty(at) {
+            taken[at] = true;
+            claimed.push(at);
+        }
+        at += 1;
+        if at == taken.len() {
+            at = 0;
+        }
+        if claimed.len() == limit {
+            break;
+        }
+    }
+    (claimed, at, scanned)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8394,5 +8524,108 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![2]
         );
+    }
+}
+
+#[cfg(test)]
+mod batch7_reclaim_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::Instant;
+
+    #[test]
+    fn batch7_actual_reclaim_lifetime_and_cost() {
+        let host=host().expect("WARP host");
+        let heap=HostHeap::new(false,4).expect("real descriptor heap");
+        let (buffer,_)=host.shared_buffer(4096).expect("live buffer");
+        let (other,_)=host.shared_buffer(4096).expect("different buffer");
+        let live=heap.dynamic(1).unwrap();
+        heap.raw_at(live,&buffer,0,4096);
+        let before=heap.reclaim_cursor.load(Relaxed);
+        let guard=heap.next.lock().unwrap();
+        assert_eq!(heap.reclaim_free_dynamic_window(2048,true),ReclaimWork::default());
+        assert_eq!(heap.reclaim_cursor.load(Relaxed),before);
+        drop(guard);
+        let full_free=heap.free.load(Relaxed);
+        for stride in [0u32,64,2]{
+            let measure=|candidate:bool|{
+                const N:u32=8192;
+                let first=heap.dynamic(N).expect("fixture slots");
+                let dirty=if stride==0{Vec::new()}else{(first..first+N).step_by(stride as usize).collect::<Vec<_>>()};
+                for &at in &dirty{heap.raw_at(at,&buffer,0,4096);}
+                heap.release(first,N);
+                assert_eq!(heap.free.load(Relaxed),full_free);
+                heap.reclaim_cursor.store(first-heap.count,Relaxed);
+                heap.next.lock().unwrap().0=first-heap.count;
+                let start=Instant::now();
+                // Main has no free-slot maintenance at all. The historical
+                // legacy sweep is not a valid current-main baseline.
+                let reclaimed=if candidate{heap.reclaim_free_dynamic_budgeted()}else{0};
+                let sweep_ns=start.elapsed().as_nanos();
+                let mut samples=Vec::new();
+                for i in 0..256 {
+                    let started=Instant::now();
+                    let at=heap.dynamic(4).expect("four free slots");
+                    for index in at..at+4{
+                        heap.raw_at(index,if i%2==0{&buffer}else{&other},0,4096);
+                    }
+                    heap.release(at,4);
+                    samples.push(started.elapsed().as_nanos());
+                }
+                let total_ns=start.elapsed().as_nanos();
+                assert!(heap.kept_in(live).is_some());
+                assert_eq!(heap.free.load(Relaxed),full_free);
+                assert!(reclaimed<=dirty.len()&&reclaimed<=4096);
+                if candidate&&stride==64{assert!(reclaimed>0);}
+                samples.sort_unstable();
+                let p99=samples[(samples.len()-1)*99/100];
+                for at in first..first+N{if heap.kept_in(at).is_some(){heap.make_null(at);}}
+                (total_ns,sweep_ns,p99,reclaimed)
+            };
+            let _=(measure(false),measure(true));
+            for block in 0..16 {
+                let (a,b)=if block%2==0{(measure(false),measure(true))}else{let b=measure(true);(measure(false),b)};
+                println!("BATCH7_RECLAIM stride={stride} pair={block} base_total={} candidate_total={} base_sweep={} candidate_sweep={} base_p99={} candidate_p99={} reclaimed={} exact",a.0,b.0,a.1,b.1,a.2,b.2,b.3);
+            }
+        }
+        // Real concurrent allocator pressure: clean slots cannot create
+        // useful reclamation work and all live slots must stay allocated.
+        for block in 0..16 {
+            let measure=|candidate:bool|{
+                let ready=std::sync::Barrier::new(2);
+                let start=Instant::now();
+                let mut samples=std::thread::scope(|scope|{
+                    let worker=scope.spawn(||{
+                        let mut samples=Vec::new();
+                        for _ in 0..8{
+                            ready.wait();
+                            for _ in 0..256{
+                                let began=Instant::now();
+                                let first=heap.dynamic(4).unwrap();
+                                heap.release(first,4);
+                                samples.push(began.elapsed().as_nanos());
+                            }
+                            ready.wait();
+                        }
+                        samples
+                    });
+                    for _ in 0..8{
+                        ready.wait();
+                        if candidate{assert_eq!(heap.reclaim_free_dynamic_budgeted(),0);}
+                        ready.wait();
+                    }
+                    worker.join().unwrap()
+                });
+                let total=start.elapsed().as_nanos();
+                samples.sort_unstable();
+                assert_eq!(heap.free.load(Relaxed),full_free);
+                assert!(heap.kept_in(live).is_some());
+                (total,samples[(samples.len()-1)*99/100],*samples.last().unwrap())
+            };
+            let (a,b)=if block%2==0{(measure(false),measure(true))}else{let b=measure(true);(measure(false),b)};
+            println!("BATCH7_RECLAIM_CONTEND pair={block} base_total={} candidate_total={} base_p99={} candidate_p99={} base_max={} candidate_max={} exact",a.0,b.0,a.1,b.1,a.2,b.2);
+        }
+        heap.release(live,1);
+        assert_eq!(heap.free.load(Relaxed),heap.dynamic);
     }
 }

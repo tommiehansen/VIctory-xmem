@@ -1,0 +1,26 @@
+name: Dev batch7 released dynamic descriptor reclamation
+on:
+  push:
+    branches: ['dev/batch7-579-reclaim-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p victory-gpu --all-targets
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+          cargo test --locked --release -p victory-gpu --lib batch7_actual_reclaim_lifetime_and_cost -- --nocapture --test-threads=1 2>&1 | tee reclaim.log
+          test "$(grep -c 'BATCH7_RECLAIM stride=' reclaim.log)" = 48
+          test "$(grep -c 'BATCH7_RECLAIM_CONTEND pair=' reclaim.log)" = 16
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: reclaim-evidence
+          path: reclaim.log
