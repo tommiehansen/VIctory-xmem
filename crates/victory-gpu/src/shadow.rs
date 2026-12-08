@@ -2308,4 +2308,51 @@ fn prc_direct_shadow_fill_paired() {
         std::mem::forget(held);
         std::mem::forget(src);
     }
+    // Unaffected known and direct-copy arms, paired with the current-main implementation.
+    for size in [128usize << 10, 1usize << 20] {
+        for mode in 0..3 {
+            let src: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let start = src.as_ptr() as usize;
+            let mut initial = src.clone();
+            if mode == 1 { initial[32..36].fill(0xff); }
+            if mode == 2 { initial.fill(0xcd); }
+            let mut held = initial.clone();
+            let shadow = Shadow::unbacked(start as u64, held.as_mut_ptr(), size as u64);
+            if mode != 2 { shadow.keep_stores(); }
+            let card = shadow.card.as_ref().unwrap();
+            let mut measure = |candidate: bool| {
+                let mut elapsed = 0u128;
+                for _ in 0..16 {
+                    card.dirty.lock().unwrap().clear();
+                    held.copy_from_slice(&initial);
+                    let begun = std::time::Instant::now();
+                    let got = if candidate { shadow.take(start, start+size, true) }
+                        else { shadow.prc_baseline_take(start, start+size, true) };
+                    elapsed += begun.elapsed().as_nanos();
+                    assert_eq!(got, size);
+                    assert_eq!(held, src);
+                    let dirty = card.dirty.lock().unwrap();
+                    match mode {
+                        0 => assert!(dirty.is_empty()),
+                        1 => assert_eq!(&*dirty, &[(32,36)]),
+                        _ => assert_eq!(&*dirty, &[(0,size)]),
+                    }
+                }
+                elapsed as f64 / 16.0
+            };
+            let _ = (measure(false), measure(true));
+            for pair in 0..16 {
+                let (baseline, candidate) = if pair%2 == 0 {
+                    (measure(false), measure(true))
+                } else {
+                    let candidate = measure(true);
+                    (measure(false), candidate)
+                };
+                let (aa1, aa2) = (measure(false), measure(false));
+                println!("BATCH1_SHADOW_UNAFFECTED bytes={size} mode={mode} pair={pair} baseline_ns={baseline:.2} candidate_ns={candidate:.2} aa1_ns={aa1:.2} aa2_ns={aa2:.2}");
+            }
+            std::mem::forget(held);
+            std::mem::forget(src);
+        }
+    }
 }
