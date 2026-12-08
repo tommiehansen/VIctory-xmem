@@ -19238,6 +19238,36 @@ impl<'a> Lower<'a> {
                 } else {
                     vals[0]
                 };
+                // Test-only loop fold: perform the invariant modular sum
+                // in the first iteration, preserving all other loop state.
+                #[cfg(test)]
+                if !returns && !log_write && name == "buffer_atomic_add"
+                    && !(self.x.native.wave64 && host_max_wave() == 32)
+                    && let Some((counter, initial, passes, aggregate)) = atomic_census::folded_pilot(self.x, site) {
+                    let v = self.i32_of(counter)?;
+                    let start = self.s.m.i32(initial);
+                    let first_iter = self.s.m.cmp(self.cur, pred::EQ, v, start);
+                    let iteration = self.begin_guarded(Some(first_iter));
+                    let n = self.s.m.i32(passes);
+                    let mut sum = self.s.m.bin(self.cur, Bin::Mul, x, n);
+                    let leader = if aggregate {
+                        self.s.flags |= flags::WAVE_OPS;
+                        let k = self.s.m.i8(0);
+                        let u = self.s.m.i8(1);
+                        sum = self.s.op(self.cur, "waveActiveOp.i32", Attr::NoUnwind,
+                            i32t, 119, &[sum, k, u]);
+                        let first = self.s.op(self.cur, "waveIsFirstLane",
+                            Attr::NoUnwind, self.s.t.i1, 110, &[]);
+                        self.begin_guarded(Some(first))
+                    } else { None };
+                    args.push(sum);
+                    self.s.op(self.cur, "atomicBinOp.i32", Attr::NoUnwind,
+                        i32t, 78, &args);
+                    self.end_guarded(leader, &[]);
+                    self.end_guarded(iteration, &[]);
+                    self.end_guarded(at, &[]);
+                    return Ok(());
+                }
                 // Test-only closed-dispatch contract; never infer that an
                 // ordinary guest UAV has no external intermediate observer.
                 #[cfg(test)]

@@ -176,6 +176,8 @@ fn analyze(p: &Program, res: &Resources, compute: bool, instrumented: bool) -> R
 thread_local! {
     static ELECTED_PILOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static ELECTED_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static LOOP_PILOT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static LOOP_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 // The explicit final-only fixture contract is not a guest resource property.
@@ -185,6 +187,27 @@ pub(super) fn elected_pilot(parts: &Parts) -> bool {
     let ok = r.adds == 1 && r.local_leads == 1;
     if ok { ELECTED_HITS.set(ELECTED_HITS.get() + 1); }
     ok
+}
+
+pub(super) fn folded_pilot(parts: &Parts, site: Site) -> Option<(Value, u32, u32, bool)> {
+    let mode = LOOP_PILOT.get();
+    if mode == 0 { return None; }
+    let p = parts.p;
+    let r = analyze(p, parts.res, parts.native.stage == HwStage::Cs, false);
+    if r.adds != 1 || r.loop_leads != 1 || site.0 != 1 { return None; }
+    let inst = &p.blocks[site.0].insts[site.1];
+    let Fields::Buffer { data: Some(Operand::Vector { reg, .. }), .. } = &inst.fields else { return None; };
+    let value = inst.read(Reg::V(*reg))?;
+    let defs: HashMap<_,_> = p.blocks.iter().enumerate().flat_map(|(b, block)|
+        block.insts.iter().enumerate().flat_map(move |(i, inst)|
+            inst.writes.iter().map(move |&(_, v)| (v, (b,i))))).collect();
+    if defs.get(&value)?.0 != 0 || literal_vgpr(p, &defs, value).is_none() { return None; }
+    // The test fixture explicitly promises no external observation.
+    // Refuse unknown/varying contributions and leave unrelated loop state intact.
+    let (counter, initial, passes) = super::super::counted::Counted::new(p).pilot_first(1,1)?;
+    if passes != r.loop_passes || passes < 2 { return None; }
+    LOOP_HITS.set(LOOP_HITS.get() + 1);
+    Some((counter, initial, passes, mode == 2))
 }
 
 #[test]
@@ -272,9 +295,27 @@ fn decoded_atomic_counted_loop_controls() {
         let st=structure::structure(&p).expect("structured loop");
         let res=resource::track(&p,&native.layout,HwStage::Cs,Some(&st)).expect("tracked resource");
         let io=io::raise(&p,&native).expect("compute I/O");
-        super::lower(&Parts { native:&native,p:&p,st:&st,io:&io,res:&res,
-            inputs:vec![],outputs:vec![],prims:vec![],mesh_stride:0 }).expect("actual loop lowering");
-        analyze(&p,&res,true,false)
+        let parts = Parts { native:&native,p:&p,st:&st,io:&io,res:&res,
+            inputs:vec![],outputs:vec![],prims:vec![],mesh_stride:0 };
+        let report = analyze(&p,&res,true,false);
+        super::set_thread_max_wave(Some(64));
+        LOOP_PILOT.set(0);
+        let baseline = super::lower(&parts).expect("baseline loop lowering");
+        let mut variants = Vec::new();
+        for mode in [1,2] {
+            LOOP_HITS.set(0);
+            LOOP_PILOT.set(mode);
+            let result = super::lower(&parts);
+            LOOP_PILOT.set(0);
+            let result = result.expect("folded loop lowering");
+            let expected = report.adds == 1 && report.loop_leads == 1;
+            assert_eq!(LOOP_HITS.get() > 0, expected, "{report:?}");
+            assert_eq!(baseline.dxil == result.dxil, !expected, "{report:?}");
+            variants.push(result.dxil);
+        }
+        super::set_thread_max_wave(None);
+        assert_eq!(variants[0] == variants[1], report.loop_leads == 0);
+        report
     };
     let positive=run(&[],4);
     assert_eq!(positive.loop_leads,1,"{positive:?}");

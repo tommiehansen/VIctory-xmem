@@ -179,6 +179,23 @@ impl<'a> Counted<'a> {
         }
     }
 
+    // Test-only identification of the same single-latch literal counter
+    // whose trip count is independently proved by passes().
+    #[cfg(test)]
+    pub(super) fn pilot_first(&self, header: usize, latch: usize) -> Option<(Value, u32, u32)> {
+        let passes = self.passes(header, |q| q == latch)?;
+        let h = &self.p.blocks[header];
+        let l = &self.p.blocks[latch];
+        let branch = l.insts.last()?;
+        let scc = branch.reads.iter().find(|r| r.0 == Reg::Scc)?.1;
+        let (_, _, _, tested) = compare(self.inst(scc)?)?;
+        let (counter, _) = self.plus(tested);
+        let phi = h.phis.iter().find(|f| f.value == counter)?;
+        let entry = h.preds.iter().position(|q| *q != latch)?;
+        let initial = self.constant(*phi.args.get(entry)?)?;
+        Some((counter, initial, passes))
+    }
+
     /// The passes the loop at `header` makes each time it is entered, if it
     /// counts to a literal. `back` tells the header's predecessors that are
     /// back edges.
