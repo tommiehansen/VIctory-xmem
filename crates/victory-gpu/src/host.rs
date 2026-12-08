@@ -11534,6 +11534,164 @@ fn dr15_independent_upstream_exact(){
 
 #[cfg(all(test,feature="diagnostics"))]
 #[test]
+#[ignore="isolated canonical run staging full replay"]
+fn dr15_run_staging_replay_exact(){
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE};
+    use std::sync::atomic::Ordering;
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(),Ok("1"));
+    assert_eq!(std::env::var("DR15_REPLAY_MODE").as_deref(),Ok("semantic"));
+    assert_eq!(std::env::var("VICTORY_SGM_RUN_STAGING").as_deref(),Ok("1"));
+    let host=host().expect("native device");
+    let n=1<<20usize;
+    let stride=n/16;
+    let dense=(2*stride).min(1<<20);
+    const WARM:usize=16;
+    let frames=1024usize;
+    let base=unsafe{VirtualAlloc(std::ptr::null(),n,MEM_COMMIT|MEM_RESERVE|0x20_0000,PAGE_READWRITE)} as usize;
+    assert_ne!(base,0);
+    crate::watch::title_memory_allocated(base,n);
+    let mut expected=vec![0x31u8;n];
+    unsafe{std::ptr::copy_nonoverlapping(expected.as_ptr(),base as *mut u8,n);}
+    let shadow=crate::shadow::by_address(base as u64,n as u64).expect("normal shadow");
+    assert!(shadow.dr15_baseline_device_local(),"default heap destination");
+    let back=host.read_back_buffer(n as u64).expect("readback");
+    let list=host.new_list().expect("consumer list");
+    let mut metrics=[[0u64;13];4];
+    let mut samples:[Vec<u64>;4]=std::array::from_fn(|_|Vec::with_capacity(frames/4));
+    let mut trace=Vec::with_capacity(frames);
+    for frame in 0..WARM+frames{
+        let kind=frame%4;
+        let ranges:Vec<(usize,usize)>=match kind {
+            0=>Vec::new(),
+            1=>vec![((frame%16)*stride+128,64)],
+            2=>vec![((frame%7)*stride,dense)],
+            // Exercise a larger direct mapped batch in warm-up only.
+            _ if frame==3=>(0..32).map(|i|(i*(stride/2)+256,64)).collect(),
+            _=>(0..16).map(|i|(i*stride+256+(frame%8)*64,64)).collect(),
+        };
+        let _=crate::shadow::card_stats();
+        for v in &send::STATS{v.store(0,Ordering::Relaxed);}
+        SUBMISSION_US[0].store(0,Ordering::Relaxed);
+        SUBMISSION_US[1].store(0,Ordering::Relaxed);
+        let begin=std::time::Instant::now();
+        let mut announce_calls=0u64;
+        for (at,len) in ranges{
+            announce_calls+=1;
+            let value=(frame+64) as u8;
+            expected[at..at+len].fill(value);
+            unsafe{std::ptr::write_bytes((base+at) as *mut u8,value,len);}
+        }
+        let raw_announce_ns=begin.elapsed().as_nanos() as u64;
+        assert_eq!(announce_calls,match kind{0=>0,1|2=>1,3 if frame==3=>32,_=>16});
+        let announce_ns=if announce_calls==0{0}else{raw_announce_ns};
+        if frame==0{
+            let view=shadow.clone();
+            list.refreshes_coming(move || vec![(view,base as u64,(base+n) as u64)]);
+        }else{
+            shadow.refresh(&list,base as u64,n as u64);
+            list.keep(&shadow.buffer);
+        }
+        list.keep(&back);
+        unsafe{list.list.CopyBufferRegion(&back,0,&shadow.buffer,0,n as u64);}
+        list.close();
+        host.execute(&[&list]);
+        let wall_ns=begin.elapsed().as_nanos() as u64;
+        let prep_us=SUBMISSION_US[0].swap(0,Ordering::Relaxed);
+        let gpu_interval_us=SUBMISSION_US[1].swap(0,Ordering::Relaxed);
+        let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
+        let [bytes,runs,_,_]=crate::shadow::card_stats();
+        unsafe{
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+            let mut data=std::ptr::null_mut();back.Map(0,None,Some(&mut data)).unwrap();
+            assert!(!data.is_null());
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),n),expected.as_slice(),"encoded frame={frame}");
+            back.Unmap(0,None);
+        }
+        if frame>=WARM{
+            let m=&mut metrics[kind];
+            m[0]+=1;m[1]+=announce_ns;m[2]+=prep_us;m[3]+=wall_ns;m[4]+=bytes;m[5]+=runs;
+            m[6]+=gpu_interval_us;m[7]+=raw_bytes;m[8]+=raw_runs;m[9]+=scatter_words;m[10]+=pack_us;
+            m[11]+=raw_announce_ns;m[12]+=announce_calls;
+            samples[kind].push(wall_ns);
+            trace.push((kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us,raw_announce_ns,announce_calls));
+        }
+        list.reset();
+    }
+    for (kind,frame,wall_ns,announce_ns,prep_us,gpu_interval_us,pack_us,raw_announce_ns,announce_calls) in trace{
+        println!("DR15_SAMPLE mode=semantic scenario={kind} frame={frame} wall_ns={wall_ns} announce_ns={announce_ns} prep_us={prep_us} gpu_interval_us={gpu_interval_us} pack_us={pack_us} raw_announce_ns={raw_announce_ns} announce_calls={announce_calls}");
+    }
+    for (i,(kind,m)) in ["clean","sparse","dense","burst"].iter().zip(metrics).enumerate(){
+        assert_eq!(m[0],(frames/4) as u64);
+        let sample=&mut samples[i];sample.sort_unstable();
+        let median=(sample[sample.len()/2-1]+sample[sample.len()/2])/2;
+        let p95=sample[(sample.len()*95).div_ceil(100)-1];
+        println!("DR15_REPLAY mode=semantic scenario={kind} frames={} announce_ns={} prep_us={} wall_ns={} logical_bytes={} ranges={} gpu_interval_us={} raw_bytes={} raw_runs={} scatter_words={} pack_us={} raw_announce_ns={} announce_calls={} p50_wall_ns={median} p95_wall_ns={p95} exact=1",m[0],m[1],m[2],m[3],m[4],m[5],m[6],m[7],m[8],m[9],m[10],m[11],m[12]);
+    }
+    println!("DR15_REPLAY_EXACT mode=semantic frames={frames} warmup={WARM} bytes={n}");
+}
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
+#[ignore="short real canonical run staging pilot, not release qualification"]
+fn dr15_run_staging_screen_exact() {
+    use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE};
+    use std::sync::atomic::Ordering;
+    let host=host().expect("native device");
+    let n=1<<20usize;
+    let base=unsafe{VirtualAlloc(std::ptr::null(),n,MEM_COMMIT|MEM_RESERVE|0x20_0000,PAGE_READWRITE)} as usize;
+    assert_ne!(base,0);
+    crate::watch::title_memory_allocated(base,n);
+    let mut expected=vec![0x31u8;n];
+    unsafe{std::ptr::copy_nonoverlapping(expected.as_ptr(),base as *mut u8,n);}
+    let shadow=crate::shadow::by_address(base as u64,n as u64).unwrap();
+    assert!(shadow.dr15_baseline_device_local());
+    let back=host.read_back_buffer(n as u64).unwrap();
+    let list=host.new_list().unwrap();
+    let mode=std::env::var("VICTORY_SGM_RUN_STAGING").as_deref()==Ok("1");
+    let mut pack=0u64; let mut wall=0u64;
+    let mut recorded=0u64;
+    for frame in 0..40usize {
+        for v in &send::STATS { v.store(0,Ordering::Relaxed); }
+        for i in 0..4096usize {
+            let at=i*128+(frame%2)*64;
+            let value=(frame+64) as u8;
+            expected[at..at+64].fill(value);
+            unsafe{std::ptr::write_bytes((base+at) as *mut u8,value,64);}
+        }
+        let begin=std::time::Instant::now();
+        shadow.refresh(&list,base as u64,n as u64);
+        list.keep(&shadow.buffer);
+        list.keep(&back);
+        unsafe{list.list.CopyBufferRegion(&back,0,&shadow.buffer,0,n as u64);}
+        list.close();
+        // Alternate sync/async and include actual completion.
+        if frame%2==0 {
+            host.execute(&[&list]);
+        } else {
+            assert_ne!(host.execute_own(&list),0);
+            host.settle(WHY_READ);
+        }
+        let elapsed=begin.elapsed().as_nanos() as u64;
+        let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
+        unsafe{
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+            let mut data=std::ptr::null_mut();
+            back.Map(0,None,Some(&mut data)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(data.cast::<u8>(),n),expected.as_slice(),"frame {frame}");
+            back.Unmap(0,None);
+        }
+        if frame>=8 {
+            assert_eq!((raw_bytes,raw_runs,scatter_words),(0,0,65536));
+            recorded+=1;pack+=pack_us;wall+=elapsed;
+        }
+        list.reset();
+    }
+    assert_eq!(recorded,32);
+    println!("DR15_RUN_SCREEN mode={} frames={recorded} wall_ns={wall} pack_us={pack} exact=1",if mode{"semantic"}else{"baseline"});
+}
+
+#[cfg(all(test,feature="diagnostics"))]
+#[test]
 #[ignore="fixed shared high-resolution full replay, explicit device selection"]
 fn dr15_precision_replay_exact(){
     use windows_sys::Win32::System::Memory::{VirtualAlloc,MEM_COMMIT,MEM_RESERVE,PAGE_READWRITE};
