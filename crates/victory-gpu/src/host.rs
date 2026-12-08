@@ -3301,6 +3301,7 @@ fn placed_landed(finished: u64) {
 /// wait for.
 struct Sent {
     semantic:bool,
+    mapped_readbacks:Vec<crate::semantic_observer::PersistentMapReadback>,
     /// Its number among the submissions started.
     number: u64,
     card: Option<CardPlan>,
@@ -3360,6 +3361,7 @@ struct Sent {
 /// runs, not when the list is submitted).
 struct Flight {
     semantic:bool,
+    mapped_readbacks:Vec<crate::semantic_observer::PersistentMapReadback>,
     number: u64,
     /// The value signalled on the host's fence behind it.
     fence: u64,
@@ -4928,6 +4930,9 @@ impl Host {
                     }
                     last = flight.number;
                     placed_landed(last);
+                    for readback in flight.mapped_readbacks{
+                        if !readback.land(){fail(format_args!("persistent native Map flight landing failed"));}
+                    }
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
                     }
@@ -5071,6 +5076,7 @@ impl Host {
                 lists,
                 order,
                 card: sent.card,
+                mapped_readbacks:sent.mapped_readbacks,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(
@@ -5125,6 +5131,7 @@ impl Host {
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
+                mapped_readbacks:sent.mapped_readbacks,
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(
@@ -5138,6 +5145,12 @@ impl Host {
         RELAY_MOVED.notify_one();
         drop(submitted);
         number
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_map_execute_late(&self,list:&HostList){
+        assert_ne!(self.execute_own(list),0);
+        self.settle(WHY_SYNC);
     }
 
     pub(crate) fn queue_drained<T>(&self, f: impl FnOnce() -> T) -> T {
@@ -5352,6 +5365,8 @@ impl Host {
         let mut merged_joints = 0usize;
         let mut pooled = Vec::new();
         let mut piece_uses=false;
+        let track_mapped_writers=crate::semantic_pieces::native::maps_active();
+        let mut map_writers=std::collections::BTreeSet::new();
         // The submission lock and the preceding synchronous settle exclude
         // earlier flights. Closed native-only recordings skip deferred CPU
         // preparation; their empty write/landing proof cannot gain work here.
@@ -5405,7 +5420,10 @@ impl Host {
                     }
                 }
                 if let Some(writers)=&deferred.piece_writers{
-                    for writer in writers.values(){writer.submitted();}
+                    for writer in writers.values(){
+                        writer.submitted();
+                        if track_mapped_writers{map_writers.insert(writer.identity());}
+                    }
                 }
             }
             lists.push(list.list.cast().ok());
@@ -5413,6 +5431,24 @@ impl Host {
                 lists.push(Some(after));
             }
         }
+        // The producer body may write an exposed CPU mapping's GPU
+        // placement. Record compact readbacks now, but dispatch them in a
+        // separate call after the body so buffer state decay is preserved.
+        let mapped_readbacks=crate::semantic_observer::prepare_persistent_map_readbacks(self,&map_writers)
+            .unwrap_or_else(||fail(format_args!("persistent native Map readback preparation failed")));
+        let mapped_after=if mapped_readbacks.is_empty(){None}else{
+            let taken=take_prelude(self).unwrap_or_else(||fail(format_args!("no persistent Map readback list")));
+            let result=unsafe{(||->windows::core::Result<()>{
+                taken.list.Reset(&taken.allocator.0,None)?;
+                for readback in &mapped_readbacks{readback.record(&taken.list);}
+                taken.list.Close()
+            })()};
+            if let Err(e)=result{fail(format_args!("persistent Map readback recording failed: {e}"));}
+            let command=taken.list.cast::<ID3D12CommandList>()
+                .unwrap_or_else(|e|fail(format_args!("persistent Map readback list cast failed: {e}")));
+            pooled.push(taken);
+            Some(command)
+        };
         if !skip_empty_prep {batch.fill();}
         stage.next("submit: the last refreshes");
         if !skip_empty_prep {
@@ -5552,6 +5588,10 @@ impl Host {
                         }
                     }
                 }
+                if let Some(after)=&mapped_after{
+                    self.queue.ExecuteCommandLists(&[Some(after.clone())]);
+                    EXECUTES[0].fetch_add(1,Ordering::Relaxed);
+                }
                 self.queue.Signal(&self.fence, *submitted)
             };
             #[cfg(feature = "diagnostics")]
@@ -5575,6 +5615,7 @@ impl Host {
                 texture_back_ranges.extend(deferred.native_cpu_copies.iter().map(|(_,ticket)|ticket.range()));
                 texture_back_ranges.extend(deferred.native_values.iter().map(|w|w.ticket.range()));
             }
+            texture_back_ranges.extend(mapped_readbacks.iter().flat_map(|r|r.ranges()));
             let writes = runs
                 .iter()
                 .flat_map(|l| l.deferred().writes.clone())
@@ -5590,6 +5631,7 @@ impl Host {
                 semantic:semantic || piece_uses || card.as_ref().is_some_and(|p|!p.piece_uploads.is_empty()),
                 number: this_submission,
                 card,
+                mapped_readbacks,
                 texture_back_ranges,
                 writes,
             };
@@ -5628,6 +5670,10 @@ impl Host {
             let queue_start=stamps::replay_on().then(std::time::Instant::now);
             self.queue.ExecuteCommandLists(&lists);
             EXECUTES[0].fetch_add(1, Ordering::Relaxed);
+            if let Some(after)=&mapped_after{
+                self.queue.ExecuteCommandLists(&[Some(after.clone())]);
+                EXECUTES[0].fetch_add(1,Ordering::Relaxed);
+            }
             #[cfg(all(test,feature="diagnostics"))]
             if let Some(start)=queue_start {stamps::replay_queue(start.elapsed().as_nanos() as u64,false);}
             if !shared_clock {self.card_sent(None);}
@@ -5678,6 +5724,9 @@ impl Host {
             self.card_clock_landed(*submitted);
         }
         preludes_sent(pooled,*submitted,completed);
+        for readback in mapped_readbacks{
+            if !readback.land(){fail(format_args!("persistent native Map synchronous landing failed"));}
+        }
         if !native_no_placed {
             placed_landed(this_submission);
         }
