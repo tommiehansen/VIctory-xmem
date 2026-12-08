@@ -5,9 +5,9 @@ out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 git init -q "$RUNNER_TEMP/translated-pressure"
 cd "$RUNNER_TEMP/translated-pressure"
-git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 8a312d80706716470ba3af75851f7bb5f3717887
+git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git f6b5f77d177096bea11efeeb22c9bdc4893c354f
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "8a312d80706716470ba3af75851f7bb5f3717887"
+test "$(git rev-parse HEAD)" = "f6b5f77d177096bea11efeeb22c9bdc4893c354f"
 git rev-parse HEAD > "$out/candidate.source.txt"
 sha256sum crates/victory-shader/src/emit/{mod.rs,host.rs,wave64_tests.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
@@ -20,4 +20,4 @@ grep -F 'B12_WAVE_COMPLETE physical=false exact_words=0' "$out/wave.lowering.log
 grep -F '1 passed; 0 failed' "$out/wave.lowering.log"
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
-if ($LASTEXITCODE -ne 0) { throw "Windows translated pressure test failed: $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) { throw "Windows wave64 census test failed: $LASTEXITCODE" }
