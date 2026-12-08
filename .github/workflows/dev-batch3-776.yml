@@ -1,0 +1,64 @@
+name: Batch 3 empty command list qualification
+on:
+  push:
+    branches: ['dev/batch3-776-20261208']
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo check --locked -p victory-gpu --all-targets
+      - run: cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib dr18_empty_native_submission -- --nocapture --test-threads=1 2>&1 | tee exact.log
+          test "$(grep -c 'DR18_EXACT candidate=' exact.log)" -eq 6
+          test "$(grep -c 'DR18_PRELUDE exact' exact.log)" -eq 2
+          test "$(grep -c 'DR18_ALL_EMPTY exact' exact.log)" -eq 2
+          cargo test --locked --release -p victory-gpu --lib pr_empty_list_record_submit_paired -- --ignored --nocapture --test-threads=1 2>&1 | tee record.log
+          test "$(grep -c 'PR_EMPTY_RECORD case=' record.log)" -eq 64
+          python - <<'PY'
+          import re,statistics
+          rows=re.findall(r'PR_EMPTY_RECORD case=(\w+) pair=(\d+) baseline_ns=(\d+) candidate_ns=(\d+)',open('record.log').read())
+          bad=[]
+          for case in ('single','active','mixed','empty'):
+              p=[(int(b),int(c)) for k,_,b,c in rows if k==case]
+              assert len(p)==16
+              pct=statistics.median(100*(c-b)/b for b,c in p)
+              print(f'PR_EMPTY_GATE case={case} pct={pct:.6f}')
+              if pct>0: bad.append((case,pct))
+          assert not bad,bad
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch3-776-native
+          path: |
+            exact.log
+            record.log
+  independent:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - shell: bash
+        run: |
+          set -euo pipefail
+          python tools/dev-batch3-776/compare.py 2>&1 | tee independent.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch3-776-independent
+          path: independent.log
