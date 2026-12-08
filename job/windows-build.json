@@ -3,9 +3,9 @@
   "baseline": "12b7860fdc93180db8d6e084815f3744bb2b7e57",
   "candidate": "ae93a31428c6aacb70779faf721eee24aa31a742",
   "inputs": {
-    "job/export.py": "a1098710541a5c9752b56b90e85a35d9c42c2e61",
+    "job/export.py": "24f73a635a039a48e2c75fbb85951be6163a4069",
     "job/probe.rs": "3b13517a16f6ece1c8e4e8416a246d5d80fa8a15",
     "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
   },
-  "test_family": "main12b-856-current-exact-warp-execution"
+  "test_family": "main12b-856-warp-paired-baseline-failure-census"
 }

@@ -15,6 +15,7 @@ tests=[
 ]
 def git(tree,*args):return subprocess.check_output(['git','-C',str(tree),*args],text=True).strip()
 def save(p,s):p.write_text(s,encoding='utf-8',newline='\n')
+suite_results={}
 for arm,(pin,blob) in pins.items():
     tree=root/arm;tree.mkdir()
     git(tree,'init','-q');git(tree,'config','core.autocrlf','false')
@@ -26,7 +27,21 @@ for arm,(pin,blob) in pins.items():
     path=tree/'crates/victory-shader/src/emit/mod.rs'
     save(path,path.read_text(encoding='utf-8')+(job/'probe.rs').read_text(encoding='utf-8'))
     save(payload/(arm+'.patch'),git(tree,'diff','--')+'\n')
-    subprocess.run(['cargo','test','--locked','-p','victory-shader','--lib'],cwd=tree,env=env,check=True)
+    full=subprocess.run(['cargo','test','--locked','-p','victory-shader','--lib','--','--test-threads=1'],cwd=tree,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=420)
+    print(full.stdout,flush=True)
+    save(payload/(arm+'.debug.log'),full.stdout)
+    result=re.search(r'test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;',full.stdout)
+    assert result is not None, 'missing full-suite test result (compile or infrastructure failure)'
+    failed=set(re.findall(r'^test (\S+) \.\.\. FAILED\s*$',full.stdout,re.M))
+    assert len(failed)==int(result[3]) and (full.returncode==0)==(not failed), (arm,failed,result.groups())
+    suite_results[arm]={'failed':sorted(failed),'passed':int(result[2]),'ignored':int(result[4])}
+    print('FULL_SUITE',arm,json.dumps(suite_results[arm]),flush=True)
+    if arm=='candidate':
+        baseline=set(suite_results['base']['failed'])
+        assert not failed-baseline, ('candidate-only failure',failed-baseline)
+        assert failed==baseline, ('baseline failure difference requires review',baseline,failed)
+        save(payload/'full-suite-comparison.json',json.dumps(suite_results,indent=2)+'\n')
+        print('FULL_SUITE_BASELINE_FAILURES_RETAINED',len(baseline),flush=True)
     p=subprocess.run(['cargo','test','--locked','--release','-p','victory-shader','--lib','--no-run','--message-format=json'],cwd=tree,env=env,text=True,stdout=subprocess.PIPE)
     rows=[json.loads(l) for l in p.stdout.splitlines() if l.startswith('{')]
     for row in rows:
