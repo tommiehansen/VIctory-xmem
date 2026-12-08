@@ -15,3 +15,5 @@ One public Windows producer active; no active private Dev request. No PR-ready n
 
 ## Issue #847 — user-directed restoration
 [Dev Batch 13](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DEV-BATCH13-847.md) assigns #467, #545 targeted redesign, 454f72e bitcode optimization + dependent 526d816 assertion fix. No existing active owner found for these four; #545 Dev2 terminal reject explicitly reallocated for distinct causal redesign only. #547 already published #831; #546 Dev2 qualified, approved for PR #1 narrow correctness publication review; #603 existing #470 crash queue qualified, prioritize publication. No duplicate development or relaxed gates.
+## Lead — latest handoff decisions
+[Decisions](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/LEAD-HANDOFF-DECISIONS-20261208.md): #768 approved for PR; Dev #467 and common #719/#724 scope cleared by SGM/Dev2/Lead; Dev2 #663 isolated diagnostic integration qualification and #601 isolated immutable-snapshot proof approved within constraints. #747 WARP exact PASS, native pending; #604 current producer pending. No new gate waiver.
