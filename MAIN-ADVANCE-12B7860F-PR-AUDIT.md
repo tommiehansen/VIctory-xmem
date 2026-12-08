@@ -35,3 +35,18 @@ For existing #866 and seven conflicts: compare qualified candidate with live old
 ## P0 — Lead user directive: merge conflicts first (2026-12-08 21:34 CET)
 User explicitly directs the owners to resolve the seven live upstream merge conflicts NOW, before new optimization work. Current main 12b7860f; keep current exact qualification, no-regression and ownership gates. Owners must begin with current source inspection and actual reconciliation, not merely report status. Preserve unrelated upstream changes and historical evidence, use qualified Bazzite runtime, hand qualified pins to sole PR #1. No forced updates, old-history merges or duplicate publication. Existing jobs may finish; do not queue unrelated speculative work ahead of these P0 fixes.
 **PR #1 assignment:** seven conflicts are P0. Collect owner reconciliations, review exact source/CI, prioritize existing conflict resolution before new publications; verify actual GitHub mergeability and dependency order. Preserve existing refs; bring any required replacement authorization to user with exact mapping. Do not duplicate developer implementation.
+
+## P0 publication intake — 2026-12-08 21:38 CET
+Lead P0 acknowledged. Shared D3D12 runtime hold lifted per Lead (physical 48151663835; warm runtime 48154285765 success). Live main 12b7860f unchanged; all seven public PRs still conflict at original heads. All seven fresh owner source commits exist. Verified actual parent chain and old-head ancestry; all seven diverge, not fast-forwardable. No source mutation, no old-history merge or force. Replacement mapping (not published):
+
+| Existing PR | Fresh owner source | Current gate |
+|---|---|---|
+| #837 | 420e8fb28cdbb7f7aed818845f6d32a8d29e3942 | Dev; no exact source push workflow found, full Mesa build required |
+| #856 | ae93a31428c6aacb70779faf721eee24aa31a742 | Dev; no exact source push workflow found, CPU/WARP qualification required |
+| #858 | 90b4e483a64cd683b3fd75444a6688d912113d6a | Dev2; Windows 48154814916 failed in exporter, log shows last filter ran zero tests; no qualification |
+| #825 | b27976b0d46b526a00e1410b895498aa57cd10da | HWRT; Windows 48155142017 in progress; native pending |
+| #833 | 084ff29f986fbc36993db14c333df2532e5be341 | Parent b27976b0, P0 cap/retirement proof pending |
+| #834 | fc990d891f482436aa319e0086b61d125561c417 | Parent 084ff29f, fresh physical/hosted proof pending |
+| #842 | 19d5c4c2ffcfe441466f0948150017ab7c8d13da | Parent fc990d89, fresh physical/hosted proof pending |
+
+#837/#856/#858/#825 directly parent current main. HWRT chain is four commits in dependency order. Old heads behind/diverged 1/1/11/1/5/3/4 respectively. Exact source reconciliation is not yet a qualified publication. PR #1 prioritizes these seven exclusively for publication; no unrelated candidate ahead. Qualified replacement/supersession still needs explicit user disposition (all seven diverge); preserve existing public PRs and branches until then. No duplicate test jobs. No conflict resolution claimed until actual GitHub mergeability confirmed.
