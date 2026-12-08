@@ -21017,7 +21017,23 @@ mod tests {
             0xDCC8_8104,0x0000_0100, // denied neighboring atomic
             S_ENDPGM,
         ];
-        let lowered=lower_with(&words,vec![base_param],vec![]).expect("translate actual global writes");
+        // This fixture uses no LDS or cross-lane instructions. The generic
+        // lower_with helper declares 512 bytes of LDS, which unnecessarily
+        // requests WaveSize(32) and refuses hosted WARP (four lanes).
+        let native=NativeProgram{
+            stage:HwStage::Cs,wave64:false,vgprs:8,layout:vec![base_param],used:vec![],
+            io:StageIo::Cs(ComputeIo{rsrc2:2<<1,threads:[1,1,1]}),
+            code:words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let p=ir::build(&native.code,false,native.vgprs).unwrap();
+        let st=structure::structure(&p).unwrap();
+        let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
+        let io=io::raise(&p,&native).unwrap();
+        let lowered=lower(&Parts{
+            native:&native,p:&p,st:&st,res:&res,io:&io,
+            inputs:vec![],outputs:vec![],prims:vec![],mesh_stride:0,
+        }).expect("translate actual global writes");
+        assert_eq!(lowered.wave_size,None,"lane-independent fixture must not require a fixed wave");
         assert_eq!(lowered.root_srvs.contains(&native_write_scope::SLOT),enabled);
         assert!(lowered.root_srvs.contains(&SLOT_MEMORY));
         assert!(lowered.root_uavs.contains(&SLOT_FAULTS));
