@@ -16,15 +16,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: f8a67eacf65a05cd5b09fed1857ba0ce855a06a6
+          ref: 24ae719557bb9950cfa9b90ea44f52424dec4787
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Validate bounded band directory and sparse fallback
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD)" = "f8a67eacf65a05cd5b09fed1857ba0ce855a06a6"
-          rustc --edition=2024 -Awarnings --test -O tools/hwrt-qualification/freed_directory.rs -o directory-tests.exe
+          test "$(git rev-parse HEAD)" = "24ae719557bb9950cfa9b90ea44f52424dec4787"
+          rustc --edition=2024 -Awarnings --test -O tools/hwrt-qualification/dense_registry.rs -o directory-tests.exe
           ./directory-tests.exe --test-threads=1
           rustc --edition=2024 -Awarnings -O tools/hwrt-qualification/dense_registry.rs -o dense.exe
           ./dense.exe | tee dense.csv
