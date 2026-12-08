@@ -1545,6 +1545,35 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn b9_mesh_query_fixture() -> (ID3D12RootSignature, ID3D12PipelineState) {
+        let host=host().expect("native host");
+        assert!(host.mesh_shaders(), "required mesh shader support");
+        let dxc=dxc().expect("SDK dxc");
+        let dir=tempfile::tempdir().unwrap();
+        let ms=compile(&dxc,dir.path(),r#"
+struct V { float4 p : SV_Position; };
+[outputtopology("triangle")] [numthreads(1,1,1)]
+void main(out vertices V v[3],out indices uint3 t[1]) {
+    SetMeshOutputCounts(3,1);
+    v[0].p=float4(-1,-1,0.5,1);
+    v[1].p=float4(-1,3,0.5,1);
+    v[2].p=float4(3,-1,0.5,1);
+    t[0]=uint3(0,1,2);
+}
+"#,"ms_6_5");
+        let ps=compile(&dxc,dir.path(),PS,"ps_6_5");
+        let (root,blob)=root_signature(&host.device,&[],&[],false).unwrap();
+        let mut g=GraphicsState::default();
+        g.depth.DepthEnable=false.into();
+        g.rasterizer.CullMode=D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets=1;
+        g.targets.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
+        let name=super::super::library::name("b9 mesh query fixture",&blob,&[&ms,&ps],&g.describe());
+        let pso=mesh_pipeline(&host.device,&root,code(&ms),code(&ps),&g,g.sample_mask,false,&name).unwrap();
+        (root,pso)
+    }
+
     fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
         let mut t = D3D12_RT_FORMAT_ARRAY {
             NumRenderTargets: formats.len() as u32,
@@ -1937,3 +1966,6 @@ mod tests {
         let _ = offsets(&inputs);
     }
 }
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) use tests::b9_mesh_query_fixture;

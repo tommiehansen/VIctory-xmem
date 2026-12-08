@@ -266,4 +266,104 @@ mod tests {
         }
         unsafe {CloseHandle(event).unwrap();}
     }
+
+    #[test]
+    #[ignore = "explicit native direct and indirect mesh timestamp oracle"]
+    fn b9_mesh_query_actual_dispatches() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM,DXGI_SAMPLE_DESC};
+        let host=crate::host::host().expect("native host");
+        let (root,pso)=crate::pipeline::host::b9_mesh_query_fixture();
+        let pool=MeshTimestampPool::new(host).unwrap();
+        let queue:ID3D12CommandQueue=unsafe {host.device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type:D3D12_COMMAND_LIST_TYPE_DIRECT,..Default::default()
+        })}.unwrap();
+        let fence:ID3D12Fence=unsafe {host.device.CreateFence(0,D3D12_FENCE_FLAG_NONE)}.unwrap();
+        let hz=unsafe {queue.GetTimestampFrequency().unwrap()};
+        assert!(hz>0);
+        let event=unsafe {CreateEventW(None,false,false,None)}.unwrap();
+        let arg=D3D12_INDIRECT_ARGUMENT_DESC {Type:D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,..Default::default()};
+        let mut sig:Option<ID3D12CommandSignature>=None;
+        unsafe {host.device.CreateCommandSignature(&D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride:12,NumArgumentDescs:1,pArgumentDescs:&arg,NodeMask:0,
+        },None::<&ID3D12RootSignature>,&mut sig).unwrap();}
+        let sig=sig.unwrap();
+        let (args,ptr)=host.upload_buffer(24).unwrap();
+        let (count,count_ptr)=host.upload_buffer(4).unwrap();
+        unsafe {
+            std::ptr::copy_nonoverlapping([1u32,1,1,1,1,1].as_ptr(),ptr.cast::<u32>(),6);
+            count_ptr.cast::<u32>().write(1);
+        }
+        let mut tex:Option<ID3D12Resource>=None;
+        unsafe {host.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES {
+            Type:D3D12_HEAP_TYPE_DEFAULT,..Default::default()
+        },D3D12_HEAP_FLAG_NONE,&D3D12_RESOURCE_DESC {
+            Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D,Width:4,Height:4,DepthOrArraySize:1,MipLevels:1,
+            Format:DXGI_FORMAT_R8G8B8A8_UNORM,SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+            Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+        },D3D12_RESOURCE_STATE_RENDER_TARGET,None,&mut tex).unwrap();}
+        let tex=tex.unwrap();
+        let rb=host.read_back_buffer(1024).unwrap();
+        for indirect in [false,true] {
+            let list=host.new_list().unwrap();
+            let rtv=host.rtv(Some(&tex),None);
+            let l6=list.list.cast::<ID3D12GraphicsCommandList6>().unwrap();
+            unsafe {
+                l6.ClearRenderTargetView(rtv,&[0.0;4],None);
+                l6.OMSetRenderTargets(1,Some(&rtv),false,None);
+                l6.RSSetViewports(&[D3D12_VIEWPORT{TopLeftX:0.0,TopLeftY:0.0,Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0}]);
+                l6.RSSetScissorRects(&[windows::Win32::Foundation::RECT{left:0,top:0,right:4,bottom:4}]);
+                l6.SetGraphicsRootSignature(&root);
+                l6.SetPipelineState(&pso);
+            }
+            let mut stamp=pool.begin(&list,(!indirect).then_some([1,1,1]),if indirect {2} else {0}).unwrap();
+            unsafe {
+                if indirect {l6.ExecuteIndirect(&sig,2,&args,0,Some(&count),0);}
+                else {l6.DispatchMesh(1,1,1);}
+            }
+            stamp.end(&list);
+            unsafe {
+                l6.ResourceBarrier(&[crate::host::transition(&tex,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                let src=D3D12_TEXTURE_COPY_LOCATION{
+                    pResource:std::mem::transmute_copy(&tex),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                };
+                let dst=D3D12_TEXTURE_COPY_LOCATION{
+                    pResource:std::mem::transmute_copy(&rb),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{
+                        Offset:0,Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:4,Height:4,Depth:1,RowPitch:256}
+                    }}
+                };
+                l6.CopyTextureRegion(&dst,0,0,0,&src,None);
+                l6.ResourceBarrier(&[crate::host::transition(&tex,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                l6.Close().unwrap();
+                let target=1+u64::from(indirect);
+                assert!(stamp.note_submit(target));
+                let cmd:ID3D12CommandList=l6.cast().unwrap();
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                queue.Signal(&fence,target).unwrap();
+                fence.SetEventOnCompletion(target,event).unwrap();
+                assert_eq!(WaitForSingleObject(event,INFINITE).0,0);
+                assert!(fence.GetCompletedValue()>=target && fence.GetCompletedValue()!=u64::MAX);
+                drop(stamp);
+                pool.collect(fence.GetCompletedValue(),hz).unwrap();
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut ptr=std::ptr::null_mut();
+                rb.Map(0,None,Some(&mut ptr)).unwrap();
+                for y in 0..4 {
+                    assert_eq!(std::slice::from_raw_parts(ptr.cast::<u8>().add(y*256),16), &[255u8;16]);
+                }
+                rb.Unmap(0,None);
+            }
+        }
+        let s=pool.state.lock().unwrap();
+        assert_eq!(s.counts.samples,2);
+        assert_eq!(s.counts.direct_groups,1);
+        assert_eq!(s.counts.indirect_upper,2);
+        assert_eq!(s.counts.lost,0);
+        assert_eq!(s.free.len(),CAPACITY);
+        assert!(s.counts.ticks>0);
+        println!("B9_MESH_DISPATCH_EXACT samples=2 direct_groups=1 indirect_upper=2 pixels=32 ticks={} frequency={hz}",s.counts.ticks);
+        unsafe {CloseHandle(event).unwrap();}
+    }
+
 }
