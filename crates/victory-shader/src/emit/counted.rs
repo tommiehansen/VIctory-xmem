@@ -236,3 +236,118 @@ impl<'a> Counted<'a> {
         None
     }
 }
+
+// Read-only diagnostic: these are structural leads, never eligibility proof.
+// Runtime immutability, bounds, activation and the full cost remain unproven.
+#[cfg(test)]
+pub(super) fn note_algorithms(p: &Program, order: &[usize]) {
+    if std::env::var_os("DEV2_ALGORITHM_CENSUS").is_none() {
+        return;
+    }
+    use std::collections::HashSet;
+    let counted = Counted::new(p);
+    let mut rpo = vec![usize::MAX; p.blocks.len()];
+    for (n, &b) in order.iter().enumerate() {
+        rpo[b] = n;
+    }
+    let read = |name: &str| matches!(name, "s_buffer_load_dword" | "buffer_load_dword" | "global_load_dword");
+    let int_reduce = |name: &str| matches!(name, "s_add_u32" | "s_add_i32" | "s_xor_b32" | "v_add_nc_u32" | "v_xor_b32");
+    let effect = |name: &str| name.contains("store") || name.contains("atomic") ||
+        name.contains("barrier") || name.starts_with("image_") || name.starts_with("ds_") ||
+        name.contains("readlane") || name.contains("readfirstlane") ||
+        name.contains("writelane") || name.contains("permlane") || name.contains("saveexec") ||
+        name.starts_with("exp") || name.starts_with("s_sendmsg");
+    let mut headers = 0usize;
+    let mut literal = 0usize;
+    let mut walk_leads = 0usize;
+    let mut window_leads = 0usize;
+    for &header in order {
+        let back = |q: usize| rpo[q] != usize::MAX && rpo[q] >= rpo[header];
+        let h = &p.blocks[header];
+        let latches: Vec<_> = h.preds.iter().enumerate().filter(|(_, q)| back(**q)).collect();
+        if latches.is_empty() { continue; }
+        headers += 1;
+        let Some(passes) = counted.passes(header, back) else { continue; };
+        literal += 1;
+        if latches.len() != 1 { continue; }
+        let (at, &latch) = latches[0];
+        let mut members = HashSet::from([header]);
+        let mut pending = vec![latch];
+        let mut outside_entry = false;
+        while let Some(b) = pending.pop() {
+            if rpo[b] == usize::MAX || rpo[b] < rpo[header] {
+                outside_entry = true;
+                continue;
+            }
+            if members.insert(b) {
+                pending.extend(p.blocks[b].preds.iter().copied());
+            }
+        }
+        let mut early_exit = false;
+        let mut reads = 0usize;
+        let mut effects = 0usize;
+        for &b in &members {
+            if b != latch && p.blocks[b].exit.successors().iter().any(|q| !members.contains(q)) {
+                early_exit = true;
+            }
+            for inst in &p.blocks[b].insts {
+                if read(inst.name()) { reads += 1; }
+                if effect(inst.name()) { effects += 1; }
+            }
+        }
+        let mut walk = 0usize;
+        let mut window = 0usize;
+        if !outside_entry && !early_exit && effects == 0 && reads == 1 {
+            for phi in &h.phis {
+                let Some(&v) = phi.args.get(at) else { continue; };
+                let Some(&(b, i)) = counted.made.get(&v) else { continue; };
+                if !members.contains(&b) { continue; }
+                let inst = &p.blocks[b].insts[i];
+                let carries = inst.reads.iter().any(|r| r.1 == phi.value);
+                if carries && read(inst.name()) {
+                    walk += 1;
+                }
+                if carries && int_reduce(inst.name()) &&
+                    inst.reads.iter().any(|r| counted.inst(r.1).is_some_and(|x| read(x.name()))) {
+                    window += 1;
+                }
+            }
+        }
+        walk_leads += walk;
+        window_leads += window;
+        println!("B13_LOOP offset={} passes={} blocks={} reads={} effects={} extra_entry={} early_exit={} walk_leads={} window_leads={}",
+            h.offset, passes, members.len(), reads, effects, outside_entry, early_exit, walk, window);
+    }
+    let mut bounded_masks = 0usize;
+    let mut key_chain_leads = 0usize;
+    let mut max_chain = 0u32;
+    for &b in order {
+        let mut depth = HashMap::<Value, u32>::new();
+        for inst in &p.blocks[b].insts {
+            let operands = match &inst.fields {
+                Fields::Sop { src, .. } => Some(src.as_slice()),
+                Fields::Valu(v) if v.dpp.is_none() && v.sdwa.is_none() && !v.clamp &&
+                    v.neg == 0 && v.abs == 0 && v.omod == 0 && v.opsel == 0 => Some(v.src.as_slice()),
+                _ => None,
+            };
+            let mask = matches!(inst.name(), "s_and_b32" | "v_and_b32") &&
+                operands.is_some_and(|src| src.iter().copied().filter_map(immediate)
+                    .any(|k| k > 0 && k <= 65535 && (k + 1).is_power_of_two()));
+            let pure = operands.is_some() && matches!(inst.name(),
+                "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_mul_i32" | "s_xor_b32" |
+                "s_and_b32" | "s_or_b32" | "s_lshl_b32" | "s_lshr_b32" |
+                "v_add_nc_u32" | "v_sub_nc_u32" | "v_mul_lo_u32" | "v_xor_b32" |
+                "v_and_b32" | "v_or_b32" | "v_lshlrev_b32" | "v_lshrrev_b32");
+            if mask { bounded_masks += 1; }
+            let prior = inst.reads.iter().filter_map(|r| depth.get(&r.1).copied()).max().unwrap_or(0);
+            let d = if mask { 1 } else if pure && prior > 0 { prior.saturating_add(1) } else { 0 };
+            if d == 16 { key_chain_leads += 1; }
+            max_chain = max_chain.max(d);
+            if d > 0 {
+                for &(_, v) in &inst.writes { depth.insert(v, d); }
+            }
+        }
+    }
+    println!("B13_ALG_CENSUS blocks={} headers={} literal={} walk_leads={} window_leads={} masks={} key_chain_leads={} max_chain={}",
+        order.len(), headers, literal, walk_leads, window_leads, bounded_masks, key_chain_leads, max_chain);
+}

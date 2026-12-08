@@ -36,6 +36,62 @@ mod halves;
 
 type Why = &'static str;
 
+// Read-only test census: identify DS address provenance, never remap LDS.
+#[cfg(test)]
+fn note_lds_layout(p: &Program) {
+    if std::env::var_os("VICTORY_DEV2_LDS_CENSUS").is_none() {
+        return;
+    }
+    let mut defs = HashMap::new();
+    for block in &p.blocks {
+        for inst in &block.insts {
+            for &(_, v) in &inst.writes {
+                defs.insert(v, inst);
+            }
+        }
+    }
+    let mut reads = 0;
+    let mut writes = 0;
+    let mut other = 0;
+    let mut constant = 0;
+    let mut unresolved = 0;
+    let mut roots: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut barriers = 0;
+    for block in &p.blocks {
+        for inst in &block.insts {
+            let name = inst.name();
+            if name == "s_barrier" { barriers += 1; }
+            let Fields::Ds { addr, gds, .. } = &inst.fields else { continue; };
+            if name.starts_with("ds_swizzle") || name.contains("permute") { continue; }
+            match name {
+                "ds_read_b32" if !*gds => reads += 1,
+                "ds_write_b32" if !*gds => writes += 1,
+                _ => { other += 1; continue; }
+            }
+            let Some(Operand::Vector { reg, .. }) = *addr else {
+                unresolved += 1; continue;
+            };
+            let Some(def) = inst.read(Reg::V(reg)).and_then(|v| defs.get(&v).copied()) else {
+                unresolved += 1; continue;
+            };
+            let k = def.name();
+            *roots.entry(k).or_default() += 1;
+            if k == "v_mov_b32" {
+                if let Fields::Valu(v) = &def.fields {
+                    if v.dpp.is_none() && v.sdwa.is_none() && !v.clamp && v.omod == 0 && v.neg == 0 && v.abs == 0 &&
+                        matches!(v.src.first(), Some(Operand::Const(128..=208) | Operand::Literal(_))) {
+                        constant += 1;
+                    }
+                }
+            }
+        }
+    }
+    if reads + writes + other == 0 { return; }
+    // A nonconstant dword address is only a lead, not a lane/alias proof.
+    println!("DEV2_LDS_CENSUS reads={reads} writes={writes} other={other} constant={constant} unresolved={unresolved} barriers={barriers} roots={roots:?}");
+}
+
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -566,7 +622,16 @@ fn lower_mode_with(
             lower.s.flags |= flags::EARLY_DEPTH_STENCIL;
         }
         match lower.run(counted, exits) {
-            Ok(l) => return Ok(l),
+            Ok(l) => {
+                // Test-only discovery on previously unexamined Windows fixtures.
+                #[cfg(test)]
+                if !lift && !pages && !ray_probe && !loop_probe && fault_tag.is_none() {
+                    let order = crate::ir::reverse_postorder(&parts.p.blocks);
+                    super::counted::note_algorithms(parts.p, &order);
+                    note_lds_layout(parts.p);
+                }
+                return Ok(l);
+            },
             Err(Stop::Retry(many)) => {
                 let mut progressed = false;
                 for (v, why) in many {
