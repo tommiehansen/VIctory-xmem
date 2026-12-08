@@ -2365,6 +2365,36 @@ void main() {
             }
             println!("BATCH3_ROOT_COMPUTE block={block} order={order:?} ns={ns:?} aa={aa:?} oracle=exact");
         }
+        // Independent cold-cache confirmation, with clears and test
+        // counter resets outside every measured operation.
+        if std::env::var_os("BATCH3_ROOT_COLD_CONFIRM").is_some_and(|v| v=="1") {
+            let cold=|baseline:bool| {
+                let mut elapsed=0u128;
+                for _ in 0..8 {
+                    ROOT_BLOBS.lock().unwrap().clear();
+                    TEST_ROOT_SERIALIZATIONS.set(0);
+                    TEST_ROOT_CREATES.set(0);
+                    let start=Instant::now();
+                    black_box(make(baseline));
+                    elapsed+=start.elapsed().as_nanos();
+                    assert_eq!(TEST_ROOT_SERIALIZATIONS.get(),1);
+                    assert_eq!(TEST_ROOT_CREATES.get(),1);
+                }
+                elapsed
+            };
+            for block in 0..64 {
+                let order=if block%2==0 {[true,false,false,true]} else {[false,true,true,false]};
+                let (mut ns,mut aa)=([0u128;4],[0u128;4]);
+                if block%2==0 {
+                    for (i,baseline) in order.into_iter().enumerate(){ns[i]=cold(baseline);}
+                    for t in &mut aa {*t=cold(true);}
+                } else {
+                    for t in &mut aa {*t=cold(true);}
+                    for (i,baseline) in order.into_iter().enumerate(){ns[i]=cold(baseline);}
+                }
+                println!("BATCH3_ROOT_COLD_CONFIRM block={block} order={order:?} ns={ns:?} aa={aa:?} oracle=exact");
+            }
+        }
         // Cold serialized-cache first-use PSO; clearing is outside timing.
         for pair in 0..32 {
             let cold=|baseline:bool| {
