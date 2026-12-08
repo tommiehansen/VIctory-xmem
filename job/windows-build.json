@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "84319bfa58302b71adb2db1b29339a58ad748f83",
+  "inputs": {
+    "job/export.py": "bc125eeabe1444116a45363c5f57f527ea7524d4",
+    "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
+  },
+  "test_family": "batch15-dstorage-single-scan-exact"
+}
