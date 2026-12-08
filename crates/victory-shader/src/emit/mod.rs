@@ -249,6 +249,13 @@ pub fn hw_rt_lift() -> bool {
     *ON.get_or_init(|| !crate::envs::var_os("VICTORY_HW_RT_LIFT").is_some_and(|v| v == "0"))
 }
 
+/// Experimental allocation reuse for queries with no deferred state reads.
+/// Separated in the shader cache; off by default.
+pub fn hw_rt_local_query_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_HW_RT_LOCAL_QUERY_REUSE").is_some_and(|v| v == "1"))
+}
+
 /// What became of a compute program's ray queries with [`hw_rt`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RayQueries {

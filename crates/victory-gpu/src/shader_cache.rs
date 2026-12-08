@@ -236,6 +236,9 @@ fn build() -> [u8; 32] {
     if victory_shader::emit::hw_rt() {
         hash.update(b"hw_rt rq");
         hash.update(&[u8::from(victory_shader::emit::hw_rt_lift())]);
+        if victory_shader::emit::hw_rt_local_query_reuse() {
+            hash.update(b"local_query_reuse_v1");
+        }
     }
     let records = victory_shader::emit::records();
     if records != 0 {

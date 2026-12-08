@@ -336,6 +336,17 @@ pub(super) fn lowering_refused(e: &crate::ShaderError) -> String {
 }
 
 impl Plan {
+    // All query state is consumed inside emit_ray_query for this subset.
+    // Refuse callbacks, inactive-lane joins and every deferred attribute use.
+    fn local_query_state(&self, idx: usize) -> bool {
+        let q = &self.query_list[idx];
+        q.callback.is_none()
+            && q.active_mask.is_none()
+            && q.accumulators.is_empty()
+            && !self.merged_queries.iter().any(|m| m.queries.contains(&idx))
+            && !self.attr_loads.values().any(|a| matches!(a.source, AttrSource::Single(i) if i == idx))
+    }
+
     pub(super) fn is_active(&self) -> bool {
         !self.query_list.is_empty()
     }
@@ -7454,7 +7465,17 @@ impl<'a> Lower<'a> {
 
         // 2. Allocate `RayQuery` handle in entry block (dominates all post-loop uses!)
         //    and obtain the TLAS SRV handle (either root TLAS SRV or `ResourceDescriptorHeap`).
-        let rq = self.s.allocate_ray_query(self.s.entry, q.const_ray_flags);
+        // A local-only query consumes its committed state before leaving its
+        // emitted loop. TraceRayInline initializes the next use. Never share
+        // a handle with a query that has deferred/merged attribute reads.
+        let reused = if super::super::hw_rt_local_query_reuse() && self.rq.local_query_state(qidx) {
+            self.rq_handles.iter()
+                .filter(|&(&i, _)| i != qidx && self.rq.query_list[i].const_ray_flags == q.const_ray_flags
+                    && self.rq.local_query_state(i))
+                .min_by_key(|&(&i, _)| i)
+                .map(|(_, &handle)| handle)
+        } else { None };
+        let rq = reused.unwrap_or_else(|| self.s.allocate_ray_query(self.s.entry, q.const_ray_flags));
         self.rq_handles.insert(qidx, rq);
         let tlas_handle = match q.tlas {
             TlasSource::RootTable { tlas_slot, .. } => self.s.root_tlas_handle(tlas_slot),
