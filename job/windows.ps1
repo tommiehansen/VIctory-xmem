@@ -3,54 +3,42 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
-git init -q "$RUNNER_TEMP/current-sample-coverage"
-cd "$RUNNER_TEMP/current-sample-coverage"
-git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git b9042e3e224907a9e313b50becdd6aeadba7dba9
+git init -q "$RUNNER_TEMP/atomic-census"
+cd "$RUNNER_TEMP/atomic-census"
+git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git de88c685ce260529a1bab62437ec63cd0be8a7b5
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "b9042e3e224907a9e313b50becdd6aeadba7dba9"
+test "$(git rev-parse HEAD)" = "de88c685ce260529a1bab62437ec63cd0be8a7b5"
 git rev-parse HEAD > "$out/candidate.source.txt"
-sha256sum crates/victory-gpu/src/{draw.rs,pipeline.rs,pipeline/host.rs,pipeline/make.rs} crates/victory-shader/src/emit/{host.rs,lower.rs,mod.rs,shader.rs} > "$out/candidate.source.sha256"
+sha256sum crates/victory-shader/src/emit/{lower.rs,atomic_census.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
-export VICTORY_D3D12_WARP=1 VICTORY_WARP=1
-unset DEV2_858_NATIVE
-mkdir -p "$out/dxil-fixtures"
-export DEV2_858_FIXTURE_DIR="$(cygpath -w "$out/dxil-fixtures")"
-for crate in victory-gpu victory-shader; do
-  cargo test --locked --release -p "$crate" --lib --no-run --message-format=json-render-diagnostics > "$out/$crate.build.json"
-  exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")==sys.argv[2]]; assert len(xs)==1,xs; print(xs[0])' "$out/$crate.build.json" "${crate//-/_}")"
-  cp "$exe" "$out/$crate.exe"
-  "$out/$crate.exe" --list | tr -d '\r' > "$out/$crate.test-list.txt"
-done
-for name in b9_nonuniform_sample_mask_selector_exact b9_uniform_sample_mask_rendered_candidate b9_indirect_sample_mask_exact; do
-  full="pipeline::host::tests::$name"
-  grep -Fx "$full: test" "$out/victory-gpu.test-list.txt"
-  "$out/victory-gpu.exe" --exact "$full" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/$name.log"
-  grep -F '1 passed; 0 failed' "$out/$name.log"
-done
-test "$(grep -c 'B9_DIRECT_REPLAY_EXACT samples=' "$out/b9_nonuniform_sample_mask_selector_exact.log")" -eq 392
-test "$(grep -c 'B9_UNIFORM_EXACT samples=' "$out/b9_uniform_sample_mask_rendered_candidate.log")" -eq 60
-test "$(grep -c 'B9_INDIRECT_REPLAY_EXACT samples=' "$out/b9_indirect_sample_mask_exact.log")" -eq 392
-test "$(grep -c 'B9_UNSUPPORTED_COVERAGE_REFUSED samples=' "$out/b9_indirect_sample_mask_exact.log")" -eq 3
-test "$(grep -h -c 'B9_EXPORTED_DXIL ' "$out"/b9_*.log | awk '{n+=$1} END{print n}')" -eq 9
-test "$(find "$out/dxil-fixtures" -type f -name '*.dxil' | wc -l)" -eq 5
-(cd "$out/dxil-fixtures" && sha256sum *.dxil) > "$out/dxil-fixtures.sha256"
-name=emit::tests::b9_sample_coverage_translated_exact
-grep -Fx "$name: test" "$out/victory-shader.test-list.txt"
-"$out/victory-shader.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/translated.log"
-test "$(grep -c 'B9_TRANSLATED_MASK bits=' "$out/translated.log")" -eq 240
-grep -F '1 passed; 0 failed' "$out/translated.log"
-selector_suffix=quad_mask_classifies_whole_zero_and_partial_quads
-mapfile -t selector_matches < <(grep -E "(^|::)${selector_suffix}: test$" "$out/victory-gpu.test-list.txt" | sed 's/: test$//')
-if [[ "${#selector_matches[@]}" -ne 1 ]]; then
-  echo "Expected exactly one selector test in verified candidate binary; found ${#selector_matches[@]}" >&2
-  cat "$out/victory-gpu.test-list.txt" >&2
-  exit 1
-fi
-printf 'B9_SELECTOR_TEST=%s\n' "${selector_matches[0]}"
-"$out/victory-gpu.exe" --exact "${selector_matches[0]}" --nocapture --test-threads=1 2>&1 | tee "$out/selector.log"
-grep -F '1 passed; 0 failed' "$out/selector.log"
-cargo check --locked -p victory-gpu --features diagnostics 2>&1 | tee "$out/diagnostics-check.log"
-echo DEV2_858_CURRENT_WARP_EXACT selector=844 translated=240 refused=3
+cargo test --locked --release -p victory-shader --lib --no-run --message-format=json > "$out/build.json"
+exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="victory_shader"]; assert len(xs)==1,xs; print(xs[0])' "$out/build.json")"
+cp "$exe" "$out/candidate.exe"
+"$out/candidate.exe" --list | tr -d '\r' > "$out/test-list.txt"
+export VICTORY_DEV2_ATOMIC_CENSUS=1 VICTORY_WARP=1 VICTORY_D3D12_WARP=1
+name=emit::lower::atomic_census::decoded_atomic_screen_controls
+grep -Fx "$name: test" "$out/test-list.txt"
+"$out/candidate.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/controls.log"
+grep -F 'DEV2_ATOMIC_CONTROL_PASS cases=5 external_proof=0' "$out/controls.log"
+grep -F '1 passed; 0 failed' "$out/controls.log"
+"$out/candidate.exe" 'emit::lower::tests::' --nocapture --test-threads=1 2>&1 | tee "$out/lower-corpus.log"
+grep -E 'test result: ok\. [1-9][0-9]* passed; 0 failed;' "$out/lower-corpus.log"
+grep -F 'DEV2_ATOMIC_CENSUS ' "$out/lower-corpus.log"
+python - "$out" <<'PY'
+import json,re,sys
+from pathlib import Path
+out=Path(sys.argv[1])
+rows=[]
+for line in (out/'lower-corpus.log').read_text().splitlines():
+ if 'DEV2_ATOMIC_CENSUS ' not in line: continue
+ row={k:int(v) for k,v in re.findall(r'([a-z_]+)=(\d+)',line)}
+ assert 'adds' in row and 'local_leads' in row and row['external_proof']==0
+ rows.append(row)
+assert rows
+summary={'lowerings':len(rows),'atomic_lowerings':sum(r['adds']>0 for r in rows),'adds':sum(r['adds'] for r in rows),'nonreturning':sum(r['nonreturning'] for r in rows),'local_leads':sum(r['local_leads'] for r in rows),'external_proof':0}
+(out/'census.json').write_text(json.dumps(summary,indent=2))
+print('DEV2_ATOMIC_SCREEN_RESULT',json.dumps(summary))
+PY
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
-if ($LASTEXITCODE -ne 0) { throw "Current sample coverage gates failed: $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) { throw "Decoded atomic census failed: $LASTEXITCODE" }
