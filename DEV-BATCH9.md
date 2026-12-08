@@ -22,4 +22,10 @@ Exact main f31bd1a5dbca386a3a3bb755f040b56abc4d49ac.
 - #760 source finding: host.rs:5110–5146 logs failed Signal/SetEventOnCompletion then proceeds to preludes_sent, placed_landed and FINISHED; no valid completion proof or sentinel check. Test-only injection reproduces actual pending queue fence with event-registration failure, observes before placed_landed/FINISHED and opens gate safely. No production change.
 - #645 source finding: draw.rs:3545–3554 returns new stride GPU address behind first_use(ONCE) guard before keep(buffer); second rebound table can miss retention. Test-only A/B/A actual host heap binding, compare COM ref counts before/after, retains external owners throughout audit (no deliberately unsafe GPU dispatch). No production change.
 - Shared audit-only branch dev/batch9-correctness-audit-20261208 head 670acee8ae6a8f78f390d5af822281fa7af663ea, [CI48002784841](https://github.com/tommiehansen/VIctory-xmem/actions/runs/48002784841) active. Await actual reproduction before final claims. No performance handoff. Report findings to Lead; separate authorization required for fixes.
-Current: 4/6 source dispositions; 2 runtime reproductions pending.
+Current: 6/6 dispositions, audit complete.
+
+## Final audit results
+CI48002784841/job147261695277 completed technical success; test-only reproduction, no production changes.
+- #645 CONFIRMED: BATCH9_STRIDE_REBIND initial=[1,1], bound=[2,1], MISSING_REBIND_RETENTION. First buffer retained; rebound buffer not retained by list. External owner kept throughout; no unsafe dispatch. Report to Lead for dedicated correction.
+- #760 CONFIRMED: BATCH9_FENCE_BEFORE_RETIRE completed=0 target=1, PREMATURE_RETIREMENT under injected event-registration failure on actual pending fence. No production modification; report to Lead. Do not equate test injection with frequency in normal operation.
+- #761 potential lifetime risk remains source-only, no performance candidate. #312/#650/#761 REJECT; #662 already present. No PR handoff; audit-only authorization.
