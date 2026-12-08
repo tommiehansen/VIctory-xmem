@@ -456,8 +456,8 @@ fn take_allocation(source_bytes:u64, linear_bytes:u64) -> Option<Allocation> {
         BudgetLease::reserve(&STAGING_LIVE,charge,STAGING_BUDGET)
     })?;
     let host=crate::host::host()?;
-    // The snapshot is written once by the CPU, then read by the GPU.
-    let (source,ptr)=host.texture_staging(source_bytes)?;
+    // Keep shader input GPU-near; host RAM caused a measured PCIe read regression.
+    let (source,ptr)=host.upload_buffer(source_bytes)?;
     let linear=host.uav_buffer(linear_bytes)?;
     Some(Allocation{source,mapped:ptr as usize,linear,source_bytes,linear_bytes,budget,idle_since:0})
 }
@@ -557,6 +557,40 @@ fn plan(layout: &Layout, tiled_len: usize, fp: D3D12_PLACED_SUBRESOURCE_FOOTPRIN
     Some((c, bytes))
 }
 
+// Exclusive mapped upload allocation: stream whole aligned cache lines,
+// then publish only after the non-temporal stores have drained.
+fn copy_tiled_snapshot(dst:*mut u8, src:&[u8]) {
+    #[cfg(target_arch="x86_64")]
+    if src.len()>=2<<20 && (dst as usize)&63==0 && std::is_x86_feature_detected!("avx2") {
+        // SAFETY: admission proved src extent; the allocation owns dst and
+        // is not visible to any GPU user yet. Runtime feature check above.
+        unsafe {copy_tiled_stream(dst,src); }
+        return;
+    }
+    unsafe {std::ptr::copy_nonoverlapping(src.as_ptr(),dst,src.len());}
+}
+
+#[cfg(target_arch="x86_64")]
+#[target_feature(enable="avx2")]
+unsafe fn copy_tiled_stream(dst:*mut u8, src:&[u8]) {
+    use std::arch::x86_64::{__m256i,_mm256_loadu_si256,_mm256_stream_si256,_mm_sfence};
+    let whole=src.len()&!63;
+    let mut at=0;
+    while at<whole {
+        unsafe {
+            let a=_mm256_loadu_si256(src.as_ptr().add(at).cast::<__m256i>());
+            let b=_mm256_loadu_si256(src.as_ptr().add(at+32).cast::<__m256i>());
+            _mm256_stream_si256(dst.add(at).cast::<__m256i>(),a);
+            _mm256_stream_si256(dst.add(at+32).cast::<__m256i>(),b);
+        }
+        at+=64;
+    }
+    unsafe {
+        _mm_sfence();
+        std::ptr::copy_nonoverlapping(src.as_ptr().add(whole),dst.add(whole),src.len()-whole);
+    }
+}
+
 impl Prepared {
     pub(crate) fn prepare(layout: &Layout, tiled: &[u8], fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32) -> Option<Self> {
         if !production_enabled() { return None; }
@@ -582,7 +616,7 @@ impl Prepared {
         let pipeline = PIPELINE.get_or_init(|| DetilerPipeline::new(&host.device).ok()).as_ref()?;
         let allocation=take_allocation(layout.size,bytes)?;
         // SAFETY: exclusively owned allocation, all previous GPU users retired.
-        unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), allocation.mapped as *mut u8, layout.size as usize) };
+        copy_tiled_snapshot(allocation.mapped as *mut u8,&tiled[..layout.size as usize]);
         Some(Self { allocation:Some(allocation), constants, pipeline })
     }
 
@@ -1749,4 +1783,23 @@ fn gpu_detile_budget_concurrent_admission_and_abandonment() {
     assert_eq!(used.load(Ordering::Acquire), 0);
     assert!(BudgetLease::reserve(&used, 256, 256).is_some());
     assert_eq!(used.load(Ordering::Acquire), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_detile_snapshot_stream_exact() {
+    // All branches, unaligned sources, aligned/unaligned destinations and tails.
+    for len in [63usize,64,65,(2<<20)-1,2<<20,(2<<20)+1,(2<<20)+63,(7<<20)+17] {
+        let src:Vec<u8>=(0..len+3).map(|i|(i.wrapping_mul(131)^(i>>7))as u8).collect();
+        let mut dst=vec![0xA5u8;len+256];
+        let aligned=(64-((dst.as_ptr() as usize)&63))&63;
+        for off in [aligned+64,aligned+65] {
+            dst.fill(0xA5);
+            copy_tiled_snapshot(unsafe{dst.as_mut_ptr().add(off)},&src[3..]);
+            assert_eq!(&dst[off..off+len],&src[3..]);
+            assert!(dst[..off].iter().all(|&b|b==0xA5));
+            assert!(dst[off+len..].iter().all(|&b|b==0xA5));
+        }
+    }
+    println!("GPU_DETILE_STREAM_COPY_EXACT cases=16");
 }
