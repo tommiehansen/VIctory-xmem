@@ -204,6 +204,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::uniform_guest_loads() {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
+        if victory_shader::emit::mesh_lane_count64() {
+            bytes.extend_from_slice(b"mesh literal lane count64 v1\0");
+        }
         if victory_shader::emit::cluster_guest_loads() {
             bytes.extend_from_slice(b"bounded guest global load clusters v2");
         }
