@@ -975,3 +975,6 @@ mod tests {
         assert_eq!(query(&levels[4..], 0x18).0, UNSUPPORTED);
     }
 }
+
+#[cfg(all(test,windows,feature="diagnostics"))]
+pub(crate) fn batch5_native_graphics(desc: usize, key:u64, iid:*const Iid, out:*mut This)->HRESULT { native_graphics(desc,key,iid,out) }

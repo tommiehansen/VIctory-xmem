@@ -1,0 +1,32 @@
+name: Dev batch5 thin translation qualification
+on:
+  push:
+    branches: ['dev/batch5-599-thin-20261208']
+jobs:
+  host:
+    runs-on: windows-latest
+    env:
+      VICTORY_D3D12_WARP: '1'
+      VICTORY_THIN_SPLIT_CENSUS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+          cargo test --locked -p victory-gpu --lib split_checkpoint -- --nocapture
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib phase8_thin_translation_baseline --no-run
+          for pair in 0 1 2 3 4 5 6 7; do
+            if (( pair % 2 == 0 )); then modes="0 1"; else modes="1 0"; fi
+            for mode in $modes; do
+              VICTORY_THIN_SPLIT=$mode cargo test --locked --release -p victory-gpu --features diagnostics --lib phase8_thin_translation_baseline -- --ignored --test-threads=1 --nocapture 2>&1 | tee "thin-$pair-$mode.log"
+              grep -q 'PHASE8_THIN_BASELINE draws=4096 .*oracle=exact' "thin-$pair-$mode.log"
+            done
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: batch5-thin-evidence
+          path: thin-*.log
