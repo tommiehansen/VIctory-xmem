@@ -1564,6 +1564,11 @@ impl Shadow {
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory).
+    #[cfg(all(test,feature="diagnostics"))]
+    pub(crate) fn dr15_baseline_device_local(&self)->bool{
+        self.card.as_ref().is_some_and(|c|c.on_card)
+    }
+
     pub(crate) fn card_side(&self) -> Option<&ID3D12Resource> {
         Some(&self.card.as_ref()?.staging)
     }
