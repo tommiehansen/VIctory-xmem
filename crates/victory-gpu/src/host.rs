@@ -1964,6 +1964,30 @@ impl PreludeJob {
     }
 }
 
+/// The list of a submission's hardware RT compactions
+/// ([`crate::hwrt::interlude`]), a pooled prelude list (in `pooled`), if
+/// any was recorded. Under the submission lock, before its lists' steps.
+fn hwrt_interlude(pooled: &mut Vec<Pooled>) -> Option<ID3D12CommandList> {
+    if !crate::hwrt::interlude_due() {
+        return None;
+    }
+    let Some(taken) = host().and_then(take_prelude) else {
+        fail(format_args!("no host list for the hardware RT compactions"));
+    };
+    // SAFETY: a pooled list not executing (its fence has passed).
+    if let Err(e) = unsafe { taken.list.Reset(&taken.allocator.0, None) } {
+        fail(format_args!("the hardware RT compactions' list did not reset ({e})"));
+    }
+    let recorded = crate::hwrt::interlude(&taken.list);
+    // SAFETY: the list was reset above.
+    if let Err(e) = unsafe { taken.list.Close() } {
+        fail(format_args!("the hardware RT compactions' list did not record ({e})"));
+    }
+    let out = (recorded > 0).then(|| taken.list.cast().ok()).flatten();
+    pooled.push(taken);
+    out
+}
+
 fn preludes_sent(sent: Vec<Pooled>, fence: u64, completed: u64) {
     if sent.is_empty() {
         return;
@@ -3177,6 +3201,10 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// What of ours the list's commands use and that may be used again only
+    /// once the list has run its last time: let go when it is reset
+    /// ([`HostList::hold`]; the scratch memory of `crate::hwrt`'s builds).
+    held: Vec<Box<dyn Send>>,
 }
 
 impl Deferred {
@@ -5204,6 +5232,12 @@ impl Host {
         let mut part_idx = 0usize;
         let mut prev_part = 0usize;
         let mut merged_joints = 0usize;
+        // Submit pending HWRT reuse and compaction before the title lists' deferred steps.
+        let mut pooled = Vec::new();
+        crate::hwrt::reuse_step();
+        if let Some(interlude) = hwrt_interlude(&mut pooled) {
+            lists.push(Some(interlude));
+        }
         let mut plans: Vec<Option<PreludePlan>> = Vec::with_capacity(runs.len());
         let mut prelude_count = 0usize;
         for (i, list) in runs.iter().enumerate() {
@@ -5224,7 +5258,7 @@ impl Host {
             }
             plans.push(plan);
         }
-        let mut pooled = Vec::with_capacity(prelude_count);
+        pooled.reserve(prelude_count);
         if prelude_count > 0 {
             let mut taken = take_preludes(self, prelude_count).into_iter();
             let mut jobs: Vec<PreludeJob> = Vec::with_capacity(prelude_count);
@@ -7276,6 +7310,13 @@ impl HostList {
     /// next clamp moves it back to unordered access.
     pub(crate) fn indirect_readable(&self, scratch: &ID3D12Resource) {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
+    }
+
+    /// Keeps `object` until the list is reset, after its last execution:
+    /// what it gives back when dropped is used again only then (the scratch
+    /// memory of `crate::hwrt`'s structure builds).
+    pub(crate) fn hold(&self, object: Box<dyn Send>) {
+        self.deferred().held.push(object);
     }
 
     /// Keeps `object` alive until the list is reset.
