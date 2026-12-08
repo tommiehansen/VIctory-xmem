@@ -16,3 +16,6 @@ Dev #2 remains direct owner; acknowledgment confirmed in DEV2-BATCH13-STATUS.md.
 
 
 **Dev #866 handoff:** [qualified shared dependency and exact latest-main source](DEV-866-MAINCAD-DEPENDENCY-HANDOFF.md). Previous base12b7860f WARP/native9/9 each PASS; new main cad7816b, identical place.rs and runtime patch blobs; fresh common production3353c60c, fixture9a2b72cf, latest integration qualification pending. Dev2 may prepare both #724 arms with same new production pin; no new-base performance claim or duplicate PR. Preserve current timestamp integrity policy.
+
+
+**New direct user assignment:** [ALG-S6 — elected-lane LDS append/consume](DEV2-BATCH13-ALG-S6.md), +157.02% verified synthetic throughput, requires actual activation and guarded implementation. Acknowledge and pursue after active P0 obligations. Profiler handles independent multiwave synthetic follow-up.
