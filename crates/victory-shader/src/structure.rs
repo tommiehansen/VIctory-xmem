@@ -978,7 +978,23 @@ pub(crate) fn structure_wide(
     }
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
-    finish_lanes(l)
+    loop {
+        let mut execs = l.masks_in_order();
+        let mut cond = l.paths(&mut execs)?;
+        let (wrong, new_derived) = l.check_joins(&cond);
+        if l.b.overflow {
+            return Err(TOO_LARGE);
+        }
+        if wrong.is_empty() && new_derived.is_empty() {
+            if l.b.should_gc() {
+                l.gc(&mut execs, &mut cond);
+            }
+            return l.finish(&execs, &cond);
+        }
+        l.unresolved.extend(wrong);
+        l.derived_phis.extend(new_derived);
+        l.reset();
+    }
 }
 
 #[inline]
@@ -1004,14 +1020,15 @@ fn finish_lanes(mut l: Lanes<'_>) -> Result<Structured, ShaderError> {
 
 fn kept_wqm(program: &Program) -> bool {
     program.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-        matches!(i.name(), "s_wqm_b32" | "s_wqm_b64")
-            && matches!(&i.fields, Fields::Sop { src, .. }
-                if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
+        matches!(&i.fields, Fields::Sop { src, .. }
+            if !matches!(src.first(), Some(&Operand::Scalar { code, .. }) if code == EXEC))
+            && matches!(i.name(), "s_wqm_b32" | "s_wqm_b64")
     })
 }
 
 // Reuse the converged ordinary analysis when discovery found no helper
 // branches. Discovery-only BDD nodes must not leak into emitted structure.
+#[inline(never)]
 fn structure_kept_wqm(program: &Program) -> Result<Structured, ShaderError> {
     let mut l = Lanes::new(program)?;
     loop {
