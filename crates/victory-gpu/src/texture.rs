@@ -1862,6 +1862,31 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     list.ran(crate::waits::COPIES);
 }
 
+/// Probe current coarse ranges, not bytes left by an earlier scratch user.
+/// Return the number of prefetched levels and actual bytes read; tail aliases
+/// share the same snapshot. A failed read/epoch check invalidates the probe.
+fn probe_coarse_levels(
+    tiled: &mut [u8],
+    parts: &[(usize, usize, u64, bool)],
+    mut read: impl FnMut(&mut [u8], usize) -> bool,
+) -> Option<(bool, usize, usize)> {
+    let mut cached = None;
+    let mut bytes = 0;
+    for (i, &(lo, hi, _, _)) in parts.iter().enumerate() {
+        if cached != Some((lo, hi)) {
+            if !read(&mut tiled[lo..hi], lo) {
+                return None;
+            }
+            bytes += hi - lo;
+            cached = Some((lo, hi));
+        }
+        if !all_zero(&tiled[lo..hi]) {
+            return Some((true, i + 1, bytes));
+        }
+    }
+    Some((false, parts.len(), bytes))
+}
+
 impl Staging {
     fn refresh_levels(
         &self,
@@ -1909,6 +1934,7 @@ impl Staging {
         let mut dirty = 0u32;
         let mut bytes = 0;
         let mut cached = None;
+        let mut prefetched = 0;
         let mut raced = false;
         let end_addr = start.saturating_add(self.read);
         with_read(self.read, |tiled| {
@@ -1933,19 +1959,21 @@ impl Staging {
                     continue;
                 }
                 if cached != Some((lo, hi)) {
-                    crate::host::copy_mapped(
-                        tiled[lo..hi].as_mut_ptr(),
-                        self.memory.wrapping_add(lo),
-                        hi - lo,
-                        false,
-                    );
+                    if i == 0 || i > prefetched {
+                        crate::host::copy_mapped(
+                            tiled[lo..hi].as_mut_ptr(),
+                            self.memory.wrapping_add(lo),
+                            hi - lo,
+                            false,
+                        );
+                        bytes += hi - lo;
+                    }
                     if crate::watch::coming_waits()
                         && crate::watch::coming_since(start, end_addr, coming_before)
                     {
                         raced = true;
                         return;
                     }
-                    bytes += hi - lo;
                     cached = Some((lo, hi));
                 }
                 let hash = digest(&tiled[lo..hi]);
@@ -1957,13 +1985,31 @@ impl Staging {
                         && self.footprints.len() > 1
                         && self.layout.mips[self.first as usize].tail.is_none()
                         && all_zero(&tiled[lo..hi])
-                        && parts[1..self.footprints.len()]
-                            .iter()
-                            .any(|&(plo, phi, _, _)| phi > plo && !all_zero(&tiled[plo..phi]))
                     {
-                        SHARP_MIP_ZERO_CLAMPED.fetch_add(1, Relaxed);
-                        level.hash = None;
-                        continue;
+                        let Some((coarse_nonzero, levels, read_bytes)) = probe_coarse_levels(
+                            tiled,
+                            &parts[1..self.footprints.len()],
+                            |dst, offset| {
+                                crate::host::copy_mapped(
+                                    dst.as_mut_ptr(),
+                                    self.memory.wrapping_add(offset),
+                                    dst.len(),
+                                    false,
+                                );
+                                !crate::watch::coming_waits()
+                                    || !crate::watch::coming_since(start, end_addr, coming_before)
+                            },
+                        ) else {
+                            raced = true;
+                            return;
+                        };
+                        prefetched = levels;
+                        bytes += read_bytes;
+                        if coarse_nonzero {
+                            SHARP_MIP_ZERO_CLAMPED.fetch_add(1, Relaxed);
+                            level.hash = None;
+                            continue;
+                        }
                     }
                     if same {
                         level.blind = true;
@@ -3912,6 +3958,81 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+
+    #[test]
+    fn coarse_probe_ignores_recycled_scratch_and_reads_current_mips() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 512,
+            height: 512,
+            depth: 1,
+            mips: 9,
+            element_bytes: 8,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle(5),
+        }).expect("BC1 layout");
+        let parts: Vec<_> = layout.mips.iter().map(|mip| {
+            let lo = mip.offset as usize;
+            let bytes = if mip.tail.is_some() {
+                layout.alignment
+            } else {
+                u64::from(mip.pitch) * u64::from(mip.rows) * 8
+            } as usize;
+            (lo, (lo + bytes).min(layout.size as usize), 0, false)
+        }).collect();
+        assert!(parts.len() > 2);
+        let sharp = parts[0];
+        let coarse = parts[1];
+        assert!(sharp.1 <= coarse.0 || coarse.1 <= sharp.0);
+        let mut current = vec![0u8; layout.size as usize];
+        for nonzero in [false, true] {
+            current[coarse.0] = if nonzero { 0x7f } else { 0 };
+            for poison in [0u8, 0xff] {
+                let mut scratch = vec![poison; current.len()];
+                scratch[sharp.0..sharp.1].copy_from_slice(&current[sharp.0..sharp.1]);
+                let old = parts[1..].iter().any(|&(lo, hi, _, _)| !super::all_zero(&scratch[lo..hi]));
+                assert_eq!(old, poison != 0);
+                let mut reads = 0;
+                let (found, levels, bytes) = super::probe_coarse_levels(
+                    &mut scratch, &parts[1..], |dst, offset| {
+                        reads += dst.len();
+                        dst.copy_from_slice(&current[offset..offset + dst.len()]);
+                        true
+                    },
+                ).unwrap();
+                assert_eq!(found, nonzero);
+                assert_eq!(bytes, reads);
+                assert_eq!(levels, if nonzero { 1 } else { parts.len() - 1 });
+                for &(lo, hi, _, _) in &parts[1..=levels] {
+                    assert_eq!(&scratch[lo..hi], &current[lo..hi]);
+                }
+                assert_eq!(&scratch[sharp.0..sharp.1], &current[sharp.0..sharp.1]);
+            }
+        }
+    }
+
+    #[test]
+    fn coarse_probe_tail_aliases_and_epoch_abort() {
+        let parts = [(0, 64, 0, false), (0, 64, 0, false), (64, 128, 0, false)];
+        let mut scratch = [0xff; 128];
+        let mut reads = 0;
+        assert_eq!(super::probe_coarse_levels(&mut scratch, &parts, |dst, _| {
+            reads += 1;
+            dst.fill(0);
+            true
+        }), Some((false, 3, 128)));
+        assert_eq!(reads, 2);
+        assert_eq!(scratch, [0; 128]);
+        let mut reads = 0;
+        assert_eq!(super::probe_coarse_levels(&mut scratch, &parts, |dst, _| {
+            reads += 1;
+            dst.fill(0);
+            reads != 2
+        }), None);
+        assert_eq!(reads, 2);
     }
 
     #[test]
