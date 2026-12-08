@@ -1,0 +1,64 @@
+name: Windows descriptor semantic validation
+on:
+  push:
+    branches: ['ci-windows/pr-fix-357-descriptor-semantic-20261208']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  qualify:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Check shared Windows dependency cache
+        id: compiler_cache
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/windows-compiler-cache.py plan
+      - name: Restore compiled dependencies
+        if: steps.compiler_cache.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.restore_path }}
+          run-id: ${{ steps.compiler_cache.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Start verified compiler object cache
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python scripts/windows-compiler-cache.py start
+      - name: Validate isolated descriptor test
+        shell: bash
+        env:
+          VICTORY_D3D12_WARP: '1'
+        run: |
+          set -euxo pipefail
+          git rev-parse HEAD^ | grep -Fx 8704f6c71706fba702f49680aa80250c9b292c48
+          git diff --exit-code HEAD^ HEAD -- crates/
+          mkdir -p evidence
+          cargo test --locked --release -p victory-gpu --lib descriptor::host::tests::views_are_made_beside_the_heap_and_copied_in -- --exact --nocapture --test-threads=1 2>&1 | tee evidence/descriptor.log
+          grep -F 'DESCRIPTOR_SEMANTIC_PASS: four real dispatches' evidence/descriptor.log
+          cargo check --locked -p victory-gpu --all-targets
+          cargo check --locked -p victory-gpu --all-targets --features diagnostics
+      - name: Record compiler cache hits
+        id: compiler_snapshot
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python scripts/windows-compiler-cache.py finish
+      - name: Publish compiled dependency snapshot
+        if: steps.compiler_snapshot.outputs.publish == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.snapshot_path }}
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+          include-hidden-files: true
