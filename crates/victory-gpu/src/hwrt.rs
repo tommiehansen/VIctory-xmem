@@ -88,6 +88,8 @@ use crate::host::{HostList, host, retire, retire_resource};
 use crate::object::This;
 
 pub(crate) mod lean_real;
+#[cfg(test)]
+mod certified_build;
 mod quant24_cpu;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
