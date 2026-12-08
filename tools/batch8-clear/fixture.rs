@@ -23,11 +23,45 @@
                 let texture = host_resource(depth).expect("host depth");
                 let twin = twin(depth).expect("depth twin");
                 let copy = host_copy(depth).expect("retained depth");
-                // Model a previously submitted producer whose twin is current.
+                // Initialize both resources with known contents before establishing the prior state.
                 use std::sync::atomic::Ordering::Relaxed;
+                let setup = host.new_list().expect("prior producer");
+                setup.settle(&copy, 0x10);
+                unsafe { setup.list.ClearDepthStencilView(host.dsv(texture, Some(&view)),
+                    D3D12_CLEAR_FLAG_DEPTH, if producer { 0.0 } else { 0.5 }, 0, None) };
+                let (zero, data) = host.upload_buffer(524288).expect("prior twin upload");
+                unsafe { data.write_bytes(0, 524288); }
+                setup.keep(&zero);
+                setup.settle(&twin.colour, 0x400);
+                let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(53), Width: 512, Height: 512, Depth: 1, RowPitch: 1024,
+                    },
+                };
+                let placed = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(buffer) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                };
+                let sub = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(buffer) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                unsafe { setup.list.CopyTextureRegion(&sub(&twin.colour.texture), 0, 0, 0, &placed(&zero), None); }
+                setup.close();
+                host.execute(&[&setup]);
+                drop(setup);
+                // Both copies agree for producer=true; otherwise the twin is authoritative.
                 twin.behind.store(if producer { 0 } else { 1 }, Relaxed);
                 let list = host.new_list().expect("clear list");
-                if earlier_read { assert!(list.twin_use(depth, false, false)); }
+                let old_read = if earlier_read {
+                    assert!(list.twin_use(depth, false, false));
+                    let rb = host.read_back_buffer(524288).expect("prior reader readback");
+                    list.settle(&copy, 0x800);
+                    unsafe { list.list.CopyTextureRegion(&placed(&rb), 0, 0, 0, &sub(texture), None); }
+                    Some(rb)
+                } else { None };
                 if producer {
                     // Actual same-list GPU producer writes known zero texels to the twin.
                     assert!(list.twin_use(depth, true, true));
@@ -74,6 +108,17 @@
                 let submit_ns = started.elapsed().as_nanos();
                 let elapsed = admission_ns + record_ns + submit_ns;
                 assert_eq!(twin.behind.load(std::sync::atomic::Ordering::Relaxed), 2);
+                // A real read before the clear must see the old authoritative contents.
+                if let Some(rb) = &old_read {
+                    unsafe {
+                        let mut data = std::ptr::null_mut();
+                        rb.Map(0, None, Some(&mut data)).unwrap();
+                        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), 524288);
+                        assert!(bytes.iter().all(|&b| b == 0), "prior reader observed stale or cleared depth");
+                        rb.Unmap(0, None);
+                    }
+                    println!("BATCH8_PRIOR_READER exact_texels=262144 producer={producer}");
+                }
 
                 // Next recording consumes the new contents of the twin.
                 let next = host.new_list().expect("consumer");
