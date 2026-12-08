@@ -644,18 +644,14 @@ impl DedupTicket {
             }else{
                 crate::safecopy::compare_event_inplace(&mut bytes,self.span.start())?
             };
-            // Density must describe actually changed pages, not the
-            // coalesced upload runs (which may bridge clean 64 KiB gaps).
-            // A completely changed capture needs no second expensive
-            // kernel query; mixed partial updates keep the two-cut policy.
-            if self.watch_cut.is_some(){
-                let changed=masks.iter().map(|mask|mask.count_ones() as usize).sum::<usize>();
-                let pages=bytes.len()/4096;
-                self.watch_dense_streak=if changed==pages{2}
-                    else if changed>=pages.div_ceil(2){self.watch_dense_streak.saturating_add(1).min(2)}
-                    else{0};
-            }else{self.watch_dense_streak=0;}
-            let runs=dedup_mask_runs(&masks,bytes.len());
+            // Count actual changed pages during run construction. A
+            // coalesced upload can bridge clean gaps and overstate density.
+            // Two consecutive dense cuts preserve the half-dense warm
+            // update before selecting the existing untracked path.
+            let (runs,changed)=dedup_mask_runs_counted(&masks,bytes.len());
+            self.watch_dense_streak=if self.watch_cut.is_some() && changed>= (bytes.len()/4096).div_ceil(2){
+                self.watch_dense_streak.saturating_add(1).min(2)
+            }else{0};
             return Some(DedupCapture{ticket:self,bytes,runs,sparse:false,compact:false});
         }
         // When another producer has checked out the bounded scratch pool,
@@ -820,8 +816,14 @@ fn expand_compact_snapshot(bytes:&[u8],last:&[u8],runs:&[(usize,usize)])->Option
 
 #[cfg(any(windows,test))]
 fn dedup_mask_runs(masks:&[u16],len:usize)->Vec<(usize,usize)>{
+    dedup_mask_runs_counted(masks,len).0
+}
+
+#[cfg(any(windows,test))]
+fn dedup_mask_runs_counted(masks:&[u16],len:usize)->(Vec<(usize,usize)>,usize){
     debug_assert_eq!(masks.len(),len.div_ceil(64<<10));
     let mut runs:Vec<(usize,usize)>=Vec::new();
+    let mut changed_pages=0;
     for (block,&mask) in masks.iter().enumerate(){
         let mut bits=mask;
         while bits!=0{
@@ -834,13 +836,14 @@ fn dedup_mask_runs(masks:&[u16],len:usize)->Vec<(usize,usize)>{
             let at=(block*16+page)*4096;
             let end=(at+count*4096).min(len);
             debug_assert!(at<end);
+            changed_pages+=(end-at).div_ceil(4096);
             match runs.last_mut(){
                 Some(run) if at-run.1<=64<<10=>run.1=end,
                 _=>runs.push((at,end)),
             }
         }
     }
-    runs
+    (runs,changed_pages)
 }
 
 #[cfg(any(windows,test))]
@@ -2117,13 +2120,22 @@ mod tests {
             g.take(&proof).unwrap();
         }
         assert_eq!(crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed)-asks,2);
-        // Full density selects the exact untracked scan immediately.
-        // A later sparse event resets the streak and re-arms write-watch.
+        // A full update and then a half update must both use the journal.
+        // This retains the exact half-scan saving before dense bypass.
         live.fill(0x91);
         let full=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("full capture")).unwrap();
         assert_eq!(full.runs,[(0,n)]);
         assert_eq!(full.bytes.as_slice(),live);
         assert!(g.publish_dedup(full));
+        assert_eq!(g.last_sent.back().unwrap().watch_dense_streak,1);
+        g.take(&proof).unwrap();
+        let before=crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed);
+        live[..n/2].fill(0x93);
+        let half=g.dedup_native_ticket(span,true).unwrap().capture_native(|_,_|panic!("half capture")).unwrap();
+        assert_eq!(half.runs,[(0,n/2)]);
+        assert_eq!(half.bytes.as_slice(),live);
+        assert_eq!(crate::safecopy::INPLACE_EVENT_BYTES.load(Ordering::Relaxed)-before,(n/2) as u64);
+        assert!(g.publish_dedup(half));
         assert_eq!(g.last_sent.back().unwrap().watch_dense_streak,2);
         g.take(&proof).unwrap();
         let asks=crate::watch::SEMANTIC_EVENT_ASKS.load(Ordering::Relaxed);
@@ -2228,7 +2240,7 @@ mod tests {
                     assert!(compared<(24*N/16) as u64);assert_eq!(asks,24);
                 }else if scenario=="dense"{
                     assert_eq!(compared,(24*N) as u64);
-                    assert_eq!(asks,1,"only the first warm full update may query the kernel");
+                    assert_eq!(asks,2,"only the first two warm full updates may query the kernel");
                 }else{
                     assert_eq!(compared,(12*(N/2+4096)) as u64);
                     assert_eq!(asks,24,"partial alternating changes must retain exact dirty-page selection");
