@@ -1862,7 +1862,90 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     list.ran(crate::waits::COPIES);
 }
 
+// At most four 1 MiB scratch buffers exist, including idle buffers.
+const BC_BAND_SLOTS: usize = 4;
+const BC_BAND_LIMIT: usize = 1 << 20;
+static BC_BAND_POOL: Mutex<(usize, Vec<Vec<u8>>)> = Mutex::new((0, Vec::new()));
+
+struct BcBandScratch {
+    bytes: Vec<u8>,
+}
+
+impl BcBandScratch {
+    fn take() -> Option<Self> {
+        let mut pool = BC_BAND_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bytes) = pool.1.pop() {
+            return Some(Self { bytes });
+        }
+        if pool.0 == BC_BAND_SLOTS {
+            return None;
+        }
+        pool.0 += 1;
+        drop(pool);
+        Some(Self { bytes: Vec::with_capacity(BC_BAND_LIMIT) })
+    }
+}
+
+impl Drop for BcBandScratch {
+    fn drop(&mut self) {
+        let mut pool = BC_BAND_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if self.bytes.capacity() > BC_BAND_LIMIT {
+            pool.0 -= 1;
+        } else {
+            pool.1.push(std::mem::take(&mut self.bytes));
+        }
+    }
+}
+
+#[cfg(test)]
+static BC_REFRESH_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Direct BC band streaming for a proven single-subresource upload.
+fn stream_bc_bands(
+    layout: &victory_formats::texture::Layout,
+    memory: *const u8, read: usize, data: *mut u8,
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT, rows: u32, capacity: u64,
+) -> Option<(usize,bool)> {
+    use victory_formats::texture::{Dimension, Swizzle};
+    let d=&layout.desc;
+    if d.dimension!=Dimension::Tex2d || d.block!=4 || d.samples!=1 || d.mips!=1
+        || layout.slices!=1 || read as u64!=layout.size || read<8<<20
+        || !matches!(d.swizzle,Swizzle::SW_4KB_S|Swizzle::SW_64KB_D)
+        || footprint.Footprint.Depth!=1 || footprint.Offset!=0
+    {return None;}
+    let m=layout.mips.first()?;
+    if rows!=m.height || footprint.Footprint.Width!=d.width || footprint.Footprint.Height!=d.height
+        || footprint.Offset>=capacity
+    {return None;}
+    let pitch=footprint.Footprint.RowPitch as usize;
+    let bytes=(m.width as usize).checked_mul(d.element_bytes as usize)?;
+    let len=(rows as usize).checked_sub(1)?.checked_mul(pitch)?.checked_add(bytes)?;
+    if len as u64>capacity-footprint.Offset || pitch<bytes {return None;}
+    let [bw,bh,_]=layout.block;
+    if m.offset!=0 || u64::from(m.pitch/bw)*layout.alignment*u64::from(m.height.div_ceil(bh))!=read as u64 {return None;}
+    if u64::from(m.pitch/bw)*layout.alignment>1<<20 {return None;}
+    // SAFETY: the caller holds the entire mapped staging footprint, and
+    // all reads are the existing kernel-mediated, fault-tolerant copy.
+    let output=unsafe {std::slice::from_raw_parts_mut(data.add(footprint.Offset as usize),len)};
+    let mut scratch = BcBandScratch::take()?;
+    let mut blank=true;
+    let read=layout.detile_bc_bands(0, 0, output, pitch, &mut scratch.bytes, |at, dst| {
+        crate::host::copy_mapped(dst.as_mut_ptr(), memory.wrapping_add(at as usize), dst.len(), false);
+        blank &= all_zero(dst);
+    }).ok()?;
+    Some((read,blank))
+}
+
 impl Staging {
+    fn stream_watched_bc(&self) -> Option<(usize,bool)> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_BC_BAND_STREAM").is_some_and(|v|v=="1"))
+            || self.staged.load(std::sync::atomic::Ordering::Acquire) || self.first!=0 || self.level0!=0 || self.footprints.len()!=1 || self.rows.len()!=1
+        {return None;}
+        stream_bc_bands(&self.layout,self.memory,self.read,self.data,
+            &self.footprints[0],self.rows[0],self.bytes)
+    }
+
     fn refresh_levels(
         &self,
         last: &mut Last,
@@ -2135,6 +2218,25 @@ impl Staging {
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
+            // Only unpublished staging may be written before the remap check.
+            if let Some((bytes,blank)) = self.stream_watched_bc() {
+                if raced_coming(last) { return 0; }
+                if blank && crate::watch::queued(start,end) {
+                    last.asked=0;
+                    crate::descriptor::host::remapped(start,size);
+                    return 0;
+                }
+                use std::sync::atomic::Ordering::{Acquire,Release};
+                self.valid_first.store(self.partly_first.load(Acquire).max(self.first),Release);
+                self.dirty_levels.store(1,Release);
+                self.dirty.store(true,Release);
+                self.staged.store(true,Release);
+                #[cfg(test)]
+                BC_REFRESH_HITS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                #[cfg(feature="diagnostics")]
+                crate::copystat::add(crate::copystat::C::TexWatched,bytes as u64);
+                return bytes;
+            }
             let detiled = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
                 if raced_coming(last) {
@@ -4024,4 +4126,150 @@ mod allocation_costs {
         assert!(!super::matches_tail(single_a.as_ptr() as u64, single_key));
         let _ = &mut single_b;
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual WARP texture refresh and upload"]
+fn batch5_bc_refresh_exact() {
+    use victory_formats::texture::Swizzle;
+    batch5_bc_case(512,Swizzle::SW_4KB_S,8);
+    for swizzle in [Swizzle::SW_4KB_S,Swizzle::SW_64KB_D] {
+        for bpe in [8,16] { batch5_bc_case(4096,swizzle,bpe); }
+    }
+}
+#[cfg(test)]
+fn batch5_bc_case(width: u32, swizzle: victory_formats::texture::Swizzle, element_bytes:u32) {
+    use std::sync::atomic::Ordering::{Relaxed, Acquire};
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM,DXGI_FORMAT_BC3_UNORM};
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, MEM_DECOMMIT, PAGE_READWRITE};
+    let host = host().expect("selected D3D12 host");
+    if std::env::var("PRC_AMD_TEXTURE_PHYSICAL").as_deref() == Ok("1") {
+        let id = host.adapter_id();
+        let vendor = u32::from_le_bytes(id[0..4].try_into().unwrap());
+        let device = u32::from_le_bytes(id[4..8].try_into().unwrap());
+        assert_eq!(vendor, 0x1002, "physical AMD adapter required");
+        println!("PRC_TEXTURE_ADAPTER vendor={vendor:#x} device={device:#x} driver={}", host.driver());
+    }
+    let enabled = std::env::var("VICTORY_BC_BAND_STREAM").as_deref() == Ok("1");
+    let height = width;
+    let layout = Layout::new(&Desc {dimension:Dimension::Tex2d,width,height,depth:1,mips:1,element_bytes,block:4,samples:1,swizzle}).unwrap();
+    let size = layout.size as usize;
+    let memory = unsafe { VirtualAlloc(std::ptr::null(),size,MEM_COMMIT | MEM_RESERVE | 0x0020_0000,PAGE_READWRITE) }.cast::<u8>();
+    assert!(!memory.is_null());
+    let mut expected: Vec<u8> = (0..size).map(|i| (i.wrapping_mul(73) ^ (i >> 8)) as u8).collect();
+    unsafe { std::ptr::copy_nonoverlapping(expected.as_ptr(),memory,size); }
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width:u64::from(width), Height:height,
+        DepthOrArraySize:1, MipLevels:1, Format:if element_bytes==8 {DXGI_FORMAT_BC1_UNORM}else{DXGI_FORMAT_BC3_UNORM},
+        SampleDesc:windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count:1, Quality:0 },
+        Layout:D3D12_TEXTURE_LAYOUT_UNKNOWN, ..Default::default()
+    };
+    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+    let mut rows = 0;
+    let mut total = 0;
+    unsafe { host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut footprint),Some(&mut rows),None,Some(&mut total)); }
+    let eligible = size >= 8 << 20;
+    assert_eq!(total as usize, size);
+    let make = || {
+        let (buffer,data)=host.texture_staging(total).unwrap();
+        STAGED[0].fetch_add(1,Relaxed);
+        STAGED[1].fetch_add(total,Relaxed);
+        Staging {
+            buffer,base:0,_piece:None,data,from_recheck:Default::default(),
+            footprints:vec![footprint],rows:vec![rows],layout:layout.clone(),
+            mips:1,first:0,level0:0,partly_first:Default::default(),valid_first:Default::default(),read:size,serial:1,holds:Arc::new(Mutex::new(None)),
+            once:Default::default(),bytes:total,shape:[0;4],memory,last:Mutex::default(),
+            dirty:true.into(),dirty_levels:u32::MAX.into(),uploaded:Default::default(),
+            staged:Default::default(),used:Default::default(),expected:Default::default(),
+        }
+    };
+    // Two independent replicas of the same watched address must both observe
+    // writes even after the first refresh consumes the kernel's write-watch.
+    let stages=[make(),make()];
+    let heap=D3D12_HEAP_PROPERTIES{Type:D3D12_HEAP_TYPE_DEFAULT,CreationNodeMask:1,VisibleNodeMask:1,..Default::default()};
+    let targets:Vec<_>=(0..2).map(|_| {
+        let mut texture:Option<ID3D12Resource>=None;
+        unsafe {host.device.CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,None,&mut texture).unwrap();}
+        (texture.unwrap(),host.shared_buffer(total).unwrap())
+    }).collect();
+    let placed=|b:&ID3D12Resource|D3D12_TEXTURE_COPY_LOCATION{
+        pResource:unsafe{std::mem::transmute_copy(b)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:footprint},
+    };
+    // Saturation is bounded and returns to the original path without waiting.
+    let leases: Vec<_> = (0..BC_BAND_SLOTS).map(|_| BcBandScratch::take().unwrap()).collect();
+    assert!(BcBandScratch::take().is_none());
+    assert!(leases.iter().all(|l| l.bytes.capacity() <= BC_BAND_LIMIT));
+    drop(leases);
+    assert!(BcBandScratch::take().is_some());
+    let start=BC_REFRESH_HITS.load(Relaxed);
+    for pass in 0..6 {
+        let changed=pass==0 || pass==2 || pass==4;
+        if pass==2 || pass==4 {
+            let at=if pass==2 {17} else {size-1};
+            expected[at]^=0x77;
+            unsafe {memory.add(at).write(expected[at]);}
+        }
+        let mut lists=Vec::new();
+        let started=std::time::Instant::now(); let mut prep=0u128;
+        for index in 0..2 {
+            let stage=&stages[index];
+            let prep_start=std::time::Instant::now();
+            let bytes=stage.refresh_timed();
+            prep+=prep_start.elapsed().as_nanos();
+            assert_eq!(bytes,if changed {size} else {0},"pass {pass} replica {index}");
+            assert_eq!(stage.dirty.load(Acquire),changed);
+            assert_eq!(claim_upload(&stage.uploaded,&stage.dirty).is_some(),changed);
+            if !changed {continue;}
+            let (texture,(readback,_))=&targets[index];
+            let sub=D3D12_TEXTURE_COPY_LOCATION{
+                pResource:unsafe{std::mem::transmute_copy(texture)},Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0},
+            };
+            let list=host.new_list().unwrap();
+            unsafe {
+                list.list.CopyTextureRegion(&sub,0,0,0,&placed(&stage.buffer),None);
+                list.list.ResourceBarrier(&[crate::host::transition(texture,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyTextureRegion(&placed(readback),0,0,0,&sub,None);
+                list.list.ResourceBarrier(&[crate::host::transition(texture,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            list.close();
+            lists.push(list);
+        }
+        let total_ns;
+        if changed {
+            host.execute(&lists.iter().collect::<Vec<_>>());
+            total_ns=started.elapsed().as_nanos();
+            for (_,(_,out)) in &targets {
+                let mut linear = vec![0; total as usize];
+                layout.detile(&expected,0,0,&mut linear,footprint.Footprint.RowPitch as usize,total as usize).unwrap();
+                assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u8>(),total as usize)},linear);
+            }
+        } else { total_ns=started.elapsed().as_nanos(); }
+        println!("BATCH5_BC swizzle={} bpe={element_bytes} width={width} pass={pass} prep_ns={prep} total_ns={total_ns} exact",swizzle.0);
+    }
+    assert_eq!(BC_REFRESH_HITS.load(Relaxed)-start,if enabled && eligible {2} else {0});
+    // Exercise the same fault-tolerant source copy with an unmapped tail.
+    // The kernel watch path can refuse this range, so test the copy itself
+    // separately rather than assert it remains eligible for write-watch.
+    assert_ne!(unsafe{VirtualFree(memory.add(size/2).cast(),size/2,MEM_DECOMMIT)},0);
+    expected[size/2..].fill(0);
+    let mut reference=vec![0xA5;size];
+    crate::host::copy_mapped(reference.as_mut_ptr(),memory,size,false);
+    assert_eq!(reference,expected);
+    if enabled && eligible {
+        assert!(stages[0].stream_watched_bc().is_none());
+        let fresh=make();
+        assert_eq!(fresh.stream_watched_bc(),Some((size,false)));
+        assert!(!fresh.staged.load(Acquire));
+        let mut linear = vec![0; total as usize];
+        layout.detile(&reference,0,0,&mut linear,footprint.Footprint.RowPitch as usize,total as usize).unwrap();
+        assert_eq!(unsafe{std::slice::from_raw_parts(fresh.data,total as usize)},linear);
+    }
+    if !eligible { assert!(stages[0].stream_watched_bc().is_none()); }
+    drop(stages);
+    assert_ne!(unsafe{VirtualFree(memory.cast(),0,MEM_RELEASE)},0);
+    println!("BC_PRODUCTION_FAULT enabled={enabled} width={width} oracle=exact");
 }
