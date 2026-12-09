@@ -19,7 +19,7 @@ def main():
 	assert m["source_manifest_sha256"]==digest(pathlib.Path("job/windows-build.json"))
 	payload=root/"payload"
 	assert {p.relative_to(payload).as_posix():dict(size=p.stat().st_size,sha256=digest(p)) for p in payload.rglob("*") if p.is_file()}==m["files"]
-	for mode,sha in (("baseline","78748ab60cd6f178f9fa7e7b4ad07cfb8a13affd"),("semantic","4861a909799d7c876f4c53d453208610df59ebaa")):
+	for mode,sha in (("baseline","7506b39164271dd1f9d7d451193595b748dcb85d"),("semantic","31a505b012b89248adb65ae69ff1fdc5c3fd5e51")):
 		r=dict(line.split("=",1) for line in (payload/f"{mode}-source.txt").read_text(encoding="utf-8-sig").splitlines())
 		assert r["source"]==sha and r["sha256"]==digest(payload/f"{mode}.exe")
 	out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
