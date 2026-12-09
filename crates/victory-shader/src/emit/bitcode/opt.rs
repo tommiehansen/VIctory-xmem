@@ -45,6 +45,12 @@ use super::{
 };
 use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_STRIDES};
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static XOR_MASK_FOLDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+
 /// Dead-code elimination.
 pub(crate) const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -970,6 +976,13 @@ impl Module {
                         };
                         (ra.0.max(rb.0), mask_hi.min(ra.1.saturating_add(rb.1)))
                     }
+                    Bin::Xor => {
+                        let ra = self.u32_range(a, facts, d, visiting);
+                        let rb = self.u32_range(b, facts, d, visiting);
+                        let top = ra.1 | rb.1;
+                        // Neither operand can have bits above this bound.
+                        (0, if top == 0 { 0 } else { u32::MAX >> top.leading_zeros() })
+                    }
                     Bin::LShr => {
                         let ra = self.u32_range(a, facts, d, visiting);
                         let rb = self.u32_range(b, facts, d, visiting);
@@ -1206,6 +1219,12 @@ impl Module {
                             && m.wrapping_add(1).is_power_of_two()
                             && self.u32_range(a, facts, 16, &mut Vec::new()).1 <= m
                         {
+                            #[cfg(test)]
+                            if let V::Inst(j) = a
+                                && matches!(self.insts[j as usize].op, Op::Bin(Bin::Xor, ..))
+                            {
+                                XOR_MASK_FOLDS.with(|n| n.set(n.get() + 1));
+                            }
                             return Some(a);
                         }
                         if let Some(m) = ka.map(|k| k as u32)
@@ -1213,6 +1232,12 @@ impl Module {
                             && m.wrapping_add(1).is_power_of_two()
                             && self.u32_range(b, facts, 16, &mut Vec::new()).1 <= m
                         {
+                            #[cfg(test)]
+                            if let V::Inst(j) = b
+                                && matches!(self.insts[j as usize].op, Op::Bin(Bin::Xor, ..))
+                            {
+                                XOR_MASK_FOLDS.with(|n| n.set(n.get() + 1));
+                            }
                             return Some(b);
                         }
                     }
@@ -3495,6 +3520,55 @@ mod tests {
             .count();
         assert_eq!(umin_in, 1, "in-bounds 2592 clamp must elide; 1600 clamp must stay");
         assert_eq!(umin_out, 1, "b_out without v2 < 3 fact must keep 2592 clamp");
+    }
+
+    #[test]
+    fn u32_range_xor_bounded_masks_and_clamps() {
+        let mut m = Module::default();
+        m.threads = Some([32, 1, 1]);
+        let i32t = m.int(32);
+        let void = m.void();
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_fn = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let bin_fn = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t, i32t, i32t]);
+        let sink_fn = m.function("dx.op.sink", sink_ty, None, false);
+        let b = m.new_block();
+        let k95 = m.i32(95);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k15 = m.i32(15);
+        let k31 = m.i32(31);
+        let k40 = m.i32(40);
+        let high = m.i32(0x80000000);
+        let tid = m.call(b, tid_fn, vec![k95, k0]);
+        let partner = m.bin(b, Bin::Xor, tid, k1);
+        let dynamic = m.bin(b, Bin::And, tid, k15);
+        let pair = m.bin(b, Bin::Xor, partner, dynamic);
+        let wide = m.bin(b, Bin::Xor, tid, high);
+        let facts = Facts::default();
+        assert_eq!(m.u32_range(partner, &facts, 16, &mut Vec::new()), (0, 31));
+        assert_eq!(m.u32_range(pair, &facts, 16, &mut Vec::new()), (0, 31));
+        assert_eq!(m.u32_range(wide, &facts, 16, &mut Vec::new()), (0, u32::MAX));
+        let mask = m.bin(b, Bin::And, pair, k31);
+        let redundant = m.call(b, bin_fn, vec![k40, pair, k31]);
+        let necessary = m.call(b, bin_fn, vec![k40, pair, k15]);
+        let wide_mask = m.bin(b, Bin::And, wide, k31);
+        m.call(b, sink_fn, vec![mask, redundant, necessary, wide_mask]);
+        m.terminate(b, Term::Ret);
+        m.optimise(FOLD | FACTS | DEAD);
+        let umins: Vec<u64> = m.blocks[b].body.iter().filter_map(|&i| match &m.insts[i as usize].op {
+            Op::Call(f, a) if m.funcs[*f as usize].name == "dx.op.binary.i32"
+                && m.int_k(a[0]) == Some((32, 40)) => m.int_k(a[2]).map(|(_, k)| k),
+            _ => None,
+        }).collect();
+        assert_eq!(umins, vec![15]);
+        let masks: Vec<u64> = m.blocks[b].body.iter().filter_map(|&i| match m.insts[i as usize].op {
+            Op::Bin(Bin::And, _, k) => m.int_k(k).map(|(_, k)| k),
+            _ => None,
+        }).collect();
+        assert_eq!(masks.iter().filter(|&&k| k == 31).count(), 1);
     }
 
     /// Per-lane dominating-branch `facts.upper` must not leak through a cross-lane
