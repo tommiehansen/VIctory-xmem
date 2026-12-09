@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "4145b13e4a7ef5497e282f0fa4681170a3437eb8",
-  "baseline": "8c7bcbaad895821e29619c3e31b9358065326f01",
-  "test_family": "Direct immutable contiguous dirty intervals and vectorized run staging; unchanged full strict qualification, exact default-off and direct/unaligned fallback",
+  "candidate": "8b9fe70559993866769d035cd8682e135af7ba45",
+  "baseline": "2fb2237cce37deef79cff882717cb5cd09bc8a89",
+  "test_family": "Canonical direct/vector staging on fd3fb8f: exact active/default-off/fallback, fixed 16 paired blocks and matched A/A, observed max 3% cap with original statistical diagnostics",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "31127bbd7c7fce31401c12f3526667cfc50aefd4",
+    "crates/victory-gpu/src/host.rs": "e1575ea3325ea9e455e4c88042555770bcad1b07",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
     "crates/victory-gpu/src/host/send.rs": "5c2170a534fb42f454cd9a1dcc17b0e6ed0001d5"
   },
   "inputs": {
-    "job/windows.ps1": "b9704b8205a76aef4db0c42c8ddc63f35c676100"
+    "job/windows.ps1": "94b2f06de76e2f23837ee953e08110ae9bf5445a"
   }
 }

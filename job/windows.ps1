@@ -4,8 +4,8 @@ $env:CARGO_INCREMENTAL = '0'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $payload | Out-Null
 $specs = @(
-    @{ name='baseline'; source='8c7bcbaad895821e29619c3e31b9358065326f01'; path='crates/victory-gpu/src/host.rs'; blob='5978ad1a3f60051bf89e6844fced4c8ed3994dc5'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' },
-    @{ name='semantic'; source='4145b13e4a7ef5497e282f0fa4681170a3437eb8'; path='crates/victory-gpu/src/host.rs'; blob='31127bbd7c7fce31401c12f3526667cfc50aefd4'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' }
+    @{ name='baseline'; source='2fb2237cce37deef79cff882717cb5cd09bc8a89'; path='crates/victory-gpu/src/host.rs'; blob='edbae55da7e43c93f15dee71c424959ca4a649da'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' },
+    @{ name='semantic'; source='8b9fe70559993866769d035cd8682e135af7ba45'; path='crates/victory-gpu/src/host.rs'; blob='e1575ea3325ea9e455e4c88042555770bcad1b07'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' }
 )
 foreach ($spec in $specs) {
     $root = Join-Path $env:RUNNER_TEMP "dr15-$($spec.name)"

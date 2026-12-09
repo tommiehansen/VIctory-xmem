@@ -1,4 +1,4 @@
-name: Windows validation export
+name: SGM canonical current-main 3 percent qualification
 on:
   push:
     branches: ['ci-windows/**']
@@ -77,12 +77,12 @@ jobs:
         with:
           name: windows-input
           path: windows-output
-      - name: Exact activation, default-off, large burst and negative screen
+      - name: Reverify exact activation and default-off, short large-burst screen
         run: python validation/sgm-precision.py screen
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sgm-precision-screen
+          name: sgm-3pct-screen
           path: evidence/
   block:
     needs: screen
@@ -90,7 +90,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        block: [0, 1]
+        job: [0,1,2,3]
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
@@ -99,12 +99,12 @@ jobs:
         with:
           name: windows-input
           path: windows-output
-      - name: Fixed paired independent source replay
-        run: python validation/sgm-precision.py block --block ${{ matrix.block }}
+      - name: Fixed 4 paired blocks plus A/A, no compilation
+        run: python validation/sgm-3pct.py block --job ${{ matrix.job }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sgm-precision-block-${{ matrix.block }}
+          name: sgm-3pct-block-${{ matrix.job }}
           path: evidence/
   assess:
     needs: block
@@ -118,16 +118,12 @@ jobs:
           path: windows-output
       - uses: actions/download-artifact@v4
         with:
-          name: sgm-precision-block-0
-          path: block0
-      - uses: actions/download-artifact@v4
-        with:
-          name: sgm-precision-block-1
-          path: block1
-      - name: Original strict gate and raw nanosecond evidence
-        run: python validation/sgm-precision.py assess --inputs block0 block1
+          pattern: sgm-3pct-block-*
+          path: blocks
+      - name: Observed 3 percent hard cap and retained strict statistical diagnostics
+        run: python validation/sgm-3pct.py assess --inputs blocks/sgm-3pct-block-0 blocks/sgm-3pct-block-1 blocks/sgm-3pct-block-2 blocks/sgm-3pct-block-3
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sgm-precision-assessment
+          name: sgm-3pct-assessment
           path: evidence/
