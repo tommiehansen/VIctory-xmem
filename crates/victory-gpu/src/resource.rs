@@ -7378,16 +7378,17 @@ float4 lit() : SV_Target { return 1.0; }
                         }
                         let count = crate::host::dev2_staged_texture_source_count();
                         slot::<Copy>(list,0x80)(list,&to,0,0,0,&from,null.cast());
+                        assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
+                        slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
+                        crate::queue::before_sync();
+                        crate::host::settle_for_fence();
+                        // thin lists translate asynchronously; inspect activation after submission settles.
                         assert_eq!(crate::host::dev2_staged_texture_source_count() - count, u64::from(placed), "actual staged place_source activation");
                         if placed {
                             let shadow = crate::shadow::find(at as u64, len).expect("real placed source");
                             assert!(shadow.in_place());
                             assert!(shadow.offset(at as u64).is_multiple_of(512));
                         }
-                        assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
-                        slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
-                        crate::queue::before_sync();
-                        crate::host::settle_for_fence();
                         let back=host.new_list().unwrap();
                         crate::list::ensure_state(&back,target,0x800);
                         let native=host_resource(target).unwrap();
