@@ -1,9 +1,10 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "b8d508a1514ea68ddf4f20ccf459aca64eaaa6ff",
-  "candidate": "82f40aea72e93f364fb8fd235321e9f458481d3f",
+  "baseline": "0c17b11f2ec5577a007bd31272efa75a50261e5d",
+  "candidate": "7e243aa0a27117cef636abeb032dbc897f243023",
+  "production": "ab58a30c014f9bcb5a7057499ff536e4a6e05e01",
   "inputs": {
-    "job/windows.ps1": "f096c7e10bd3c9a448d8298badf160165de8fbf4"
+    "job/windows.ps1": "6860df4737ea8907671fd00e9802169462497361"
   },
-  "test_family": "914-pso-pressure-diagnostic"
+  "test_family": "914-family-production-qualification"
 }
