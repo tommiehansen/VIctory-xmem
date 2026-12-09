@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "8b9fe70559993866769d035cd8682e135af7ba45",
-  "baseline": "2fb2237cce37deef79cff882717cb5cd09bc8a89",
-  "test_family": "Canonical direct/vector staging on fd3fb8f: exact active/default-off/fallback, fixed 16 paired blocks and matched A/A, observed max 3% cap with original statistical diagnostics",
+  "candidate": "f0e2f74f5898207917c02ef2bb22b28c22efc8b7",
+  "baseline": "88a344e4ec316ec10265acb90fcbd71cf72c86f5",
+  "test_family": "Canonical inline singleton direct plan and vector staging; exact default-off/fallback; fixed 16 paired blocks and matched A/A; 3% observed cap",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "e1575ea3325ea9e455e4c88042555770bcad1b07",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
-    "crates/victory-gpu/src/host/send.rs": "5c2170a534fb42f454cd9a1dcc17b0e6ed0001d5"
+    "crates/victory-gpu/src/host/send.rs": "23ac88839334c384db673b85198311272e559d23"
   },
   "inputs": {
-    "job/windows.ps1": "94b2f06de76e2f23837ee953e08110ae9bf5445a"
+    "job/windows.ps1": "308d14cb2dfd6fbfb10182795e52f62136469799"
   }
 }
