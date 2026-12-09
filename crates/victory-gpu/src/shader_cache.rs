@@ -989,6 +989,12 @@ mod tests {
         }
         assert_eq!(walk(dir.path()).len(),8);
         let input = coverage_container(0x249);
+        let changed_key = [0xadu8;32];
+        assert_ne!(key, changed_key);
+        let fresh = translate_coverage_now(&input).unwrap();
+        assert_eq!(cached_sample_coverage(&cache,&changed_key,&input),Ok(fresh));
+        assert_eq!(walk(dir.path()).len(),9);
+        let input = coverage_container(0x249);
         let expected = translate_coverage_now(&input).unwrap();
         // Corruption must not result in a reused wrong shader.
         for file in walk(dir.path()) { std::fs::write(file,b"broken").unwrap(); }
@@ -1021,7 +1027,7 @@ mod tests {
                     let before=Instant::now();
                     let actual: Vec<_> = containers.iter().map(|c| {
                         if arm==b'A' { translate_coverage_now(c).unwrap() }
-                        else { cached_sample_coverage(&cache,&key,c).unwrap() }
+                        else { cached_sample_coverage(&cache,&build(),c).unwrap() }
                     }).collect();
                     let ns=before.elapsed().as_nanos();
                     assert_eq!(actual,expected);
