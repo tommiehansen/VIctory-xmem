@@ -6,5 +6,13 @@
   "diagnostic_only": true,
   "expected_exact": 480,
   "expected_timing_arms": 288,
-  "scope": "Windows safecopy synthetic host pages, no production or physical performance qualification"
+  "scope": "Windows safecopy synthetic host pages, no production or physical performance qualification",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/texture.rs": "0fc06cdf6ed56814284201dd7b18efe188bcdc85",
+    "crates/victory-gpu/src/host.rs": "d3d825a0597c595ddce01c9b93cac62cf950b49e",
+    "crates/victory-gpu/src/safecopy.rs": "09a016d1d557033795de04da0c184d306e3cd31b"
+  },
+  "inputs": {
+    "job/windows.ps1": "56ae5b2077c52029f35d2a6db60dfc376cb80c75"
+  }
 }
