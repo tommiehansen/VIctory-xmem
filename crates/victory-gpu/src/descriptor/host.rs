@@ -13,6 +13,158 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+// Keep the small path and the exact promotion sequence, including prefix skips.
+fn promote_material_textures_simple(
+    order: &mut [(u32, u64)], priority: &[(u32, u64)], frame: u64,
+    mut promoted: impl FnMut((u32, u64)),
+) {
+    let mut at = (frame % 4) as usize;
+    for &item in priority {
+        if at >= order.len() { break; }
+        match order.iter().position(|v| *v == item) {
+            Some(pos) if pos <= at => continue,
+            Some(pos) => order[at..=pos].rotate_right(1),
+            None => {
+                order[at..].rotate_right(1);
+                order[at] = item;
+            }
+        }
+        promoted(item);
+        at += 4;
+    }
+}
+
+// Nodes live in one compact vector. Reuse an evicted tail node for new items.
+fn promote_material_textures_indexed(
+    order: &mut [(u32, u64)], priority: &[(u32, u64)], frame: u64,
+    mut promoted: impl FnMut((u32, u64)),
+) -> bool {
+    use std::collections::HashMap;
+    const END: usize = usize::MAX;
+    struct Node { item: (u32, u64), prev: usize, next: usize, frozen: bool }
+    fn unlink(nodes: &mut [Node], n: usize, head: &mut usize, tail: &mut usize) {
+        let p = nodes[n].prev;
+        let q = nodes[n].next;
+        if p == END { *head = q; } else { nodes[p].next = q; }
+        if q == END { *tail = p; } else { nodes[q].prev = p; }
+    }
+    fn insert_before(nodes: &mut [Node], n: usize, cursor: usize, head: &mut usize) {
+        let p = nodes[cursor].prev;
+        nodes[n].prev = p;
+        nodes[n].next = cursor;
+        nodes[cursor].prev = n;
+        if p == END { *head = n; } else { nodes[p].next = n; }
+    }
+    if order.is_empty() { return true; }
+    let mut nodes = Vec::with_capacity(order.len());
+    let mut indices = HashMap::with_capacity(order.len());
+    for (i, &item) in order.iter().enumerate() {
+        // The old first-match semantics remain authoritative for duplicates.
+        if indices.insert(item, i).is_some() { return false; }
+        nodes.push(Node {
+            item, prev: if i == 0 { END } else { i - 1 },
+            next: if i + 1 == order.len() { END } else { i + 1 }, frozen: false,
+        });
+    }
+    let (mut head, mut tail) = (0, nodes.len() - 1);
+    let mut cursor = head;
+    for _ in 0..frame % 4 {
+        if cursor == END { break; }
+        nodes[cursor].frozen = true;
+        cursor = nodes[cursor].next;
+    }
+    for &item in priority {
+        if cursor == END { break; }
+        let n = if let Some(&n) = indices.get(&item) {
+            if n == cursor || nodes[n].frozen { continue; }
+            unlink(&mut nodes, n, &mut head, &mut tail);
+            insert_before(&mut nodes, n, cursor, &mut head);
+            n
+        } else {
+            let n = tail;
+            indices.remove(&nodes[n].item);
+            nodes[n].item = item;
+            indices.insert(item, n);
+            if n != cursor {
+                unlink(&mut nodes, n, &mut head, &mut tail);
+                insert_before(&mut nodes, n, cursor, &mut head);
+            }
+            n
+        };
+        promoted(item);
+        cursor = n;
+        for _ in 0..4 {
+            if cursor == END { break; }
+            nodes[cursor].frozen = true;
+            cursor = nodes[cursor].next;
+        }
+    }
+    let mut n = head;
+    for out in order {
+        debug_assert_ne!(n, END);
+        *out = nodes[n].item;
+        n = nodes[n].next;
+    }
+    debug_assert_eq!(n, END);
+    true
+}
+
+fn promote_material_textures(
+    order: &mut [(u32, u64)], priority: &[(u32, u64)], frame: u64,
+    mut promoted: impl FnMut((u32, u64)),
+) {
+    // Candidate admission: large queues with many requested slots only.
+    if order.len() >= 1024 && priority.len() >= 32
+        && promote_material_textures_indexed(order, priority, frame, &mut promoted)
+    { return; }
+    promote_material_textures_simple(order, priority, frame, promoted);
+}
+
+#[cfg(test)]
+#[test]
+fn material_priority_indexed_preserves_order_and_events() {
+    let mut seed = 1937u64;
+    let mut next = |limit: usize| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        ((seed >> 32) as usize) % limit
+    };
+    for len in (0..=40).chain([128, 1024, 4096]) {
+        for demand in [0, 1, 4, 16, 32, 64, 352] {
+            for frame in 0..4 {
+                for pattern in 0..4 {
+                    let mut a: Vec<_> = (0..len).map(|i| (i as u32, i as u64 + 17)).collect();
+                    for i in (1..len).rev() { a.swap(i, next(i + 1)); }
+                    let priority: Vec<_> = (0..demand).map(|i| {
+                        let j = match pattern { 0 => i % len.max(1), 1 => len + i,
+                            2 => next(len + demand + 1), _ => next(len.max(1)) };
+                        (j as u32, j as u64 + if pattern == 3 && i % 2 == 0 { 18 } else { 17 })
+                    }).collect();
+                    let mut b = a.clone();
+                    let mut c = a.clone();
+                    let (mut ae, mut be, mut ce) = (Vec::new(), Vec::new(), Vec::new());
+                    promote_material_textures_simple(&mut a, &priority, frame, |x| ae.push(x));
+                    assert!(promote_material_textures_indexed(&mut b, &priority, frame, |x| be.push(x)));
+                    promote_material_textures(&mut c, &priority, frame, |x| ce.push(x));
+                    assert_eq!((&a, &ae), (&b, &be));
+                    assert_eq!((&a, &ae), (&c, &ce));
+                }
+            }
+        }
+    }
+    let mut original: Vec<_> = (0..1024).map(|i| (i, i as u64)).collect();
+    original[7] = original[3];
+    let priority: Vec<_> = (0..64).map(|i| (i * 3, (i * 3) as u64)).collect();
+    let mut a = original.clone();
+    let mut b = original.clone();
+    let (mut ae, mut be) = (Vec::new(), Vec::new());
+    assert!(!promote_material_textures_indexed(&mut b, &priority, 2, |x| be.push(x)));
+    assert_eq!(b, original);
+    assert!(be.is_empty());
+    promote_material_textures_simple(&mut a, &priority, 2, |x| ae.push(x));
+    promote_material_textures(&mut b, &priority, 2, |x| be.push(x));
+    assert_eq!((a, ae), (b, be));
+}
+
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
 /// 5 ms of a frame, timeline thin-6).
@@ -3267,7 +3419,7 @@ impl HostHeap {
             Kept(Vec<(u32, u64)>),
             Walked(Due, u64),
         }
-        let (due, census, mut priority) = {
+        let (due, census, priority) = {
             let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
             let priority: Vec<_> = wanted
                 .iter()
@@ -3310,34 +3462,19 @@ impl HostHeap {
                 order
             }
         };
-        if !priority.is_empty() {
-            let mut at = (frame % 4) as usize;
-            for item in priority.drain(..) {
-                if at >= order.len() {
-                    break;
-                }
-                match order.iter().position(|v| *v == item) {
-                    Some(pos) if pos <= at => continue,
-                    Some(pos) => order[at..=pos].rotate_right(1),
-                    None => {
-                        order[at..].rotate_right(1);
-                        order[at] = item;
-                    }
-                }
-                static PROMOTED: std::sync::atomic::AtomicU64 =
-                    std::sync::atomic::AtomicU64::new(0);
-                let n = PROMOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                if n.is_power_of_two() {
-                    tracing::info!(
-                        frame,
-                        slot = item.0,
-                        promoted = n,
-                        "material textures prioritized in the upload queue"
-                    );
-                }
-                at += 4;
+        promote_material_textures(&mut order, &priority, frame, |item| {
+            static PROMOTED: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let n = PROMOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n.is_power_of_two() {
+                tracing::info!(
+                    frame,
+                    slot = item.0,
+                    promoted = n,
+                    "material textures prioritized in the upload queue"
+                );
             }
-        }
+        });
         (order, census)
     }
 
