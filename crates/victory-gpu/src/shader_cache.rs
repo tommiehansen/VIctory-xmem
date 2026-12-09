@@ -939,4 +939,97 @@ mod tests {
         let (s, r, c) = stale_counts();
         assert!(s > stale && r > refreshed && c > changed, "{s} {r} {c}");
     }
+
+    // Synthetic 0x1c8 pixel shader container; real guest decoding/translation,
+    // not a fabricated HostShader or a repeated GPU dispatch.
+    fn coverage_container(seed: u32) -> Vec<u8> {
+        let color = |i: u32| 0xf0 + ((seed >> (3*i)) & 7);
+        let words = [
+            0x7e00_0200 | color(0), 0x7e02_0200 | color(1),
+            0x7e04_0200 | color(2), 0x7e06_0200 | color(3),
+            0xf800_180f, 0x0302_0100, 0xbf81_0000,
+        ];
+        let code: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let meta: Vec<u8> = [2u32, 4, 7, 0x40].into_iter().flat_map(u32::to_le_bytes).collect();
+        let regs: Vec<u8> = [1u32, 32, 0, (1<<8)|(1<<9), 0, 9, 0, 0, 0, 15]
+            .into_iter().flat_map(u32::to_le_bytes).collect();
+        let mut fspx = vec![0u8; 64];
+        fspx[..4].copy_from_slice(b"FSPX");
+        fspx[4..8].copy_from_slice(&2u32.to_le_bytes());
+        fspx[8..12].copy_from_slice(&3u32.to_le_bytes());
+        for (i,(kind,bytes)) in [(6u32,&code),(7,&meta),(16,&regs)].into_iter().enumerate() {
+            while fspx.len()%16!=0 { fspx.push(0); }
+            let offset = fspx.len() as u32;
+            let at = 16+i*16;
+            fspx[at..at+4].copy_from_slice(&kind.to_le_bytes());
+            fspx[at+4..at+8].copy_from_slice(&offset.to_le_bytes());
+            fspx[at+8..at+12].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+            fspx.extend_from_slice(bytes);
+        }
+        let len = fspx.len() as u32;
+        fspx[12..16].copy_from_slice(&len.to_le_bytes());
+        victory_shader::emit::graphics_container(&victory_shader::native::GraphicsStage {
+            stage: HwStage::Ps, fspx,
+        }).expect("valid synthetic guest pixel container")
+    }
+
+    #[test]
+    fn coverage_cache_real_translation_exact_and_reuse() {
+        let _host = crate::host::host().expect("configured host");
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let key = build();
+        for seed in [0x249, 0x492, 0x713, 0x965] {
+            let input = coverage_container(seed);
+            let fresh = translate_coverage_now(&input).expect("admitted coverage PS");
+            let ordinary = cached_id(&cache, "shader.dxil", &key, &input, translate_now).unwrap();
+            assert_ne!(ordinary.0.dxil, fresh.0.dxil);
+            assert_eq!(cached_sample_coverage(&cache, &key, &input), Ok(fresh.clone()));
+            assert_eq!(cached_sample_coverage(&Cache::open(dir.path()).unwrap(), &key, &input), Ok(fresh));
+        }
+        assert_eq!(walk(dir.path()).len(),8);
+        let input = coverage_container(0x249);
+        let expected = translate_coverage_now(&input).unwrap();
+        // Corruption must not result in a reused wrong shader.
+        for file in walk(dir.path()) { std::fs::write(file,b"broken").unwrap(); }
+        assert_eq!(cached_sample_coverage(&cache,&key,&input),Ok(expected));
+        // A malformed input still fails and does not create an entry.
+        let n = walk(dir.path()).len();
+        assert!(cached_sample_coverage(&cache,&key,b"not a shader").is_err());
+        assert_eq!(walk(dir.path()).len(),n);
+        println!("COVERAGE_CACHE_EXACT variants=4 ordinary_isolated=4 damaged_rebuilt=1 invalid_refused=1");
+    }
+
+    #[test]
+    #[ignore = "paired real translator/cache timing; explicitly run on CI"]
+    fn coverage_cache_real_translation_paired() {
+        use std::time::Instant;
+        let _host = crate::host::host().expect("configured host");
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let key = build();
+        // Two independent sets of sixteen distinct, small real pixel programs.
+        // Measure a complete batch; equality checks and printing stay outside timing.
+        for (seed,start) in [(0u32,0x249u32),(1,0x713)] {
+            let containers: Vec<_> = (0..16).map(|i|coverage_container(start+i*13)).collect();
+            let expected: Vec<_> = containers.iter().map(|c|translate_coverage_now(c).unwrap()).collect();
+            for (input,expected) in containers.iter().zip(&expected) {
+                assert_eq!(&cached_sample_coverage(&cache,&key,input).unwrap(),expected);
+            }
+            for (block,order) in ["ABBA","BAAB","AAAA","BAAB","ABBA","AAAA","ABBA","BAAB","AAAA","BAAB","ABBA","AAAA"].into_iter().enumerate() {
+                for (i,arm) in order.bytes().enumerate() {
+                    let before=Instant::now();
+                    let actual: Vec<_> = containers.iter().map(|c| {
+                        if arm==b'A' { translate_coverage_now(c).unwrap() }
+                        else { cached_sample_coverage(&cache,&key,c).unwrap() }
+                    }).collect();
+                    let ns=before.elapsed().as_nanos();
+                    assert_eq!(actual,expected);
+                    println!("COVERAGE_CACHE_TIME seed={seed} block={block} arm={} sample={i} shaders={} ns={ns}",char::from(arm),containers.len());
+                }
+            }
+        }
+        println!("COVERAGE_CACHE_PAIRED_COMPLETE");
+    }
+
 }
