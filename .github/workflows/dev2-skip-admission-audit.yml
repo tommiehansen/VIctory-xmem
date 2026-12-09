@@ -1,0 +1,30 @@
+name: Dev2 skip admission synthetic IR audit
+on:
+  push:
+    branches: [audit/dev2-skip-admission-20261209]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: shader-ir-audit
+      - name: Collect existing synthetic translator inputs and compare exact IR
+        shell: bash
+        run: |
+          set -euo pipefail
+          corpus="$RUNNER_TEMP/dev2-skip-corpus"
+          mkdir "$corpus"
+          collect_rc=0
+          DEV2_SKIP_COLLECT="$corpus" cargo test --locked --release -p victory-shader --lib -- --test-threads=1 || collect_rc=$?
+          DEV2_SKIP_CORPUS="$corpus" cargo test --locked --release -p victory-shader --lib ir::dev2_skip_audit::replay -- --ignored --exact --nocapture --test-threads=1
+          exit "$collect_rc"
