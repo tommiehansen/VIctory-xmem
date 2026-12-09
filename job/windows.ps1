@@ -3,13 +3,13 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out/dxil-fixtures"
-git init -q "$RUNNER_TEMP/dev-914-family-qual"
-cd "$RUNNER_TEMP/dev-914-family-qual"
+git init -q "$RUNNER_TEMP/dev-914-direct-family-qual"
+cd "$RUNNER_TEMP/dev-914-direct-family-qual"
 rustc -Vv > "$out/toolchain.txt"
 export VICTORY_D3D12_WARP=1 VICTORY_WARP=1 B914_COPIES=2
 for arm in A B; do
-    pin=0c17b11f2ec5577a007bd31272efa75a50261e5d
-    [[ "$arm" != B ]] || pin=7e243aa0a27117cef636abeb032dbc897f243023
+    pin=dfd1499c3a9c9dd1da1eb5a3be3387ecd0853ded
+    [[ "$arm" != B ]] || pin=24e02710581ecb232962c3e38155dcd8c41d4aca
     git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$pin"
     git checkout --detach FETCH_HEAD
     test "$(git rev-parse HEAD)" = "$pin"
@@ -19,7 +19,7 @@ for arm in A B; do
     exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="victory_gpu"]; assert len(xs)==1,xs; print(xs[0])' "$out/$arm.build.json")"
     cp "$exe" "$out/$arm.exe"
     "$out/$arm.exe" --list | tr -d '\r' > "$out/$arm.test-list.txt"
-    name=pipeline::host::tests::b914_production_family_pressure_exact
+    name=pipeline::host::tests::b914_direct_family_pressure_exact
     grep -Fx "$name: test" "$out/$arm.test-list.txt"
     unset B914_EXPORT_DIR B914_DXIL_DIR
     if [[ "$arm" == A ]]; then
@@ -28,6 +28,7 @@ for arm in A B; do
         export B914_DXIL_DIR="$(cygpath -w "$out/dxil-fixtures")"
     fi
     "$out/$arm.exe" --exact "$name" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/$arm.windows.log"
+    grep -F 'B914_EXACT_READBACKS count=232' "$out/$arm.windows.log"
     grep -F 'B914_COMPLETE' "$out/$arm.windows.log"
     grep -F '1 passed; 0 failed' "$out/$arm.windows.log"
 done
