@@ -23,7 +23,7 @@ METRICS=("wall_ns","p50","p95","prep_us","announce_ns","pack_ns","gpu_interval_u
 OLD_RUN="48185514752"
 OLD_SHA="550c8fa7514c24984d0e3a18c335b62268861a57"
 BASE="34eab43e7e3d1da599a9542e719b20b663ccf287"
-CANDIDATE="adc555e3aef79fca687e40f9c1b3f24aa7c1904a"
+CANDIDATE="d2ac48f225d6eb3572d2ebac02d678fa51ef9322"
 
 def load(name,path):
 	s=importlib.util.spec_from_file_location(name,path)

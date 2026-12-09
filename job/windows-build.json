@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "adc555e3aef79fca687e40f9c1b3f24aa7c1904a",
+  "candidate": "d2ac48f225d6eb3572d2ebac02d678fa51ef9322",
   "baseline": "34eab43e7e3d1da599a9542e719b20b663ccf287",
-  "test_family": "Compact small-burst vector group distribution; full exact replay diagnostic ABBA and unchanged large burst screen",
+  "test_family": "Synchronous card-clock completion reuse; exact staging replay and same-binary inline-clock ABBA/BAAB diagnostic",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "872325a3d9ec8f49e0934df6a89553ddece48910",
+    "crates/victory-gpu/src/host.rs": "19da562daffc7b2d79b395988bf6e42d383e6fa0",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
-    "crates/victory-gpu/src/host/send.rs": "b2955c05e316d1c221cdd5c2021b661be7e52eb8"
+    "crates/victory-gpu/src/host/send.rs": "8a42a800659e245029bc65ff05f56ccf9cae5884"
   },
   "inputs": {
-    "job/windows.ps1": "2ed749d7868743e166318a1c3bced867cc4d5b3f"
+    "job/windows.ps1": "325909f294603b754ddbfb1acfa2e7a5aeb20257"
   }
 }
