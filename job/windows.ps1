@@ -5,7 +5,7 @@ $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $payload | Out-Null
 $specs = @(
     @{ name='baseline'; source='7506b39164271dd1f9d7d451193595b748dcb85d'; path='crates/victory-gpu/src/host.rs'; blob='d46415bd93b2d7e8dbf2da72cc87fa864101e0ab'; fn='dr15_independent_upstream_exact'; end='let host=host()'; test='host::dr15_independent_upstream_exact' },
-    @{ name='semantic'; source='31a505b012b89248adb65ae69ff1fdc5c3fd5e51'; path='crates/victory-gpu/src/host/send/native_event.rs'; blob='e850fb42010e4e9de6064c9046e17502e66b3539'; fn='dr15_native_cardplan_replay_exact'; end='let host = host()'; test='host::send::native_event::dr15_native_cardplan_replay_exact' }
+    @{ name='semantic'; source='7f3b6366b675a46ef5d8568b01a4f73b10ad1519'; path='crates/victory-gpu/src/host/send/native_event.rs'; blob='c251f4d9498df496b8e48d2e537e548f7ce26bfb'; fn='dr15_native_cardplan_replay_exact'; end='let host = host()'; test='host::send::native_event::dr15_native_cardplan_replay_exact' }
 )
 foreach ($spec in $specs) {
     $root = Join-Path $env:RUNNER_TEMP "dr15-$($spec.name)"

@@ -1,14 +1,14 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "31a505b012b89248adb65ae69ff1fdc5c3fd5e51",
+  "candidate": "7f3b6366b675a46ef5d8568b01a4f73b10ad1519",
   "baseline": "7506b39164271dd1f9d7d451193595b748dcb85d",
-  "test_family": "Recovered high-throughput explicit native replica current-main diagnostic; exact CardPlan, fixed paired replay, observed 3% cap; no automatic title admission",
+  "test_family": "Recovered native replica contiguous full-cut coalescing; exact CardPlan, padded/partial cuts, fixed replay with 3% cap",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host/send/native_event.rs": "e850fb42010e4e9de6064c9046e17502e66b3539",
+    "crates/victory-gpu/src/host/send/native_event.rs": "c251f4d9498df496b8e48d2e537e548f7ce26bfb",
     "crates/victory-gpu/src/host.rs": "f84a67a982c8ddd5126a998a28c46a6a286959ea",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec"
   },
   "inputs": {
-    "job/windows.ps1": "085c76735e2ec9d2dfa742af76d8796a0c670b03"
+    "job/windows.ps1": "b44cf158b68201e2de109e96f4eade8ab3f97b1c"
   }
 }

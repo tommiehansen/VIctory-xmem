@@ -19,7 +19,7 @@ def main():
 	assert m["source_manifest_sha256"]==digest(pathlib.Path("job/windows-build.json"))
 	payload=root/"payload"
 	assert {p.relative_to(payload).as_posix():dict(size=p.stat().st_size,sha256=digest(p)) for p in payload.rglob("*") if p.is_file()}==m["files"]
-	for mode,sha in (("baseline","7506b39164271dd1f9d7d451193595b748dcb85d"),("semantic","31a505b012b89248adb65ae69ff1fdc5c3fd5e51")):
+	for mode,sha in (("baseline","7506b39164271dd1f9d7d451193595b748dcb85d"),("semantic","7f3b6366b675a46ef5d8568b01a4f73b10ad1519")):
 		r=dict(line.split("=",1) for line in (payload/f"{mode}-source.txt").read_text(encoding="utf-8-sig").splitlines())
 		assert r["source"]==sha and r["sha256"]==digest(payload/f"{mode}.exe")
 	out=pathlib.Path("evidence");out.mkdir(exist_ok=True)
@@ -37,6 +37,7 @@ def main():
 	s=run("semantic","host::send::native_event::dr15_native_cardplan_exact",out/"cardplan.log")
 	assert "DR15_NATIVE_CARDPLAN_EXACT historical=1 overlap=1 foreign_cut=1 future_cut=1 stale_cut=1 poison=1 clean=1" in s
 	assert "DR15_NATIVE_ORDERED_EXACT runs=32 bytes=2048 overlay=1" in s
+	assert "DR15_NATIVE_LINEAR_EXACT runs_before=32 runs_after=1 bytes=2048 padding=1 partial=1" in s
 	spec=importlib.util.spec_from_file_location("legacy",payload/"dr15-replay-assess.py");a=importlib.util.module_from_spec(spec);spec.loader.exec_module(a)
 	names={"baseline":"host::dr15_independent_upstream_exact","semantic":"host::send::native_event::dr15_native_cardplan_replay_exact"}
 	def replay(mode,path):
