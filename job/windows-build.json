@@ -1,9 +1,14 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "636dd30492d63cba94b52e41e6205f7f17474de0",
-  "candidate": "d627426689fbeed70fa8e253a516d414b69c7677",
-  "production": "4e31a98a8eeefea082ac656ff39b341cae7c5ff7",
+  "source_repository": "lobomfz/VIctory-xmem",
+  "baseline": "f31bd1a5dbca386a3a3bb755f040b56abc4d49ac",
+  "candidate": "db5321dd4ffdb12a17e9bdc41eae800a9832173f",
+  "other_candidate": "2700917efb9a32dd7a313b57f0a5b04ab747a923",
   "inputs": {
-    "job/windows.ps1": "7f6ba65c5429134b908fc0f66ae940f755a426af"
+    "job/readback.rs": "18022a5062422276673b531db494e431d83b4bc3",
+    "job/remap.rs": "bf63a0df9ba7be647064239e70fa991a8e91f5f7",
+    "job/guard.rs": "66247419e7cd02cec84a58a51e09cece5ddc9782",
+    "job/patch.py": "66e0e395db4b1cb16010661b4515d824e0115dc4",
+    "job/windows.ps1": "4d152b0d8829697435d6920f2316780f4d560016"
   }
 }
