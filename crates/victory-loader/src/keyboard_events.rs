@@ -787,12 +787,12 @@ fn retranslate_held(base: usize, in_menu: bool) {
         let Some((_, play, menu)) = map.entries.iter().find(|(k, _, _)| *k == key) else {
             continue;
         };
-        let actions: Vec<u32> = if in_menu {
-            menu.iter().chain(play.iter()).copied().collect()
+        let resolved = if in_menu {
+            resolve_menu_sources(base, menu, play)
         } else {
-            play.clone()
+            resolve_active_sources(base, play)
         };
-        let Some((_, new_sources)) = resolve_active_sources(base, &actions) else {
+        let Some((_, new_sources)) = resolved else {
             continue;
         };
         let old_sources: Vec<(u32, bool, f32)> = held
@@ -1008,6 +1008,31 @@ fn in_plane_now(base: usize) -> bool {
 /// Returns `(action_id, vec![(pad_source, is_axis, value), ...])` — 1 source for normal OR entries,
 /// or all sources in the chord for `CHORD_ENTRY_VTABLE` entries so holding the PC key holds the full chord.
 fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32, bool, f32)>)> {
+    resolve_sources(base, actions, false)
+}
+
+// #889 / #448: only confirmation actions may use the menu-only fallback bit.
+// The normal active action always wins, and vehicle/play actions never use it.
+fn menu_confirmation_eligible(id: u32, state: u32) -> bool {
+    state & 8 != 0 && [
+        joaat("INPUT_MAP_MENU_ACCEPT"),
+        joaat("INPUT_MAP_MENU_CANCEL"),
+        joaat("INPUT_GAME_MENU_ACCEPT"),
+        joaat("INPUT_GAME_MENU_CANCEL"),
+        joaat("INPUT_FRONTEND_ACCEPT"),
+        joaat("INPUT_FRONTEND_CANCEL"),
+        joaat("INPUT_FRONTEND_RDOWN"),
+        joaat("INPUT_FRONTEND_RRIGHT"),
+    ].contains(&id)
+}
+
+fn resolve_menu_sources(base: usize, menu: &[u32], play: &[u32]) -> Option<(u32, Vec<(u32, bool, f32)>)> {
+    resolve_active_sources(base, menu)
+        .or_else(|| resolve_sources(base, menu, true))
+        .or_else(|| resolve_active_sources(base, play))
+}
+
+fn resolve_sources(base: usize, actions: &[u32], menu_fallback: bool) -> Option<(u32, Vec<(u32, bool, f32)>)> {
     // SAFETY (both): the title's action array and its objects, read only.
     let read32 = |at: usize| unsafe { std::ptr::read_volatile(at as *const u32) };
     let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const usize) };
@@ -1027,7 +1052,13 @@ fn resolve_active_sources(base: usize, actions: &[u32]) -> Option<(u32, Vec<(u32
         else {
             continue;
         };
-        if read32(action + 0x158) & 2 == 0 || read32(action + 4) == 0 || read(action + 8) == 0 {
+        let state = read32(action + 0x158);
+        let eligible = if menu_fallback {
+            menu_confirmation_eligible(id, state)
+        } else {
+            state & 2 != 0
+        };
+        if !eligible || read32(action + 4) == 0 || read(action + 8) == 0 {
             continue;
         }
         let entry = read(read(action + 8));
@@ -1168,7 +1199,12 @@ unsafe fn translate(me: &Relay, e: &Event) {
             if held.iter().any(|h| h.key == key) {
                 return;
             }
-            if let Some((id, sources)) = resolve_active_sources(base, &actions) {
+            let resolved = if in_menu {
+                resolve_menu_sources(base, &menu, &actions[menu.len()..])
+            } else {
+                resolve_active_sources(base, &actions)
+            };
+            if let Some((id, sources)) = resolved {
                 // (Also where walking is off: a wheel's key that opens it is
                 // play, `context`.)
                 if matches!(id, OPEN_WHEEL_ACTION | OPEN_EMOTE_WHEEL | SELECT_ITEM_WHEEL) {
@@ -1559,6 +1595,30 @@ mod tests {
     use super::*;
 
     /// Ids read from the title's action table (bindings dump 2026-11-27).
+    #[test]
+    fn menu_confirmation_fallback_is_limited_to_confirm_and_cancel() {
+        for id in [
+            joaat("INPUT_MAP_MENU_ACCEPT"),
+            joaat("INPUT_GAME_MENU_ACCEPT"),
+            joaat("INPUT_GAME_MENU_CANCEL"),
+            joaat("INPUT_FRONTEND_ACCEPT"),
+            joaat("INPUT_FRONTEND_CANCEL"),
+        ] {
+            assert!(menu_confirmation_eligible(id, 8));
+            assert!(!menu_confirmation_eligible(id, 0));
+            assert!(!menu_confirmation_eligible(id, 2));
+        }
+        for id in [
+            PLAY_ACTION, VEH_ACCEL_ACTION,
+            joaat("INPUT_VEH_CAR_ACCELERATE"),
+            joaat("INPUT_GAME_MENU_UP"),
+            joaat("INPUT_OPEN_WHEEL_MENU"),
+        ] {
+            assert!(!menu_confirmation_eligible(id, 8));
+            assert!(!menu_confirmation_eligible(id, 10));
+        }
+    }
+
     #[test]
     fn names_hash_to_the_titles_action_ids() {
         assert_eq!(joaat("INPUT_MOVE_UD"), 0xfda8_3190);
