@@ -1,5 +1,7 @@
 # Dev #2 — active Batches 9–11 (2026-12-08)
 
+[RAGE Batch50B — new task](DEV2-BATCH50-RAGE-HANDOFF.md).
+
 Authority: [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md), [Lead](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md), [Batch9](DEV2-BATCH9.md), [Batch10](DEV2-BATCH10.md), [Batch11 Profiler](DEV2-BATCH11-PROFILER.md). Prior complete register archived in Git history; Batches1–8 closed. Latest live upstream 7859d827e022ea9e3fd77565296a44d8dac34ea6, recheck before source/handoff. Exact correctness, no regression, >=10% relevant measured gain, actual physical RX9060 XT for GPU changes, independent paired AB/AA, no FPS extrapolation. Cache-first, zero private hosted compute, one active/one queued per owner, no duplicate HWRT/SGM or upstream writes; PR #1 sole publisher. Max16KiB.
 
 ## Closed B9
