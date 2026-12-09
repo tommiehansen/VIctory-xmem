@@ -1297,3 +1297,16 @@ mod tests {
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn batch12_checkerboard_roles_exact() {
+    assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped"),Some(Role::Resolve));
+    assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_ReflectiveCaustics_a911b49c_Wrapped"),Some(Role::Resolve));
+    assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_CB_a1c765aa_Wrapped"),Some(Role::ResolveCheckerboard));
+    assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_a1c765aa_Wrapped"),Some(Role::ResolveCheckerboard));
+    assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_CB_abcdef1g_Wrapped"),None);
+    assert_eq!(role(b"CS_ScreenProbes_TemporalResolve_CB_unknown"),None);
+    assert_eq!(DEPTH,(0,688),"retain the current depth-plane binding");
+    assert_ne!(LIGHT,LIGHT_CB);
+}

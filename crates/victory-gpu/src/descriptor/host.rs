@@ -9498,3 +9498,29 @@ pub(crate) fn checkerboard_view_contract(view: &View, resource: &D3D12_RESOURCE_
     }
 }
 
+#[cfg(test)]
+#[test]
+fn dr19_checkerboard_descriptor_contract() {
+    let desc = |format| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 4,
+        DepthOrArraySize: 1, MipLevels: 1, Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let uint = desc(DXGI_FORMAT_R32_UINT);
+    let depth = desc(DXGI_FORMAT_R32_FLOAT);
+    assert!(checkerboard_view_contract(&View::Unordered(1,0,None), &uint));
+    assert!(checkerboard_view_contract(&View::Shader(2,None), &depth));
+    assert!(!checkerboard_view_contract(&View::Unordered(1,0,None), &depth));
+    assert!(!checkerboard_view_contract(&View::Shader(2,None), &uint));
+    assert!(!checkerboard_view_contract(&View::Unordered(1,1,None), &uint));
+    assert!(!checkerboard_view_contract(&View::Shader(2,None), &D3D12_RESOURCE_DESC {
+        DepthOrArraySize: 2, ..depth
+    }));
+    assert!(!checkerboard_view_contract(&View::Shader(2,None), &D3D12_RESOURCE_DESC {
+        Format: DXGI_FORMAT_X24_TYPELESS_G8_UINT, ..depth
+    }));
+    assert!(!checkerboard_view_contract(&View::Unordered(1,0,None), &D3D12_RESOURCE_DESC {
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..uint
+    }));
+}
