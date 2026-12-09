@@ -1,86 +1,54 @@
-name: SGM release source export and exact correctness screen
+name: SGM full paired WARP qualification (exact existing source export)
 on:
   push:
-    branches: ['ci-windows/**']
+    branches: ['ci-windows/sgm-release-warp-5588a21-*']
     paths: ['job/**']
 permissions:
   contents: read
   actions: read
 jobs:
-  windows_export:
+  qualification:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Check shared Windows dependency cache
-        id: compiler_cache
-        continue-on-error: true
+      - name: Verify completed producer and exact export receipt
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/windows-compiler-cache.py plan
-      - name: Restore compiled dependencies
-        if: steps.compiler_cache.outputs.run_id != ''
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: ${{ steps.compiler_cache.outputs.name }}
-          path: ${{ steps.compiler_cache.outputs.restore_path }}
-          run-id: ${{ steps.compiler_cache.outputs.run_id }}
-          github-token: ${{ github.token }}
-      - name: Start verified compiler object cache
-        if: steps.compiler_cache.outputs.enabled == 'true'
-        continue-on-error: true
-        run: python scripts/windows-compiler-cache.py start
-      - name: Execute Windows export
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $env:CI_ARTIFACT_DIR = Join-Path $PWD 'windows-output/payload'
-          New-Item -ItemType Directory -Force $env:CI_ARTIFACT_DIR | Out-Null
-          & ./job/windows.ps1
-          if (-not $?) { throw 'Windows exporter failed' }
-      - name: Record compiler cache hits
-        id: compiler_snapshot
-        if: steps.compiler_cache.outputs.enabled == 'true'
-        continue-on-error: true
-        run: python scripts/windows-compiler-cache.py finish
-      - name: Create transfer manifest
-        run: python scripts/windows-export-manifest.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: windows-input
-          path: windows-output/
-          if-no-files-found: error
-          retention-days: 7
-          include-hidden-files: true
-      - name: Publish compiled dependency snapshot
-        if: steps.compiler_snapshot.outputs.publish == 'true'
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.compiler_cache.outputs.name }}
-          path: ${{ steps.compiler_cache.outputs.snapshot_path }}
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-          include-hidden-files: true
-  screen:
-    needs: windows_export
-    runs-on: windows-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+        run: python validation/sgm-release-receipt.py
+      - name: Restore exact verified binaries
+        uses: actions/download-artifact@v4
         with:
           name: windows-input
           path: windows-output
-      - name: Reverify exact activation and default-off, short large-burst screen
-        run: python validation/sgm-precision.py screen
+          run-id: 48295509579
+          github-token: ${{ github.token }}
+      - name: Verify payload and rebind manifest to qualification run
+        shell: pwsh
+        run: |
+          python validation/sgm-release-receipt.py verify-payload
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/windows-export-manifest.py
+      - name: Fixed 16 paired blocks on one Windows host with matched AA
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python validation/sgm-precision.py screen --out screen
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($i in 0..3) {
+            python validation/sgm-3pct.py block --job $i --out "block-$i"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python validation/sgm-3pct.py assess --inputs block-0 block-1 block-2 block-3
+          exit $LASTEXITCODE
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sgm-3pct-screen
-          path: evidence/
+          name: sgm-full-warp-qualification
+          path: |
+            producer-receipt.json
+            windows-output/original-manifest.json
+            screen/
+            block-*/
+            evidence/
