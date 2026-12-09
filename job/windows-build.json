@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "candidate": "827d6a37876d4ab3136f0d1a4ea8a7d5255beabf",
+  "test_family": "973-weather-full-loader",
+  "fixture_blobs": {
+    "crates/victory-loader/src/weather.rs": "d9336d9aa9f8e4b5791a02789293818cc5b75770",
+    "apps/victory/src/run.rs": "c2a9c466515fea46085a8bd2b096713a5cb4f9d3"
+  },
+  "scope": "Windows loader tests and app cargo check; no title execution"
+}
