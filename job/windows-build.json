@@ -1,0 +1,11 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "candidate": "3e103e4d31285b1847ad9b677e0ec1b53b64d9fd",
+  "test_family": "787-route-manual-windows",
+  "fixture_blobs": {
+    "crates/victory-core/src/bench.rs": "798d0958e0ec7883904469c32c5b2ae5667d67f4",
+    "crates/victory-loader/src/bench_route.rs": "f2510ea4eb88e3f4bee02f832b93bf94dde4a5e4",
+    "crates/victory-gpu/src/bench.rs": "7fd7a2355c70d9cc8b6c2721c112d0137c8cf70b"
+  },
+  "scope": "Windows core bench tests and application cargo check; no title execution"
+}
