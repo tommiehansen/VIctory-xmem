@@ -42,3 +42,8 @@ Read [DEV2-BATCH38-PROFILER.md](DEV2-BATCH38-PROFILER.md). Full-state physical d
 
 ## Profiler Batch40A — discovery only
 [DEV2-BATCH40-PROFILER-DISCOVERY.md](DEV2-BATCH40-PROFILER-DISCOVERY.md): physical diagnostic +728.11%, 32/32 positive, exact1024/1024, but max0.158ms below absolute ALG threshold. Census only after current tasks, no production implementation/PR absent eligible actual source and sufficient net GPU saving. #646 distinct CPU-side bounded addressing; retain existing behavior.
+
+## 2026-12-09 — handoff review and Batch38 pilot
+- #724 synchronized test Windows 48282869271 PASS 8 exact fallback; physical 48284518219 already submitted and running, no duplicate. Original activation and 16 full-readback requirements retained.
+- Batch38 test-only prototype [2579722d](https://github.com/tommiehansen/VIctory-xmem/commit/2579722da73b9de7d4c2cc14e66ce697947aadbf) on fd3fb8f3: restrict to full equal-width one-wave entry diamond, pure dominating unchanged SSA source, literal lane, only intra-arm scalar uses. Calculate waveReadLaneAt at converged entry tail and reuse at original read; compare widened baseline and original per-lane CFG candidate. Includes decoded changed source, dynamic target, partial-wave and split refusal checks, independent exact oracle. Windows [48285522161](https://github.com/tommiehansen/VIctory-xmem/actions/runs/48285522161) active; no production behavior change or release evidence yet. Distinct from #542 running-lane mechanism.
+- Batch40A handoff reviewed: discovery only, no implementation or PR absent representative eligible corpus and sufficient absolute saving. S4 remains awaiting current-main/representative qualification; S5/S6 rejected.
