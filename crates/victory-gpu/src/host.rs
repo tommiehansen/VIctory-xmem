@@ -2382,16 +2382,26 @@ struct TwinUse {
     late: bool,
 }
 
-// No array, mip, stencil plane, MSAA, read-only DSV or uncertain view.
+// Only a complete single-mip depth view; no stencil, MSAA or uncertain view.
 fn full_depth_view(d: &D3D12_RESOURCE_DESC, v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> bool {
     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && d.Width != 0 && d.Height != 0
-        && d.DepthOrArraySize == 1 && d.MipLevels == 1 && d.SampleDesc.Count == 1
-        && v.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D
+        && d.DepthOrArraySize != 0 && d.MipLevels == 1 && d.SampleDesc.Count == 1
         && v.Flags == D3D12_DSV_FLAG_NONE
         && matches!((d.Format.0, v.Format.0), (53, 55) | (39, 40) | (55, 55) | (40, 40))
-        // SAFETY: the exact discriminant was checked above.
-        && unsafe { v.Anonymous.Texture2D.MipSlice } == 0
+        && match v.ViewDimension {
+            D3D12_DSV_DIMENSION_TEXTURE2D => {
+                // SAFETY: the dimension selects this union member.
+                d.DepthOrArraySize == 1 && unsafe { v.Anonymous.Texture2D.MipSlice } == 0
+            }
+            D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
+                // SAFETY: the dimension selects this union member.
+                let a = unsafe { v.Anonymous.Texture2DArray };
+                a.MipSlice == 0 && a.FirstArraySlice == 0
+                    && a.ArraySize == u32::from(d.DepthOrArraySize)
+            }
+            _ => false,
+        }
 }
 
 /// The pass that draws the twin of a depth plane into the plane: one
@@ -6403,7 +6413,7 @@ impl HostList {
     }
 
     /// The caller records a full clear immediately after this use. Only
-    /// admit a one-plane, one-subresource depth texture and exact live DSV.
+    /// admit a one-plane, single-mip depth texture and exact full live DSV.
     pub(crate) fn twin_clear(
         &self,
         resource: crate::object::This,
