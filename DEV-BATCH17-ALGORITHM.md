@@ -39,3 +39,6 @@ For #914 and future Dev work, package all ready workloads, controls and applicab
 
 ## Lead — fd3fb8f3 P0 ambient conflict
 #864 is sole current upstream conflict. Reconcile scoped checkerboard UAV correction (ordinary 176, checkerboard 184) and actual after_dispatch fixture against fd3fb8f3. Preserve new descriptor-pinned residency, T# synchronization, HWRT and resource ownership; review overlapping #665 before editing. Exact ordinary/checkerboard target/sentinel/refusal tests and fresh current-source qualification; hand clean source to PR #1 promptly, no duplicate restoration. No unqualified Ready. Current Mesa changed; coordinate one shared runtime with CI Bazzite.
+
+## Lead — #864 delivery exists
+#864 closed, replacement Draft #937 exact 2f256cc6 on fd3fb8f3 (delivery/p0-864-fd3fb8f3). Do not reimplement or open another PR. Lead preserved original production hunk changes and adapted two test-only constructor fields. Dev owns fresh build/WARP/native after_dispatch fixture with four variants, exact target/sentinel and four refusals, normal and diagnostics checks. Verify current descriptor/ownership and #665 overlap. Use qualified current shared runtime and caches; send evidence to PR #1 for promotion of existing #937. No qualification claim yet.
