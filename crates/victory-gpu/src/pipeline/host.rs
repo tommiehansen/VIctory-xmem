@@ -2313,4 +2313,227 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
     }
 
 
+
+    #[test]
+    #[ignore = "requires WARP and SDK dxc"]
+    fn b914_direct_family_pressure_exact() {
+        let host = host().expect("WARP host");
+        let device = &host.device;
+        let imported = std::env::var_os("B914_DXIL_DIR").map(PathBuf::from);
+        let dxc = if imported.is_some() { PathBuf::new() } else { dxc().expect("SDK dxc") };
+        let compile = |dxc: &Path, dir: &Path, src: &str, profile: &str| {
+            let name = format!("{profile}-{}.dxil", blake3::hash(src.as_bytes()).to_hex());
+            if let Some(from) = &imported { return std::fs::read(from.join(name)).expect("verified DXIL fixture"); }
+            let bytes = self::compile(dxc, dir, src, profile);
+            if let Some(out) = std::env::var_os("B914_EXPORT_DIR") {
+                std::fs::write(PathBuf::from(out).join(name), &bytes).unwrap();
+            }
+            bytes
+        };
+        let dir = tempfile::tempdir().unwrap();
+        // Pending::make uses the prepared PSO cache; unit tests do not initialize it.
+        let cache = dir.path().join("pipeline-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        super::super::library::use_pipeline_cache(cache.clone());
+        assert_eq!(super::super::library::folder().as_deref(), Some(cache.as_path()));
+
+        let vs = compile(&dxc, dir.path(), VS, "vs_6_6");
+        let ps = compile(&dxc, dir.path(),
+            "float main(uint sample_id : SV_SampleIndex) : SV_Target { return float(1u << sample_id); }",
+            "ps_6_6");
+        let masked = compile(&dxc, dir.path(), &format!(r#"
+cbuffer Mask : register(b0, space{}) {{ uint bits; }}
+float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Target {{
+    uint2 xy = (uint2)pos.xy & 1;
+    if ((bits & (1u << (xy.x + 2 * xy.y))) == 0) discard;
+    return float(1u << sample_id);
+}}
+"#, USER_DATA_SPACE), "ps_6_6");
+        let translated = |stage, dxil, user_data| Translated {
+            host: victory_shader::emit::HostShader {
+                stage, dxil, user_data, samplers: Vec::new(), static_samplers: Vec::new(),
+                root_cbvs: Vec::new(), root_srvs: Vec::new(), root_uavs: Vec::new(),
+                root_indexed_views: Vec::new(), half_views: Vec::new(),
+            },
+            ray_queries: Default::default(),
+            threads: None, used: Vec::new(), tables: crate::draw::TablePlan::new(&[], &[]),
+            stores: false, writes_uav: false, stores_by_address: false,
+        };
+        let stage = |name, normal, quad| Arc::new(Shader {
+            stage: name, hash: format!("b9-coverage-{name}"), material_fields: None,
+            container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(normal)),
+            quad: std::sync::OnceLock::from(quad), coverage: std::sync::OnceLock::new(),
+        });
+        let shaders = [
+            stage("vertex", translated(victory_shader::HwStage::Vs, vs, Vec::new()), None),
+            stage("pixel", translated(victory_shader::HwStage::Ps, ps, Vec::new()),
+                Some(translated(victory_shader::HwStage::Ps, masked, vec![
+                    victory_shader::emit::UserData {
+                        index: 0, slot: 0,
+                        root: victory_shader::RootType::Other(victory_shader::emit::USER_QUAD_MASK),
+                        dword: 0,
+                    },
+                ]))),
+        ];
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.rasterizer.MultisampleEnable = true.into();
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R32_FLOAT;
+        for samples in [8u32] {
+        let mut quality = D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS {
+            Format: DXGI_FORMAT_R32_FLOAT, SampleCount: samples,
+            Flags: D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, NumQualityLevels: 0,
+        };
+        let support = unsafe { device.CheckFeatureSupport(
+            D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+            (&raw mut quality).cast(), size_of_val(&quality) as u32,
+        ) };
+        println!("B9_MSAA_CAPABILITY samples={samples} levels={} status={support:?}", quality.NumQualityLevels);
+        support.expect("MSAA quality query");
+        assert!(quality.NumQualityLevels > 0, "required MSAA count {samples} unsupported by this runner");
+        let all = (1u32 << samples) - 1;
+        for static_mask in [all] {
+        g.samples = DXGI_SAMPLE_DESC { Count: samples, Quality: 0 };
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.sample_mask = static_mask;
+        let sample_desc = g.samples;
+        println!("B9_MSAA_BASE_CREATE samples={samples} static={static_mask:#x}");
+        let direct = HostPipeline::new(&shaders, Some(&g), false);
+        assert!(direct.is_some(), "ordinary host PSO refused for samples={samples} static={static_mask:#x}");
+        drop(direct);
+        super::super::b9_with_sample_pipeline(shaders.to_vec(), &g, |this, ordinary| {
+        let make_texture = |samples, flags, state| {
+            let mut r: Option<ID3D12Resource> = None;
+            unsafe {
+                device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1,
+                        Format: DXGI_FORMAT_R32_FLOAT, SampleDesc: samples, Flags: flags,
+                        ..Default::default()
+                    }, state, None, &mut r).unwrap();
+            }
+            r.unwrap()
+        };
+        let one = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+        let color = make_texture(sample_desc, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        let resolved = make_texture(one, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        let readback = host.read_back_buffer(1024).expect("readback");
+        let render = |fields: [u32; 4], prepared: Option<&HostPipeline>| {
+            let expected = fields[0] & static_mask;
+            assert!(fields.iter().all(|&f| f & static_mask == expected));
+            if expected != static_mask && prepared.is_none() {
+                super::super::b9_prewarm_static_sample(this, expected);
+            }
+            let mask = fields.into_iter().enumerate().fold(0u64, |m,(i,f)| m | (u64::from(f) << (16*i)));
+            let p = prepared.unwrap_or_else(|| crate::draw::b9_select_static_mask_for_test(this, mask, ordinary));
+            assert_eq!(p.sample_mask & all, expected);
+            assert_eq!(std::ptr::eq(p, ordinary), expected == static_mask);
+            assert!(p.stages[1].user_data.is_none());
+            let list = host.new_list().unwrap();
+            let rtv = host.rtv(Some(&color), None);
+            let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0, MinDepth: 0.0, MaxDepth: 1.0 };
+            let rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 4, bottom: 4 };
+            unsafe {
+                list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.list.RSSetViewports(&[vp]);
+                list.list.RSSetScissorRects(&[rect]);
+                list.list.SetGraphicsRootSignature(&p.root);
+                list.list.SetPipelineState(&p.pso);
+                list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.list.DrawInstanced(3, 1, 0, 0);
+                let moved = crate::host::transition;
+                list.list.ResourceBarrier(&[moved(&color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
+                list.list.ResolveSubresource(&resolved, 0, &color, 0, DXGI_FORMAT_R32_FLOAT);
+                list.list.ResourceBarrier(&[
+                    moved(&color, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    moved(&resolved, D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                ]);
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32_FLOAT, Width: 4, Height: 4, Depth: 1, RowPitch: 256
+                            }
+                        }
+                    }
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&resolved),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.list.ResourceBarrier(&[moved(&resolved, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RESOLVE_DEST)]);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let mut ptr = std::ptr::null_mut();
+            let pixels: [u32; 16] = unsafe {
+                device.GetDeviceRemovedReason().unwrap();
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let pixels = std::array::from_fn(|i| ptr.cast::<f32>().add((i / 4) * 64 + i % 4).read_volatile().mul_add(samples as f32, 0.0) as u32);
+                readback.Unmap(0, None);
+                pixels
+            };
+
+            assert_eq!(pixels, [expected; 16]);
+        };
+
+        let copies: usize = std::env::var("B914_COPIES").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        assert!((1..=32).contains(&copies));
+        let shared = super::super::B914_FAMILY_OPTIMIZED;
+        let owners = super::super::b914_make_owners(this, copies);
+        let before = super::super::b914_variant_makes();
+        let phase = |count: usize| {
+            let mut timings = Vec::with_capacity(count);
+            for _ in 0..count {
+                let pending = super::super::making();
+                let began = std::time::Instant::now();
+                render([all;4], None);
+                timings.push((pending,began.elapsed().as_nanos()));
+            }
+            timings
+        };
+        let _ = phase(8);
+        let control = phase(96);
+        let began = std::time::Instant::now();
+        let jobs = owners.enqueue();
+        let enqueue_ns = began.elapsed().as_nanos();
+        let compiling = phase(24);
+        for (i,pending) in jobs.iter().enumerate() {
+            let p = super::super::b914_variant_ready(pending);
+            let mask = [1,2,3,5,15,51,85,127][i%8];
+            assert_eq!(p.sample_mask & all,mask);
+        }
+        let drain_ns = began.elapsed().as_nanos();
+        let makes = super::super::b914_variant_makes()-before;
+        assert_eq!(makes, if shared {8} else {copies as u64*8});
+        for (i,pending) in jobs.iter().take(8).enumerate() {
+            let mask = [1,2,3,5,15,51,85,127][i];
+            render([mask;4], Some(super::super::b914_variant_ready(pending)));
+        }
+        let warm = phase(96);
+        let warm_lookup = owners.warm_lookup(32);
+        println!("B914_ENQUEUE copies={copies} shared={shared} jobs={} ns={enqueue_ns}",jobs.len());
+        println!("B914_DRAIN copies={copies} shared={shared} makes={makes} ns={drain_ns}");
+        println!("B914_WARM_LOOKUP calls={} ns={warm_lookup}",copies*8*32);
+        for (label,timings) in [("control",control),("compiling",compiling),("warm",warm)] {
+            for (frame,(pending,ns)) in timings.into_iter().enumerate() {
+                println!("B914_FRAME phase={label} frame={frame} pending={pending} ns={ns}");
+            }
+        }
+        println!("B914_EXACT_READBACKS count=232");
+        });
+        }
+        }
+        println!("B914_COMPLETE");
+    }
 }
