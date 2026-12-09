@@ -1403,6 +1403,14 @@ pub(crate) struct CopyLocation {
 pub(crate) static DEV2_724_STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(all(test, windows))]
 pub(crate) static DEV2_724_DIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(test, windows))]
+pub(crate) static DEV2_724_ARM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(all(test, windows))]
+pub(crate) static DEV2_724_STAMPS: std::sync::Mutex<Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12QueryHeap,
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+)>> = std::sync::Mutex::new(None);
+
 
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
@@ -1467,6 +1475,14 @@ extern "system" fn copy_texture_region(
         };
         if unlike(dst.resource, src.resource) {
             return;
+        }
+        #[cfg(test)]
+        let stamps = DEV2_724_STAMPS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        #[cfg(test)]
+        if let Some((heap, back)) = &stamps {
+            list.keep(heap);
+            list.keep(back);
+            unsafe { list.list.EndQuery(heap, windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_TIMESTAMP, 0); }
         }
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
@@ -1634,6 +1650,14 @@ extern "system" fn copy_texture_region(
             list.finish_direct_texture_source();
             #[cfg(test)]
             DEV2_724_DIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(test)]
+        if let Some((heap, back)) = &stamps {
+            use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_TIMESTAMP;
+            unsafe {
+                list.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, back, 0);
+            }
         }
         // The views placed over the destination have textures of their own:
         // they take the level too (`VICTORY_PLACED_COPIED`; else nothing).

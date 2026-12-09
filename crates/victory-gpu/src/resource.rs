@@ -7380,16 +7380,41 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     #[ignore = "actual guest UM source and direct path correctness on current main"]
     fn b10_guest_um_source_admission() {
+        b10_guest_um_source_run(false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "paired physical guest texture copy timing"]
+    fn b10_guest_um_source_paired() {
+        b10_guest_um_source_run(true);
+    }
+
+    #[cfg(windows)]
+    fn b10_guest_um_source_run(timed: bool) {
         use windows::Win32::Graphics::Direct3D12::*;
         let host = crate::host::host().expect("native host");
         let physical = std::env::var("DEV2_724_UM_AMD").as_deref() == Ok("1");
-        let direct = std::env::var("VICTORY_TEXTURE_DIRECT_SOURCE").as_deref() == Ok("1");
+        let direct_env = std::env::var("VICTORY_TEXTURE_DIRECT_SOURCE").as_deref() == Ok("1");
+        assert!(!timed || physical, "paired timing requires physical AMD");
+        let timing = if timed {
+            let hz = host.dev2_724_timestamp_frequency();
+            assert!(hz > 0);
+            let mut heap: Option<ID3D12QueryHeap> = None;
+            unsafe { host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
+            }, &mut heap).unwrap(); }
+            let heap = heap.unwrap();
+            let back = host.read_back_buffer(16).unwrap();
+            *crate::list::DEV2_724_STAMPS.lock().unwrap() = Some((heap, back.clone()));
+            Some((back, hz))
+        } else { None };
         if physical {
             assert_eq!(u32::from_le_bytes(host.adapter_id()[..4].try_into().unwrap()), 0x1002);
         }
         let mut exact = 0u32;
         // A single bounded, process-owned UM allocation (released on process exit).
-        let mut um_address = None;
+        let mut um_addresses = std::collections::HashMap::new();
         let null = std::ptr::null();
         let iid = &RESOURCE_IIDS[0];
         #[repr(C)]
@@ -7408,14 +7433,13 @@ float4 lit() : SV_Target { return 1.0; }
         for seed in [0u32,1] {
             for &placed in if physical { &[false, true][..] } else { &[false][..] } {
                 let format = 28u32;
-                let size = 2048u32;
-                {
+                for &size in if timed { &[1024u32, 2048][..] } else { &[2048u32][..] } {
                     let mut target = null;
                     assert_eq!(create_committed(null,&PROPERTIES,0,&ResourceDesc { flags: 4, ..texture(size as u64,size,format,1) },0x400,null.cast(),iid,&mut target),S_OK);
                     let native = host_resource(target).expect("host texture");
                     assert!(!crate::texture::title_written(native));
                     assert!(twin(target).is_none());
-                    if placed && direct {
+                    if placed && size == 2048 && (timed || direct_env) {
                         assert!(host_copy(target).unwrap().private_copy_target(), "private host texture required");
                         assert!(direct_texture_copy_span(target).is_some(), "private guest texture required");
                     }
@@ -7427,7 +7451,7 @@ float4 lit() : SV_Target { return 1.0; }
                     let fp=footprint.Footprint;
                     let mut source=null;
                     if placed {
-                        let base = *um_address.get_or_insert_with(|| crate::um::own((len+512) as usize, false).expect("actual patched unified memory"));
+                        let base = *um_addresses.entry(size).or_insert_with(|| crate::um::own((len+512) as usize, false).expect("actual patched unified memory"));
                         assert_eq!(create_at_address(null,base as u64,&buffer(len+512),0,null.cast(),iid,&mut source),S_OK);
                     } else {
                         assert_eq!(create_committed(null,&PROPERTIES,0,&buffer(len+512),0,null.cast(),iid,&mut source),S_OK);
@@ -7441,8 +7465,30 @@ float4 lit() : SV_Target { return 1.0; }
                     let from=Location{resource:source,kind:1,footprint:guest};
                     let to=Location{resource:target,kind:0,footprint:PlacedFootprint{offset:0,..guest}};
                     let rb=host.read_back_buffer(len).unwrap();
-                    for sample in 0..4 {
-                        let pattern:Vec<u8>=(0..len as usize).map(|i|(i.wrapping_mul(if seed==0 {37}else{113})^(i>>6)^(i>>16)^(seed as usize*157)^(sample*43)) as u8).collect();
+                    let mut schedule = Vec::new();
+                    if timed {
+                        for (sample, arm) in [0u8, 1, 1, 0].into_iter().enumerate() {
+                            schedule.push(("warm", 0usize, sample, arm));
+                        }
+                        for block in 0..8 {
+                            for (phase, order) in [("AA", [0u8;4]), ("AB", if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] })] {
+                                for (sample, arm) in order.into_iter().enumerate() {
+                                    schedule.push((phase, block, sample, arm));
+                                }
+                            }
+                        }
+                    } else {
+                        for sample in 0..4 {
+                            schedule.push(("exact", sample, sample, u8::from(direct_env)));
+                        }
+                    }
+                    for (phase, block, sample, arm) in schedule {
+                        let direct = arm == 1;
+                        let eligible = placed && size == 2048;
+                        if timed {
+                            crate::list::DEV2_724_ARM.store(arm + 1, std::sync::atomic::Ordering::Release);
+                        }
+                        let pattern:Vec<u8>=(0..len as usize).map(|i|(i.wrapping_mul(if seed==0 {37}else{113})^(i>>6)^(i>>16)^(seed as usize*157)^(block*43)) as u8).collect();
                         unsafe {std::ptr::copy_nonoverlapping(pattern.as_ptr(),at,pattern.len());}
                         let(mut allocator,mut list)=(null,null);
                         assert_eq!(crate::list::create_allocator(null,0,&allocator_iid,&mut allocator),S_OK);
@@ -7453,14 +7499,32 @@ float4 lit() : SV_Target { return 1.0; }
                         use std::sync::atomic::Ordering::Relaxed;
                         let staged_before = crate::list::DEV2_724_STAGED.load(Relaxed);
                         let direct_before = crate::list::DEV2_724_DIRECT.load(Relaxed);
+                        let previous_fence = crate::host::fence_sent();
+                        let start = std::time::Instant::now();
                         slot::<Copy>(list,0x80)(list,&to,0,0,0,&from,null.cast());
                         assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
                         slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
                         crate::queue::before_sync();
                         crate::host::settle_for_fence();
+                        let mut sample_stamps = None;
+                        if let Some((stamp_back, hz)) = &timing {
+                            let fence = crate::host::fence_sent();
+                            assert!(fence > previous_fence && crate::host::wait_fence(fence));
+                            let wall = start.elapsed().as_nanos();
+                            let mut ptr = std::ptr::null_mut();
+                            let (begin,end) = unsafe {
+                                stamp_back.Map(0,None,Some(&mut ptr)).unwrap();
+                                let pair = (*ptr.cast::<u64>(), *ptr.cast::<u64>().add(1));
+                                stamp_back.Unmap(0,None);
+                                pair
+                            };
+                            assert!(begin > 0 && end > begin && u128::from(end-begin)*1_000_000_000 <= wall*u128::from(*hz),
+                                "invalid timestamps {begin} {end} {hz} {wall}");
+                            sample_stamps = Some((begin,end,*hz,wall));
+                        }
                         // thin lists translate asynchronously; inspect activation after submission settles.
-                        assert_eq!(crate::list::DEV2_724_STAGED.load(Relaxed) - staged_before, u64::from(placed && !direct), "actual staged activation");
-                        assert_eq!(crate::list::DEV2_724_DIRECT.load(Relaxed) - direct_before, u64::from(placed && direct), "actual direct activation");
+                        assert_eq!(crate::list::DEV2_724_STAGED.load(Relaxed) - staged_before, u64::from(placed && !(direct && eligible)), "actual staged activation");
+                        assert_eq!(crate::list::DEV2_724_DIRECT.load(Relaxed) - direct_before, u64::from(direct && eligible), "actual direct activation");
                         if placed {
                             let shadow = crate::shadow::find(at as u64, len).expect("real placed source");
                             assert!(shadow.in_place());
@@ -7494,7 +7558,13 @@ float4 lit() : SV_Target { return 1.0; }
                         slot::<Release>(list,0x10)(list);
                         slot::<Release>(allocator,0x10)(allocator);
                         exact += 1;
-                        println!("DEV2_724_GUEST_UM_EXACT physical={physical} placed={placed} seed={seed} sample={sample} bytes={len}");
+                        if let Some((begin,end,hz,wall)) = sample_stamps {
+                            if phase != "warm" {
+                                println!("DEV2_724_PAIRED seed={seed} placed={placed} size={size} block={block} phase={phase} sample={sample} arm={arm} begin={begin} end={end} frequency={hz} wall_ns={wall} exact_bytes={len}");
+                            }
+                        } else {
+                            println!("DEV2_724_GUEST_UM_EXACT physical={physical} placed={placed} seed={seed} sample={sample} bytes={len}");
+                        }
                     }
                     slot::<Release>(source,0x10)(source);
                     slot::<Release>(target,0x10)(target);
@@ -7502,8 +7572,15 @@ float4 lit() : SV_Target { return 1.0; }
             }
         }
         slot::<Release>(queue,0x10)(queue);
-        assert_eq!(exact, if physical { 16 } else { 8 });
-        println!("DEV2_724_GUEST_UM_TOTAL physical={physical} direct={direct} exact={exact}");
+        if timed {
+            crate::list::DEV2_724_ARM.store(0, std::sync::atomic::Ordering::Release);
+            *crate::list::DEV2_724_STAMPS.lock().unwrap() = None;
+            assert_eq!(exact, 544);
+            println!("DEV2_724_PAIRED_COMPLETE cases=8 blocks=64 samples=512 full_readbacks={exact}");
+        } else {
+            assert_eq!(exact, if physical { 16 } else { 8 });
+            println!("DEV2_724_GUEST_UM_TOTAL physical={physical} direct={direct_env} exact={exact}");
+        }
     }
 
     #[test]

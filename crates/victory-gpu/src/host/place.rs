@@ -737,6 +737,12 @@ impl HostList {
     }
 
     pub(crate) fn direct_texture_source_enabled(&self) -> bool {
+        #[cfg(test)]
+        match crate::list::DEV2_724_ARM.load(std::sync::atomic::Ordering::Acquire) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_DIRECT_SOURCE").as_deref() == Ok("1"))
     }

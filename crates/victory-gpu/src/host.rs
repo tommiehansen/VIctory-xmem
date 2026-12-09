@@ -8666,6 +8666,11 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    #[cfg(test)]
+    pub(crate) fn dev2_724_timestamp_frequency(&self) -> u64 {
+        unsafe { self.queue.GetTimestampFrequency().expect("direct queue timestamp frequency") }
+    }
+
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
