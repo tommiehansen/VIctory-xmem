@@ -8767,7 +8767,7 @@ impl HwRtManager {
     /// ([`Ticket`]); the step arms it, and it is compacted at a card point
     /// after the list is done ([`interlude`]). With no slot (counted) it
     /// stays as built.
-    fn emit_blas_wave(&self, list: &HostList, wave: &mut Vec<ReadyBlas>, wave_scratch: u64, out: &mut BatchOut) {
+    fn emit_blas_wave(&self, list: &HostList, l: Option<&ID3D12GraphicsCommandList4>, wave: &mut Vec<ReadyBlas>, wave_scratch: u64, out: &mut BatchOut) {
         if wave.is_empty() {
             return;
         }
@@ -8779,7 +8779,7 @@ impl HwRtManager {
             wave.clear();
             return;
         };
-        let Some(l) = list4(list) else {
+        let Some(l) = l else {
             NOT_DONE.fetch_add(wave.len() as u64, Ordering::Relaxed);
             wave.clear();
             return;
@@ -8791,13 +8791,9 @@ impl HwRtManager {
             && (out.wave_size_storage.len().saturating_add(wave.len()) > 32
                 || wave.iter().any(|r| out.wave_size_storage.iter().any(|slot| slot.4 == r.dest_gpu_va)))
         {
-            Self::flush_wave_size_readbacks(&l, out);
+            Self::flush_wave_size_readbacks(l, out);
         }
         for r in wave.iter() {
-            list.hold(Box::new(r.dest_buf.clone()));
-            if let Some(ref src) = r.src_buf {
-                list.hold(Box::new(src.clone()));
-            }
             let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                 Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
                 Flags: r.flags,
@@ -8832,6 +8828,11 @@ impl HwRtManager {
         };
         let wave_start = sized.len();
         for r in wave.drain(..) {
+            // Transfer already retained ownership to the list; no extra COM or Arc clone.
+            list.hold(Box::new(r.dest_buf));
+            if let Some(src) = r.src_buf {
+                list.hold(Box::new(src));
+            }
             let i = if r.is_refit {
                 1
             } else if r.was_update_req {
@@ -8911,11 +8912,11 @@ impl HwRtManager {
             };
             out.events.push(Event::Set { va: r.dest_va, placed });
         }
-        Self::record_wave_postbuild_sizes::<true, true>(&l, &mut sized[wave_start..], batch_sizes, !batch_sizes);
+        Self::record_wave_postbuild_sizes::<true, true>(l, &mut sized[wave_start..], batch_sizes, !batch_sizes);
         if batch_sizes {
             out.wave_size_storage = sized;
             if out.wave_size_storage.len() >= 32 {
-                Self::flush_wave_size_readbacks(&l, out);
+                Self::flush_wave_size_readbacks(l, out);
             }
         }
     }
@@ -9283,7 +9284,8 @@ impl HwRtManager {
         };
         // Earlier skinning or compute writes to the inputs, and earlier
         // builds, done before this batch.
-        if let Some(l) = list4(list) {
+        let dxr = list4(list);
+        if let Some(l) = dxr.as_ref() {
             // SAFETY: an open list.
             unsafe { l.ResourceBarrier(&[uav_barrier()]) };
         }
@@ -9402,7 +9404,7 @@ impl HwRtManager {
                     || (w.source_gpu_va != 0 && w.source_gpu_va == dest_gpu)
             });
             if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
-                self.emit_blas_wave(list, &mut wave, wave_scratch, out);
+                self.emit_blas_wave(list, dxr.as_ref(), &mut wave, wave_scratch, out);
                 wave_scratch = 0;
             }
             let scratch_off = wave_scratch;
@@ -9428,9 +9430,9 @@ impl HwRtManager {
                 inputs: pb.inputs.filter(|_| base_flags & FLAG_ALLOW_UPDATE != 0),
             });
         }
-        self.emit_blas_wave(list, &mut wave, wave_scratch, out);
-        if !out.wave_size_storage.is_empty() && let Some(l) = list4(list) {
-            Self::flush_wave_size_readbacks(&l, out);
+        self.emit_blas_wave(list, dxr.as_ref(), &mut wave, wave_scratch, out);
+        if !out.wave_size_storage.is_empty() && let Some(l) = dxr.as_ref() {
+            Self::flush_wave_size_readbacks(l, out);
         }
         debug_assert!(out.wave_size_storage.is_empty());
     }
