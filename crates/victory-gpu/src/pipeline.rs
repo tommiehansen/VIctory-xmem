@@ -678,7 +678,7 @@ pub(crate) fn sample_coverage_pipeline<'a>(this: This) -> Option<&'a host::HostP
         n.made.get()?.1.as_ref().ok()?
     } else { &p.host };
     make::ready_nonblocking(p.coverage_pipeline.get_or_init(|| {
-        make::Pending::coverage_of(base).map(Arc::new)
+        make::shared_coverage(base)
     }).as_ref()?)
 }
 
@@ -696,7 +696,7 @@ pub(crate) fn static_sample_pipeline<'a>(this: This, mask: u32) -> Option<&'a ho
     };
     let slot = &p.sample_masks.get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())))[mask as usize];
     if slot.get().is_none() {
-        let candidate = Arc::new(make::Pending::static_mask_of(base, mask)?);
+        let candidate = make::shared_static_mask(base, mask)?;
         let _ = slot.set(candidate);
     }
     make::ready_nonblocking(slot.get()?)

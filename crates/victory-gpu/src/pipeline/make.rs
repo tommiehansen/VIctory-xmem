@@ -558,6 +558,54 @@ pub(crate) fn shared_quad(base: &Arc<Pending>) -> Arc<Pending> {
     entry
 }
 
+/// Share only live sample variants. The local pipeline's OnceLock remains the owner;
+/// the registry must not retain PSOs or their source pipelines after their last use.
+fn shared_sample(candidate: Pending) -> Arc<Pending> {
+    use std::sync::Weak;
+    #[derive(Default)]
+    struct Variants {
+        entries: BTreeMap<String, Weak<Pending>>,
+        inserted: usize,
+    }
+    static VARIANTS: Mutex<Option<Variants>> = Mutex::new(None);
+    let mut held = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
+    let variants = held.get_or_insert_with(Variants::default);
+    if let Some(prior) = variants.entries.get(&candidate.key).and_then(Weak::upgrade) {
+        let a = prior.base.as_ref().expect("sample variant base");
+        let b = candidate.base.as_ref().expect("sample variant base");
+        let same_shaders = a.shaders.len() == b.shaders.len()
+            && a.shaders.iter().zip(&b.shaders).all(|(x, y)| Arc::ptr_eq(x, y));
+        let same_state = Arc::ptr_eq(a, b) || match (&a.graphics, &b.graphics) {
+            (Some(x), Some(y)) => x.describe() == y.describe()
+                && x.rasterizer.DepthBiasClamp.to_bits() == y.rasterizer.DepthBiasClamp.to_bits()
+                && x.rasterizer.SlopeScaledDepthBias.to_bits() == y.rasterizer.SlopeScaledDepthBias.to_bits(),
+            _ => false,
+        };
+        if prior.static_mask == candidate.static_mask && prior.coverage == candidate.coverage
+            && same_shaders && same_state {
+            return prior;
+        }
+        // A short cache-key collision must not alias live pipeline state.
+        return Arc::new(candidate);
+    }
+    let pending = Arc::new(candidate);
+    variants.entries.insert(pending.key.clone(), Arc::downgrade(&pending));
+    variants.inserted += 1;
+    if variants.inserted == 256 {
+        variants.entries.retain(|_, entry| entry.strong_count() != 0);
+        variants.inserted = 0;
+    }
+    pending
+}
+
+pub(super) fn shared_static_mask(base: &Arc<Pending>, mask: u32) -> Option<Arc<Pending>> {
+    Pending::static_mask_of(base, mask).map(shared_sample)
+}
+
+pub(super) fn shared_coverage(base: &Arc<Pending>) -> Option<Arc<Pending>> {
+    Pending::coverage_of(base).map(shared_sample)
+}
+
 /// Like [`ready`], without blocking the calling thread: queues `p` on a worker
 /// and returns `None` until compiled, so optional quad-mask variants fall back
 /// to the base pipeline with zero frame hitch on first use.
