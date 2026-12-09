@@ -4436,7 +4436,7 @@ fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
 
     #[test]
     fn replay() {
-        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        let was = lower::THREAD_MAX_WAVE.replace(Some(32));
         // Reuse the two actual wave64 regression fixtures, differing only in branch kind.
         let fixtures = [program(0xBF85_0000), program(0xBF88_0000)];
         let mut exercised = 0;
@@ -4466,7 +4466,7 @@ fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
             }
         }
         ir::dev2_skip_mode(false);
-        lower::TEST_HOST_WAVE.set(was);
+        lower::THREAD_MAX_WAVE.set(was);
         println!("DEV2_FULL_ACTIVATION calls={exercised}");
     }
 }
