@@ -32,3 +32,6 @@ Latest observed upstream main77f4035c9c88732f59b1b4155935d2ff9ba06691; recheck e
 
 ## S6 production decision (2026-12-09)
 - Fork #17 REJECTED and closed: physical exact256/256; 256 paired timing samples, paired median throughput +0.79%, +2.44%, +0.98%, +1.58%; savings10–80ns, AA max4.65%. Wall regressed in all four workloads (+2.3–5.7%); one p99 regression. RX9060 XT/RADV Mesa26.3.1, Ryzen7500F, 32GB DDR5-6400. No upstream or unchanged retry. S4 timing remains.
+
+## Profiler Batch38 — new GPU-first candidate
+Read [DEV2-BATCH38-PROFILER.md](DEV2-BATCH38-PROFILER.md). Full-state physical diagnostic +105.17%, up to1.114ms saved, 1024/1024 exact, no median regression >3%. Distinct from #542; actual decoded source eligibility and one consolidated production qualification required, no PR from surrogate. Continue existing release work; coordinate ownership first.
