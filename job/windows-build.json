@@ -7,8 +7,8 @@
     "crates/victory-gpu/src/host.rs": "f2677cbec61c95538ac644e14c18b5f2583624b7"
   },
   "inputs": {
-    "job/fixture.rs": "ebc8f9d6e16d2846e7dd687191b32555f910c63f",
+    "job/fixture.rs": "6ca7cfb44ce20f7f865f60a9905fbc8d2296dc51",
     "job/gpu-timestamps.py": "a73c9f56d9955b703715eecb361fe1be78362352",
-    "job/windows.ps1": "570bcbf47aefd125f8712dde662f3c37966f7c46"
+    "job/windows.ps1": "009a420b45bfcabaa6c7ac2235a831087dc91c0a"
   }
 }

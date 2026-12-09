@@ -60,7 +60,7 @@
                     Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                     Anonymous:D3D12_TEXTURE_COPY_LOCATION_0 {SubresourceIndex:slice},
                 };
-                let (upload,data)=host.upload_buffer(total).expect("array upload");
+                let (upload,data)=host.upload_buffer(total as u64).expect("array upload");
                 unsafe {
                     if bytes==2 {data.write_bytes(if old==0.0 {0} else {255},total);}
                     else {std::slice::from_raw_parts_mut(data.cast::<u32>(),total/4).fill(old.to_bits());}
@@ -78,7 +78,7 @@
                 let list=host.new_list().expect("clear list");
                 let prior=if earlier_read {
                     assert!(list.twin_use(depth,false,false));
-                    let rb=host.read_back_buffer(total).expect("prior read");
+                    let rb=host.read_back_buffer(total as u64).expect("prior read");
                     list.settle(&copy,0x800);
                     for s in 0..u32::from(slices) {unsafe {list.list.CopyTextureRegion(&placed(&rb,s),0,0,0,&sub(texture,s),None);}}
                     Some(rb)
@@ -135,7 +135,7 @@
                 let next=host.new_list().expect("next-list consumer");
                 assert!(next.twin_use(depth,true,false));
                 next.settle(&twin.colour,0x800);
-                let rb=host.read_back_buffer(total).expect("array readback");
+                let rb=host.read_back_buffer(total as u64).expect("array readback");
                 for s in 0..u32::from(slices) {unsafe {next.list.CopyTextureRegion(&placed(&rb,s),0,0,0,&sub(&twin.colour.texture,s),None);}}
                 next.close();
                 host.execute(&[&next]);

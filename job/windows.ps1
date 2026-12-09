@@ -27,7 +27,10 @@ candidate=sys.argv[3]=='candidate'
 fixture=pathlib.Path(sys.argv[2]).read_text(encoding='utf-8').replace('ARM_FLAG','true' if candidate else 'false')
 p.write_text(s.replace(a,fixture+a),encoding='utf-8')
 PY
-  (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/$arm.build.json")
+  status=0
+  (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/$arm.build.json") || status=$?
+  python -c 'import json,sys; [print(x.get("message",{}).get("rendered") or "") for l in open(sys.argv[1],encoding="utf-8") if (x:=json.loads(l)).get("reason")=="compiler-message"]' "$out/$arm.build.json"
+  test "$status" -eq 0
   exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="victory_gpu"]; assert len(xs)==1,xs; print(xs[0])' "$out/$arm.build.json")"
   cp "$exe" "$out/$arm.exe"
   "$out/$arm.exe" dev838_array_clear --nocapture --test-threads=1 | tee "$out/$arm.warp.log"
