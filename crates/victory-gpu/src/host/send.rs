@@ -590,3 +590,6 @@ mod tests {
         assert_eq!(sizes(&kept.things), [64]);
     }
 }
+
+// Explicit exclusive native resource path; no automatic title admission.
+pub(super) mod native_event;
