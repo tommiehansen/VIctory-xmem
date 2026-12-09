@@ -3918,6 +3918,13 @@ struct BatchOut {
     wave_size_storage: Vec<(ID3D12Resource, ID3D12Resource, u64, u64, u64)>,
 }
 
+static INLINE_SINGLETON_POSTBUILD: AtomicU64 = AtomicU64::new(0);
+
+fn inline_singleton_postbuild_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_INLINE_POSTBUILD").is_some_and(|v| v == "1"))
+}
+
 fn batch_wave_sizes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_WAVE_SIZES").is_some_and(|v| v == "1"))
@@ -8774,6 +8781,24 @@ impl HwRtManager {
         {
             Self::flush_wave_size_readbacks(&l, out);
         }
+        // A singleton cannot lose wave-level build batching. Ask for its
+        // compacted size as a build output, not a second DXR command.
+        // Leave the upstream batched-size path and multi-build waves untouched.
+        let mut inline_slot = if !batch_sizes
+            && let [r] = wave.as_slice()
+            && r.self_compact
+            && inline_singleton_postbuild_on()
+        {
+            Some(self.size_slot())
+        } else {
+            None
+        };
+        let postbuild = inline_slot.as_ref().and_then(|slot| slot.as_ref()).map(|slot| {
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: slot.3,
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            }
+        });
         for r in wave.iter() {
             list.hold(Box::new(r.dest_buf.clone()));
             if let Some(ref src) = r.src_buf {
@@ -8796,7 +8821,7 @@ impl HwRtManager {
                         SourceAccelerationStructureData: r.source_gpu_va,
                         ScratchAccelerationStructureData: scratch_base + r.scratch_off,
                     },
-                    None,
+                    postbuild.as_ref().map(std::slice::from_ref),
                 );
             }
         }
@@ -8833,7 +8858,9 @@ impl HwRtManager {
             // the barrier that ends its build (none: it stays as built,
             // counted).
             let ticket = if r.self_compact {
-                let slot = self.size_slot();
+                // The inline attempt owns exactly one slot, including a failed
+                // allocation. Preserve the existing failure accounting.
+                let slot = inline_slot.take().unwrap_or_else(|| self.size_slot());
                 if slot.is_none() {
                     COMPACT[16].fetch_add(1, Ordering::Relaxed);
                 }
@@ -8847,7 +8874,7 @@ impl HwRtManager {
                         list.keep(&readback);
                     }
                     // Default path: preserve each original query.
-                    if !batch_sizes {
+                    if !batch_sizes && postbuild.is_none() {
                         // SAFETY: the build ended by the barrier; the structure
                         // and the UAV size page are live and kept on the list.
                         unsafe {
@@ -8859,6 +8886,9 @@ impl HwRtManager {
                                 &[r.dest_gpu_va],
                             );
                         }
+                    }
+                    if postbuild.is_some() {
+                        INLINE_SINGLETON_POSTBUILD.fetch_add(1, Ordering::Relaxed);
                     }
                     sized.push((buffer, readback, off, at, r.dest_gpu_va));
                     let ticket = Arc::new(Ticket {
