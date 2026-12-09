@@ -11941,6 +11941,7 @@ fn dr15_precision_replay_exact(){
     let mode=std::env::var("DR15_REPLAY_MODE").unwrap();
     assert!(mode=="baseline" || mode=="semantic");
     let enabled=mode=="semantic";
+    let inline_expected=enabled && std::env::var("VICTORY_SGM_INLINE_CLOCK").as_deref()!=Ok("0");
     assert_eq!(std::env::var("VICTORY_SGM_RUN_STAGING").as_deref(),Ok(if enabled{"1"}else{"0"}));
     let host=host().expect("WARP device");
     let n=1<<20usize;
@@ -12001,7 +12002,7 @@ fn dr15_precision_replay_exact(){
         host.execute(&[&list]);
         let wall_ns=begin.elapsed().as_nanos() as u64;
         let [clock_started,clock_done]=DR15_INLINE_CLOCK.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
-        if enabled && std::env::var("VICTORY_SGM_INLINE_CLOCK").as_deref()!=Ok("0") {assert!(clock_started>=1);assert_eq!(clock_started,clock_done,"inline clock completion frame={frame}");}
+        if inline_expected {assert!(clock_started>=1);assert_eq!(clock_started,clock_done,"inline clock completion frame={frame}");}
         else {assert_eq!((clock_started,clock_done),(0,0));}
         let prep_us=SUBMISSION_US[0].swap(0,Ordering::Relaxed);
         let gpu_interval_us=SUBMISSION_US[1].swap(0,Ordering::Relaxed);
