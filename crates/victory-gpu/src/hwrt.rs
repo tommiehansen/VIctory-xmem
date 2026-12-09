@@ -1128,6 +1128,27 @@ void clamp_ib(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
     g_dst.Store3(t * 12, tri);
 }
 
+// A thread owns two triangles (three dwords), including the padded odd tail.
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void clamp_ib16(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    uint t = ((gid.y * row + gid.x) * 64 + gi) * 2;
+    if (t >= count) { return; }
+    uint i = t * 3;
+    uint3 a = uint3(index_at(i), index_at(i + 1), index_at(i + 2));
+    uint bad = 0;
+    if (any(a >= limit)) { a = uint3(0, 0, 0); bad = 1; }
+    uint at = t * 6;
+    if (t + 1 < count) {
+        uint3 b = uint3(index_at(i + 3), index_at(i + 4), index_at(i + 5));
+        if (any(b >= limit)) { b = uint3(0, 0, 0); bad += 1; }
+        g_dst.Store3(at, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+    } else {
+        g_dst.Store2(at, uint2(a.x | (a.y << 16), a.z));
+    }
+    if (bad != 0) { uint was; g_counts.InterlockedAdd(0, bad, was); }
+}
+
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void copy_vb(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
@@ -5941,6 +5962,7 @@ struct HwRtManager {
     /// `SANITIZE_HLSL`: its root signature, `clamp_ib`, `copy_vb`.
     sanitize_root: ID3D12RootSignature,
     clamp_ib_pso: ID3D12PipelineState,
+    clamp_ib16_pso: Option<ID3D12PipelineState>,
     copy_vb_pso: ID3D12PipelineState,
     /// Three NaN vertices (at 0) and a NaN box (at 64): what a null geometry
     /// of the title's (or one that cannot be given, a bug) is built as in
@@ -7035,6 +7057,10 @@ impl HwRtManager {
         let sanitize_root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &clamp_code)? };
         let clamp_ib_pso = root_pipeline(device, &clamp_code, &sanitize_root)?;
         let copy_vb_pso = root_pipeline(device, &copy_code, &sanitize_root)?;
+        let clamp_ib16_pso = if std::env::var_os("VICTORY_HW_RT_PACKED_INDEX").is_some_and(|v| v == "1") {
+            crate::host::compile(SANITIZE_HLSL, s!("clamp_ib16"), s!("cs_5_1"))
+                .and_then(|code| root_pipeline(device, &code, &sanitize_root)).ok()
+        } else { None };
         let empty_geometry =
             create_cpu_buffer(device, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ)?;
         // SAFETY: an upload buffer of 256 bytes, filled once.
@@ -7130,6 +7156,7 @@ impl HwRtManager {
             marks,
             sanitize_root,
             clamp_ib_pso,
+            clamp_ib16_pso,
             copy_vb_pso,
             empty_geometry,
             leases: Mutex::new(LeasePool::aging(demote_on())),
@@ -7403,7 +7430,7 @@ impl HwRtManager {
     #[allow(clippy::too_many_arguments)]
     fn sanitize(&self, list: &HostList, pso: &ID3D12PipelineState, src: u64, dst: u64, count: u32, limit: u32, mode: u32) {
         let Some(l) = list4(list) else { return };
-        let [x, y] = groups_of(count);
+        let [x, y] = groups_of(if mode == 4 { count.div_ceil(2) } else { count });
         let params: [u32; 5] = [count, limit, (src & 15) as u32, mode, x];
         let counts = {
             let pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -7532,8 +7559,9 @@ impl HwRtManager {
                         {
                             return lost();
                         }
-                        // (`clamp_ib`'s 32-bit copy.)
-                        (DXGI_FORMAT_R32_UINT, (index_count / 3) * 3, vertex_count)
+                        // Match the index format selected during preparation.
+                        let packed = ifmt == DXGI_FORMAT_R16_UINT && index_count / 3 >= 1024 && self.clamp_ib16_pso.is_some();
+                        (if packed { DXGI_FORMAT_R16_UINT } else { DXGI_FORMAT_R32_UINT }, (index_count / 3) * 3, vertex_count)
                     } else {
                         let vc = (vertex_count / 3) * 3;
                         if vc < 3 {
@@ -9860,13 +9888,18 @@ impl HwRtManager {
                 // view not widened, or the buffer written since it was read
                 // here) is made `0,0,0` there: a loss, counted on the card.
                 let tris = icount / 3;
-                let dst = self.work(list, work, u64::from(tris) * 12).ok_or("indices: no build memory")?;
+                let packed = if isize == 2 && tris >= 1024 { self.clamp_ib16_pso.as_ref() } else { None };
+                let (pso, mode, bytes, format) = match packed {
+                    Some(pso) => (pso, 4, (u64::from(tris) * 6).next_multiple_of(4), DXGI_FORMAT_R16_UINT),
+                    None => (&self.clamp_ib_pso, u32::from(isize == 4), u64::from(tris) * 12, DXGI_FORMAT_R32_UINT),
+                };
+                let dst = self.work(list, work, bytes).ok_or("indices: no build memory")?;
                 #[cfg(feature = "diagnostics")]
-                list.note_op(|| format!("hardware RT: index copy, {tris} triangles, {given_vc} vertices"));
-                self.sanitize(list, &self.clamp_ib_pso, host_ib, dst, tris, given_vc, u32::from(isize == 4));
+                list.note_op(|| format!("hardware RT: index copy, {tris} triangles, {given_vc} vertices, packed={}", packed.is_some()));
+                self.sanitize(list, pso, host_ib, dst, tris, given_vc, mode);
                 *bound = true;
                 SANITY[0].fetch_add(1, Ordering::Relaxed);
-                (dst, icount, DXGI_FORMAT_R32_UINT, given_vc)
+                (dst, icount, format, given_vc)
             }
             Indices::Unindexed(vc) => (0, 0, DXGI_FORMAT_UNKNOWN, vc),
         };
@@ -13705,6 +13738,11 @@ mod tests {
         assert!(!book.tlas_step(TLAS_A + 0x800, 5_000, 1));
         assert!(book.tlas_step(TLAS_B, 5_000, 1));
         assert_eq!(book.tlas.len(), NAMED_TLAS);
+    }
+
+    #[test]
+    fn packed_index_sanitizer_compiles() {
+        assert!(!crate::host::compile(SANITIZE_HLSL, s!("clamp_ib16"), s!("cs_5_1")).unwrap().is_empty());
     }
 
     /// The remap's second form is the same source with the marks added:
