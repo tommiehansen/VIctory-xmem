@@ -1,0 +1,102 @@
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -2304,1 +2304,7 @@
+-fn is_direct_tsharp(props: (u32, u32)) -> bool {
++#[cfg(test)]
++thread_local! {
++    static DEV2_ABI_FIXED_TSHARP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++    static DEV2_ABI_DYNAMIC_TSHARP: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
++}
++
++fn is_direct_tsharp(props: (u32, u32)) -> bool {
+@@ -13118,1 +13124,3 @@
+-    fn fixed_tsharp_handle(&mut self, base: V, k: u32, props: (u32, u32)) -> Result<V, Why> {
++    fn fixed_tsharp_handle(&mut self, base: V, k: u32, props: (u32, u32)) -> Result<V, Why> {
++        #[cfg(test)]
++        DEV2_ABI_FIXED_TSHARP.set(DEV2_ABI_FIXED_TSHARP.get() + 1);
+@@ -13661,1 +13669,3 @@
+-            _ if super::shader::records_tsharp() && is_direct_tsharp(props) => {
++            _ if super::shader::records_tsharp() && is_direct_tsharp(props) => {
++                #[cfg(test)]
++                if !fixed { DEV2_ABI_DYNAMIC_TSHARP.set(DEV2_ABI_DYNAMIC_TSHARP.get() + 1); }
+@@ -22453,1 +22463,78 @@
+-    /// Even with `records_copy()` enabled, `record_slot` and `record_carried`
++    // port the two historical decoded input patterns, not the obsolete native ABI.
++    #[test]
++    fn dev2_current_abi_pair_and_dynamic_screen() {
++        use super::super::shader::{
++            CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_COPY_HERE, RECORDS_HERE,
++            RECORDS_RESERVED, RECORDS_TSHARP_HERE, RECORDS_VSHARP_HERE,
++        };
++        let pair = [
++            0xBE820300, 0xBE830380,
++            0xF4100201, 0xFA000000,
++            0xF4080601, 0xFA000040,
++            0xBF8CC07F, 0x7E000280, 0x7E020280,
++            0xF0000108, 0x00020200,
++            0xF0000108, 0x00040300,
++            0xBF8C3F70, 0xE0700000, 0x80060200,
++            0xE0700004, 0x80060300, S_ENDPGM,
++        ];
++        let dynamic = [
++            0xBE820300, 0xBE830380, 0xBE840301, 0xBE850380,
++            0x8F06_8506, 0xF40C0201, 0x0C000000,
++            0xF4080602, 0xFA000000,
++            0xBF8CC07F, 0x7E000280, 0x7E020280,
++            0xF0000108, 0x00020200, 0xBF8C3F70,
++            0xE0700000, 0x80060200, S_ENDPGM,
++        ];
++        for (name, words) in [("pair", pair.as_slice()), ("dynamic", dynamic.as_slice())] {
++            let (mut layout, mut used) = texture_and_uav_tables();
++            if name == "dynamic" {
++                layout = vec![root(RootType::Table, 0, 0), root(RootType::Table, 1, 1),
++                    root(RootType::Constants, 6, 2)];
++                used.retain(|u| u.kind != ResourceType::Sampler);
++                if let Some(uav) = used.iter_mut().find(|u| u.kind == ResourceType::Uav) {
++                    uav.slot = 1;
++                    uav.user_data = 1;
++                    uav.table_offset_dwords = 0;
++                }
++            }
++            let mut second = used[0];
++            second.table_offset_dwords = 8;
++            used.push(second);
++            for direct in [false, true] {
++                RECORDS_HERE.set(Some((1 << 21) - 1 - RECORDS_RESERVED));
++                CARRY_PLACES_HERE.set(Some(1));
++                CARRY_RANGES_HERE.set(Some(true));
++                RECORDS_COPY_HERE.set(Some(true));
++                RECORDS_VSHARP_HERE.set(Some(true));
++                RECORDS_TSHARP_HERE.set(Some(direct));
++                DEV2_ABI_FIXED_TSHARP.set(0);
++                DEV2_ABI_DYNAMIC_TSHARP.set(0);
++                let result = lower_wave(words, layout.clone(), used.clone(), false);
++                RECORDS_TSHARP_HERE.set(None);
++                RECORDS_VSHARP_HERE.set(None);
++                RECORDS_COPY_HERE.set(None);
++                CARRY_RANGES_HERE.set(None);
++                CARRY_PLACES_HERE.set(None);
++                RECORDS_HERE.set(None);
++                let fixed = DEV2_ABI_FIXED_TSHARP.get();
++                let dynamic = DEV2_ABI_DYNAMIC_TSHARP.get();
++                match result {
++                    Ok(mut lowered) => {
++                        #[cfg(windows)]
++                        {
++                            let mut validator = super::super::validator::Validator::load(
++                                super::super::validator::Validator::default_path().as_deref()).expect("DXIL validator");
++                            validator.validate(&mut lowered.dxil).expect("current ABI DXIL validation");
++                        }
++                        if !direct { assert_eq!((fixed, dynamic), (0, 0)); }
++                        println!("DEV2_ABI_SCREEN name={name} direct={direct} fixed={fixed} dynamic={dynamic} bytes={} ranges={:?} places={:?}",
++                            lowered.dxil.len(), lowered.record_ranges, lowered.record_places);
++                    }
++                    Err(err) => println!("DEV2_ABI_REFUSED name={name} direct={direct} reason={err:?}"),
++                }
++            }
++        }
++        println!("DEV2_ABI_SCREEN_COMPLETE cases=4");
++    }
++
++    /// Even with `records_copy()` enabled, `record_slot` and `record_carried`
