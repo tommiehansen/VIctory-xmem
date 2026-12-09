@@ -2057,6 +2057,40 @@ fn size_key(kind: u32, flags: u32, num_descs: u32, geometries: &[OwnedGeometry])
     key.into_boxed_slice()
 }
 
+// Borrow the short lookup key without allocating; keep the owned key for insertion and larger shapes.
+fn with_size_key<R>(
+    kind: u32, flags: u32, num_descs: u32, geometries: &[OwnedGeometry], lookup: impl FnOnce(&[u64]) -> R,
+) -> R {
+    let header = [u64::from(kind) << 32 | u64::from(flags & !0x20), u64::from(num_descs)];
+    match geometries {
+        [] => lookup(&header),
+        [g] => {
+            let mut words = [header[0], header[1], 0, 0, 0, 0];
+            let len = match *g {
+                OwnedGeometry::Triangles { flags, index_format, vertex_format, index_count, vertex_count, vertex_stride, .. } => {
+                    words[2] = 1 << 32 | u64::from(flags);
+                    words[3] = u64::from(index_format) << 32 | u64::from(vertex_format);
+                    words[4] = u64::from(index_count) << 32 | u64::from(vertex_count);
+                    words[5] = vertex_stride;
+                    6
+                }
+                OwnedGeometry::Aabbs { flags, count, stride, .. } => {
+                    words[2] = 2 << 32 | u64::from(flags);
+                    words[3] = count;
+                    words[4] = stride;
+                    5
+                }
+                OwnedGeometry::Null => {
+                    words[2] = 3 << 32;
+                    3
+                }
+            };
+            lookup(&words[..len])
+        }
+        _ => lookup(&size_key(kind, flags, num_descs, geometries)),
+    }
+}
+
 /// `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`, after
 /// the title's builder answered: `info`'s first word is the most bytes the
 /// structure of `inputs` takes, kept for the builds of the same shape.
@@ -7591,8 +7625,9 @@ impl HwRtManager {
                 count(5, 1);
                 continue;
             }
-            let key = size_key(u32::from(!b.is_tlas), b.flags, b.num_descs, &b.geometries);
-            let size = TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied());
+            let size = with_size_key(u32::from(!b.is_tlas), b.flags, b.num_descs, &b.geometries, |key| {
+                TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(key).copied())
+            });
             let Some(size) = size else {
                 count(3, 1);
                 continue;
@@ -7776,9 +7811,9 @@ impl HwRtManager {
                 let base_flags = blas_base_flags(flags, updatable);
                 let need = self.tap_size(&req, base_flags);
                 if !req.is_rehydrate {
-                    let key = size_key(1, req.flags, req.num_descs, &req.geometries);
-                    let known =
-                        TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied());
+                    let known = with_size_key(1, req.flags, req.num_descs, &req.geometries, |key| {
+                        TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(key).copied())
+                    });
                     if let Some(console) = known {
                         COST[8].fetch_add(1, Ordering::Relaxed);
                         COST[9].fetch_add(console, Ordering::Relaxed);
@@ -8401,8 +8436,9 @@ impl HwRtManager {
             builds
                 .iter()
                 .map(|b| {
-                    let key = size_key(u32::from(!b.is_tlas), b.flags, b.num_descs, &b.geometries);
-                    sizes.as_ref().filter(|_| !b.is_rehydrate).and_then(|m| m.get(&key).copied())
+                    with_size_key(u32::from(!b.is_tlas), b.flags, b.num_descs, &b.geometries, |key| {
+                        sizes.as_ref().filter(|_| !b.is_rehydrate).and_then(|m| m.get(key).copied())
+                    })
                 })
                 .collect()
         };
@@ -9562,8 +9598,9 @@ impl HwRtManager {
                 else {
                     return 0;
                 };
-                let key = size_key(1, b.flags, b.num_descs, &b.geometries);
-                TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied()).unwrap_or(0)
+                with_size_key(1, b.flags, b.num_descs, &b.geometries, |key| {
+                    TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(key).copied()).unwrap_or(0)
+                })
             };
             let writes: Vec<(u64, u64, u64, u64)> = events
                 .iter()
@@ -11871,6 +11908,18 @@ mod tests {
         assert_ne!(asked, size_key(0, 0x4, 2, &[]));
         let boxes = |count: u64| OwnedGeometry::Aabbs { flags: 0, count, start_address: 0x5000, stride: 24 };
         assert_ne!(size_key(1, 0, 1, &[boxes(4)]), size_key(1, 0, 1, &[boxes(5)]));
+        for geometries in [vec![], vec![OwnedGeometry::Null], vec![tri(300, 120, 0x9000)], vec![boxes(4)], vec![tri(300, 120, 0x1000), OwnedGeometry::Null, boxes(5)]] {
+            for kind in [0, 1] {
+                for flags in [0, 0x20, u32::MAX] {
+                    let n = geometries.len() as u32;
+                    let expected = size_key(kind, flags, n, &geometries);
+                    with_size_key(kind, flags, n, &geometries, |key| assert_eq!(key, expected.as_ref()));
+                    let mut map = HashMap::new();
+                    map.insert(expected, 17u64);
+                    assert_eq!(with_size_key(kind, flags, n, &geometries, |key| map.get(key).copied()), Some(17));
+                }
+            }
+        }
     }
 
     #[test]
