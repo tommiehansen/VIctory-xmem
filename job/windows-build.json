@@ -1,21 +1,10 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "141fdf56c3092953dd1537f573b1960f7fe6b77a",
-  "test_family": "838-full-array-same-binary-raw-timestamp-envelope-v2",
-  "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "f2677cbec61c95538ac644e14c18b5f2583624b7",
-    "crates/victory-gpu/src/resource.rs": "49a6257c15013f36d8c82080a0d5036fd059fd3c",
-    "crates/victory-gpu/src/host/stamps.rs": "81b378b23493e31bb6ec384f82373d7dc02ec3b3"
-  },
-  "inputs": {
-    "job/gpu-timestamps.py": "626136513350c882ce3141dbaf8aa73e2bf3284b",
-    "job/same-binary.json": "fc74d414d75a05aee795b510b4cbc48abd153e6f",
-    "job/inject-same-binary.py": "f994e8ea713457fd64a11d98dda8f0db794b5d89",
-    "job/windows.ps1": "c101be773a85f7eaba3827d899b504f3d955358a",
-    "job/verify-raw.py": "9214a3a50664add688087e1f123254de6159e449"
-  },
+  "baseline": "2f9ebc5de77c9499e0b852e67ba61fd866a7bd89",
+  "candidate": "9230254a5a833d10e7a88326f6e3f527301fb281",
+  "test_family": "fingerprint-scratch-preclear-diagnostic-v1",
   "diagnostic_only": true,
-  "expected_warp_records": 256,
-  "expected_prior_records": 64,
-  "raw_timestamp_schema": "ARRAY_SAME_GPU and ARRAY_SAME_RAW per exact sample; GPU tick sum <= enclosing CPU wall; separate original wall retained"
+  "expected_exact": 480,
+  "expected_timing_arms": 288,
+  "scope": "Windows safecopy synthetic host pages, no production or physical performance qualification"
 }
