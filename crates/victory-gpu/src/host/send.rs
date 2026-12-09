@@ -316,6 +316,26 @@ pub(super) fn give_back(memory: Memory) {
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+// Diagnostic-only observation. Original production counter and timer boundary remain unchanged.
+#[cfg(all(test, feature = "diagnostics"))]
+pub(super) static DR15_PACK: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+// Diagnostic activation proof for inline multi-run legacy scatter.
+#[cfg(all(test, feature = "diagnostics"))]
+pub(super) static DR15_BURST_PAIRS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(all(test, feature = "diagnostics"))]
+fn dr15_note_pack(began: crate::clock::Instant, encoded_runs: u64, encoded_bytes: u64) {
+    let elapsed = began.elapsed();
+    STATS[3].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+    DR15_PACK[0].fetch_add(1, Ordering::Relaxed);
+    DR15_PACK[1].fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+    DR15_PACK[2].fetch_add(encoded_runs, Ordering::Relaxed);
+    DR15_PACK[3].fetch_add(encoded_bytes, Ordering::Relaxed);
+}
+
 /// One copy's sends: ranges copied (offset in the copy, in the memory,
 /// bytes), and its pairs (where in the memory, how many).
 struct Copy {
@@ -413,7 +433,10 @@ pub(super) fn take(
         Ordering::Relaxed,
     );
     crate::shadow::copy_all(moves);
+    #[cfg(not(all(test, feature = "diagnostics")))]
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+    #[cfg(all(test, feature = "diagnostics"))]
+    dr15_note_pack(began, 0, 0);
     Some(Own { memory, copies })
 }
 
