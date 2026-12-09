@@ -91,6 +91,7 @@ pub(crate) mod lean_real;
 mod decoded_cache;
 use decoded_cache::DecodedCache;
 mod quant24_cpu;
+mod prebuild_cache;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
@@ -5931,6 +5932,7 @@ impl Drop for DecodedIb {
 struct HwRtManager {
     device: ID3D12Device,
     device5: ID3D12Device5,
+    prebuild_epoch: u64,
     /// [`REMAP_HLSL`]: its root signature and program; with `marks`, those
     /// of its second form (`MARKS`).
     remap_root: ID3D12RootSignature,
@@ -7125,6 +7127,7 @@ impl HwRtManager {
         Ok(HwRtManager {
             device: device.clone(),
             device5,
+            prebuild_epoch: prebuild_cache::next_epoch(),
             remap_root,
             remap_pso,
             marks,
@@ -7633,20 +7636,36 @@ impl HwRtManager {
     /// The bytes a full build of BLAS request `b` with `base_flags` needs at
     /// most ([`HwRtManager::tap_geometry`]).
     fn tap_size(&self, b: &OwnedBuild, base_flags: i32) -> u64 {
+        // Most small builds need no temporary descriptor allocation.
+        if let [g] = b.geometries.as_slice() {
+            let desc = self.tap_geometry(g, matches!(g, OwnedGeometry::Aabbs { .. }));
+            return self.blas_prebuild_info(base_flags, std::slice::from_ref(&desc)).ResultDataMaxSizeInBytes;
+        }
         let procedural = b.geometries.iter().any(|g| matches!(g, OwnedGeometry::Aabbs { .. }));
         let geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
             b.geometries.iter().map(|g| self.tap_geometry(g, procedural)).collect();
-        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(base_flags),
-            NumDescs: geoms.len() as u32,
-            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geoms.as_ptr() },
+        self.blas_prebuild_info(base_flags, &geoms).ResultDataMaxSizeInBytes
+    }
+
+    fn blas_prebuild_info(&self, flags: i32, geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+        let direct = || {
+            let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+                Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags),
+                NumDescs: geoms.len() as u32,
+                DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+                Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geoms.as_ptr() },
+            };
+            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+            // SAFETY: valid inputs and out pointer.
+            unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+            info
         };
-        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-        // SAFETY: valid inputs and out pointer.
-        unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-        info.ResultDataMaxSizeInBytes
+        if let [g] = geoms && prebuild_cache::enabled() {
+            prebuild_cache::query(self.prebuild_epoch, flags, g, direct)
+        } else {
+            direct()
+        }
     }
 
     /// The title's build requests with their host structures, fixed now, on
@@ -9307,21 +9326,7 @@ impl HwRtManager {
                 }
                 why.is_none()
             });
-            let prebuild = |flags: i32| {
-                let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
-                    Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
-                    Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags),
-                    NumDescs: host_geoms.len() as u32,
-                    DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-                    Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-                        pGeometryDescs: host_geoms.as_ptr(),
-                    },
-                };
-                let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-                // SAFETY: valid inputs and out pointer.
-                unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
-                info
-            };
+            let prebuild = |flags: i32| self.blas_prebuild_info(flags, &host_geoms);
 
             // (A refit's result is as large as a full build of its source's
             // flags at most.)
@@ -9458,7 +9463,7 @@ impl HwRtManager {
             let keeps = demote_on() && p.base_flags & FLAG_ALLOW_UPDATE != 0 && !b.is_rehydrate;
             let mut own = Work { own: (keeps && dest.content >= DEMOTE_MIN).then(Owned::default), ..Work::default() };
             // How each geometry was prepared ([`capture_of`]).
-            let mut how: Vec<Option<u8>> = Vec::with_capacity(b.geometries.len());
+            let mut how: Vec<Option<u8>> = if keeps { Vec::with_capacity(b.geometries.len()) } else { Vec::new() };
 
             // Every geometry keeps its place (`GeometryIndex`).
             for g in &b.geometries {
@@ -9468,7 +9473,7 @@ impl HwRtManager {
                         let work = if own.own.is_some() { &mut own } else { &mut work };
                         match self.prepare_triangles(list, bound, b, g, &mut stage, work, was_update_req) {
                             Ok((desc, staged)) => {
-                                how.push(Some(staged));
+                                if keeps { how.push(Some(staged)); }
                                 for (bit, kind) in [(1u8, 1u8), (2, 2), (4, 3)] {
                                     if staged & bit != 0 {
                                         patches.push((gi, kind));
@@ -9480,14 +9485,14 @@ impl HwRtManager {
                                 topology.push(if indexed { index_buffer } else { 0 });
                             }
                             Err(why) => {
-                                how.push(Some(0));
+                                if keeps { how.push(Some(0)); }
                                 host_geoms.push(self.geometry_lost(b, true, gflags, why));
                                 topology.push(0);
                             }
                         }
                     }
                     OwnedGeometry::Aabbs { flags: gflags, count, start_address, stride } => {
-                        how.push(None);
+                        if keeps { how.push(None); }
                         let desc = match self.prepare_aabbs(list, gflags, count, start_address, stride) {
                             Ok(desc) => desc,
                             Err(why) => self.geometry_lost(b, false, gflags, why),
@@ -9498,7 +9503,7 @@ impl HwRtManager {
                     OwnedGeometry::Null => {
                         // The title's own null: nothing there to hit.
                         SANITY[7].fetch_add(1, Ordering::Relaxed);
-                        how.push(Some(0));
+                        if keeps { how.push(Some(0)); }
                         host_geoms.push(self.empty_geometry(!procedural, 0));
                         topology.push(0);
                     }
@@ -9554,25 +9559,26 @@ impl HwRtManager {
             // (With the most bytes the title's builder said each build
             // needs, where it was asked: a header saying more is not
             // believed.)
-            let most = |va: u64| -> u64 {
-                if !reuse_on() {
-                    return 0;
-                }
-                let Some(b) = builds.iter().map(|p| &p.req).find(|b| b.dest_va == va && !b.is_tlas && !b.is_rehydrate)
-                else {
-                    return 0;
+            let heads = if reuse_on() {
+                let most = |va: u64| -> u64 {
+                    let Some(b) = builds.iter().map(|p| &p.req).find(|b| b.dest_va == va && !b.is_tlas && !b.is_rehydrate)
+                    else {
+                        return 0;
+                    };
+                    let key = size_key(1, b.flags, b.num_descs, &b.geometries);
+                    TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied()).unwrap_or(0)
                 };
-                let key = size_key(1, b.flags, b.num_descs, &b.geometries);
-                TITLE_SIZES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key).copied()).unwrap_or(0)
+                let writes: Vec<(u64, u64, u64, u64)> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::Set { va, placed } if placed.blas => Some((*va, placed.serial, 0, most(*va))),
+                        _ => None,
+                    })
+                    .collect();
+                self.head_tickets(list, &writes)
+            } else {
+                Vec::new()
             };
-            let writes: Vec<(u64, u64, u64, u64)> = events
-                .iter()
-                .filter_map(|e| match e {
-                    Event::Set { va, placed } if placed.blas => Some((*va, placed.serial, 0, most(*va))),
-                    _ => None,
-                })
-                .collect();
-            let heads = self.head_tickets(list, &writes);
             list.defer_host(move || {
                 if let Some(mgr) = manager() {
                     mgr.apply_events(seq, &events, &tickets);
