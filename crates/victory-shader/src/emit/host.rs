@@ -1187,6 +1187,26 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_impl(root, pso, d, false).map(|(out, _)| out)
+    }
+
+    pub(super) fn dispatch_timed(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+    ) -> Result<(Vec<Vec<u32>>, (u64, u64, u64, u128)), String> {
+        let (out, stamps) = self.dispatch_impl(root, pso, d, true)?;
+        Ok((out, stamps.ok_or("missing timestamps")?))
+    }
+
+    fn dispatch_impl(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        timed: bool,
+    ) -> Result<(Vec<Vec<u32>>, Option<(u64, u64, u64, u128)>), String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
@@ -1586,8 +1606,29 @@ impl Host {
                     }
                 }
             }
+            let timing = if timed {
+                let mut heap: Option<ID3D12QueryHeap> = None;
+                dev.CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 2,
+                        NodeMask: 0,
+                    },
+                    &mut heap,
+                ).map_err(err)?;
+                let heap = heap.ok_or("no timestamp heap")?;
+                let readback = make(D3D12_HEAP_TYPE_READBACK,
+                    &buffer(16, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let frequency = queue.GetTimestampFrequency().map_err(err)?;
+                if frequency == 0 { return Err("zero timestamp frequency".into()); }
+                list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                Some((heap, readback, frequency))
+            } else { None };
             let [x, y, z] = d.groups;
             list.Dispatch(x, y, z);
+            if let Some((heap, _, _)) = &timing {
+                list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            }
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1607,9 +1648,13 @@ impl Host {
                     None => list.CopyBufferRegion(rb, 0, r, 0, u64::from(*n) * 4),
                 }
             }
+            if let Some((heap, readback, _)) = &timing {
+                list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback, 0);
+            }
             list.Close().map_err(err)?;
-            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            let wall_start = std::time::Instant::now();
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             queue.Signal(&fence, 1).map_err(err)?;
             while fence.GetCompletedValue() < 1 {
                 if let Err(e) = dev.GetDeviceRemovedReason() {
@@ -1617,6 +1662,20 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            let wall_ns = wall_start.elapsed().as_nanos();
+            let stamps = if let Some((_, rb, frequency)) = &timing {
+                let mut p = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut p)).map_err(err)?;
+                let begin = *p.cast::<u64>();
+                let end = *p.cast::<u64>().add(1);
+                rb.Unmap(0, None);
+                if begin == 0 || end <= begin
+                    || u128::from(end - begin) * 1_000_000_000 > wall_ns * u128::from(*frequency)
+                {
+                    return Err(format!("invalid GPU interval {begin} {end} {frequency} {wall_ns}"));
+                }
+                Some((begin, end, *frequency, wall_ns))
+            } else { None };
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
@@ -1641,7 +1700,7 @@ impl Host {
                 out.push(words);
             }
             drop(keep);
-            Ok(out)
+            Ok((out, stamps))
         }
     }
 }

@@ -2259,3 +2259,93 @@ fn dev2_s6_closed_lds_exact() {
     assert_eq!(cases, variants * 16);
     println!("DEV2_S6_CLOSED_LDS_EXACT variants={variants} dispatches={cases} words={words} max_wave={max_wave}");
 }
+
+
+// Actual decoded guest LDS append/consume, with disjoint output for each workgroup.
+#[test]
+#[ignore = "physical paired shader timing"]
+fn dev2_s6_closed_lds_timing() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("native D3D12 device");
+    let (max_wave, _) = host.translation_caps().expect("wave caps");
+    assert!(max_wave >= 64 && host.runs_wave32());
+    for (width, groups) in [(32u32, 1024u32), (64, 4096)] {
+        let wave64 = width == 64;
+        let save = if wave64 { 0xBE8C_246A } else { 0xBE8C_3C6A };
+        let restore = if wave64 { 0xBEFE_040C } else { 0xBEFE_030C };
+        for (sparse, op) in [(false, 0x3D), (true, 0x3E)] {
+            let mut body = vec![
+                vop1(1, 9, k(0)),
+                vop1(1, 2, 0),
+                vopc(0xC2, k(0), 0),
+                save,
+            ];
+            body.extend(ds(DS_WRITE_B32, 0, 9, 2));
+            body.extend([restore, 0xBF8C_0000, 0xBF8A_0000]);
+            body.extend([vop1(1, 3, LIT), 0xABCD_1234]);
+            if sparse {
+                body.extend([vop2(0x1B, 4, k(1), 0), vopc(0xC2, 1, 4)]);
+            } else {
+                body.push(vopc(0xC1, 1, 0));
+            }
+            body.push(save);
+            body.extend(ds(op, 3, 9, 0));
+            body.extend([restore, 0xBF8C_0000, 0xBF8A_0000]);
+            body.extend(ds(DS_READ_B32, 5, 9, 0));
+            // s7 holds groupId.x. Assign a disjoint 16-byte record per lane.
+            body.extend([vop1(1, 14, 7), vop2(0x1A, 14, k(if wave64 { 10 } else { 9 }), 14),
+                vop2(0x1A, 15, k(4), 0), vop2(0x25, 15, v(14), 15)]);
+            for (i, reg) in [3, 5, 0, 14].into_iter().enumerate() {
+                body.extend([0xE070_1000 | 4 * i as u32, 0x8002_0000 | reg << 8 | 15]);
+            }
+            let mut native = native_of(&body, wave64, width);
+            if let StageIo::Cs(cs) = &mut native.io { cs.rsrc2 |= (1 << 15) | (1 << 7); }
+            // Preserve the launch group ID before native_of clears s5.
+            native.code.splice(0..0, sop1(3, 7, 5).to_le_bytes());
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("decode");
+            lower::DEV2_LDS_APPEND_BASELINE.set(true);
+            let baseline = lowered_sized(&native, &p, &HashSet::new(), max_wave, false).expect("baseline lower").1;
+            lower::DEV2_LDS_APPEND_BASELINE.set(false);
+            lower::DEV2_LDS_APPEND_HITS.set(0);
+            let candidate = lowered_sized(&native, &p, &HashSet::new(), max_wave, false).expect("candidate lower").1;
+            assert!(lower::DEV2_LDS_APPEND_HITS.get() > 0);
+            assert_ne!(baseline.dxil, candidate.dxil);
+            let passes = [baseline, candidate].map(|shader| {
+                let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+                (shader, root, pso)
+            });
+            let initial = u32::MAX - 4;
+            let delta = 7u32;
+            let cutoff = if sparse { 1 } else { width / 2 };
+            let active = (0..width).filter(|lane| if sparse { lane & 1 == cutoff } else { *lane > cutoff }).count() as u32;
+            let final_value = if op == 0x3E { initial.wrapping_add(active) } else { initial.wrapping_sub(active) };
+            let expected: Vec<u32> = (0..groups).flat_map(|group| (0..width).flat_map(move |lane|
+                [if (if sparse { lane & 1 == cutoff } else { lane > cutoff }) { initial } else { 0xABCD_1234 }, final_value, lane, group * width * 16])).collect();
+            let run = |arm: usize| {
+                let (shader, root, pso) = &passes[arm];
+                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    if let (RootType::Constants, 0, d @ 0..=3) = (u.root, u.slot, u.dword) {
+                        ud[u.index as usize] = [initial, cutoff, delta, 0][d as usize];
+                    }
+                }
+                let (out, stamps) = host.dispatch_timed(root, pso, &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(4 * width * groups)],
+                    samplers: &[], groups: [groups, 1, 1],
+                }).expect("physical timed dispatch");
+                assert_eq!(out[0], expected, "exact readback width={width} sparse={sparse} arm={arm}");
+                stamps
+            };
+            for arm in [0, 1, 1, 0] { run(arm); }
+            for block in 0..8 {
+                for (phase, order) in [("AA", [0,0,0,0]), ("AB", if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] })] {
+                    for (sample, arm) in order.into_iter().enumerate() {
+                        let (begin,end,frequency,wall) = run(arm);
+                        println!("DEV2_S6_TIMING width={width} groups={groups} sparse={sparse} block={block} phase={phase} sample={sample} arm={arm} begin={begin} end={end} frequency={frequency} wall_ns={wall} exact_words={}", expected.len());
+                    }
+                }
+            }
+        }
+    }
+    println!("DEV2_S6_TIMING_COMPLETE blocks=32 samples=256");
+}
