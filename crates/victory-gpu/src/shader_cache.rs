@@ -297,6 +297,41 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<Translation, S
     }
 }
 
+/// Coverage changes the emitted pixel shader, so it has its own persistent
+/// converter identity. Keep the existing source, settings and container keys.
+const COVERAGE_ID: &str = "shader-sample-coverage-v1.dxil";
+
+fn translate_coverage_now(container: &[u8]) -> Result<Translation, String> {
+    let host = victory_shader::emit::translate_sample_coverage(container)
+        .map_err(|e| e.to_string());
+    let ray_queries = victory_shader::emit::take_ray_queries();
+    let host = host?;
+    if ray_queries.found() != 0 {
+        return Err("sample coverage with ray-query behavior".into());
+    }
+    Ok((host, ray_queries))
+}
+
+fn cached_sample_coverage(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+) -> Result<Translation, String> {
+    let (host, ray_queries) = cached_id(cache, COVERAGE_ID, build, container, translate_coverage_now)?;
+    // Refuse ray-query behavior on cache hits as well as fresh translations.
+    if ray_queries.found() != 0 {
+        return Err("sample coverage with ray-query behavior".into());
+    }
+    Ok((host, ray_queries))
+}
+
+pub(crate) fn host_shader_sample_coverage(container: &[u8]) -> Result<Translation, String> {
+    match CACHE.get() {
+        Some(cache) => cached_sample_coverage(cache, &build(), container),
+        None => translate_coverage_now(container),
+    }
+}
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
 struct Translate<'a, F> {

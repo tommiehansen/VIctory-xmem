@@ -326,14 +326,7 @@ fn translate(container: &[u8], quad_masked: bool, coverage: bool) -> Result<Tran
         None => Vec::new(),
     };
     let (host, ray_queries) = if coverage {
-        let translated = victory_shader::emit::translate_sample_coverage(container)
-            .map_err(|e| e.to_string());
-        let ray_queries = victory_shader::emit::take_ray_queries();
-        let host = translated?;
-        if ray_queries.found() != 0 {
-            return Err("sample coverage with ray-query behavior".into());
-        }
-        (host, ray_queries)
+        crate::shader_cache::host_shader_sample_coverage(container)?
     } else if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
