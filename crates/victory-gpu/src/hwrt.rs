@@ -3880,6 +3880,7 @@ struct PreparedBlas {
 }
 
 struct ReadyBlas {
+    logical_writes: u8,
     was_update_req: bool,
     is_refit: bool,
     /// Its compacted size is asked for right after its wave, for a ticket
@@ -3903,6 +3904,72 @@ struct ReadyBlas {
     base_flags: i32,
     keys: Vec<GeomKey>,
     inputs: Option<Arc<Inputs>>,
+}
+
+static DUPLICATE_BLAS_SAVED: AtomicU64 = AtomicU64::new(0);
+
+fn coalesce_identical_blas_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_COALESCE_IDENTICAL_BLAS").is_some_and(|v| v == "1"))
+}
+
+// Restrict elimination to the same pending, full, opaque unindexed geometry.
+#[inline(never)]
+fn same_pending_blas_geometry(a: &[D3D12_RAYTRACING_GEOMETRY_DESC], b: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> bool {
+    !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(g, h)| {
+        if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
+            || h.Type != g.Type || g.Flags != D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+            || h.Flags != g.Flags
+        {
+            return false;
+        }
+        let (x, y) = unsafe { (&g.Anonymous.Triangles, &h.Anonymous.Triangles) };
+        x.Transform3x4 == 0 && y.Transform3x4 == 0
+            && x.IndexCount == 0 && y.IndexCount == 0
+            && x.IndexBuffer == 0 && y.IndexBuffer == 0
+            && x.IndexFormat == DXGI_FORMAT_UNKNOWN && y.IndexFormat == DXGI_FORMAT_UNKNOWN
+            && x.VertexFormat == DXGI_FORMAT_R32G32B32_FLOAT && y.VertexFormat == x.VertexFormat
+            && x.VertexCount > 0 && x.VertexCount % 3 == 0 && x.VertexCount == y.VertexCount
+            && x.VertexBuffer.StartAddress != 0
+            && x.VertexBuffer.StartAddress == y.VertexBuffer.StartAddress
+            && x.VertexBuffer.StrideInBytes >= 12
+            && x.VertexBuffer.StrideInBytes == y.VertexBuffer.StrideInBytes
+    })
+}
+
+// Keep the full proof outside the normal wave-recording function.
+#[cold]
+#[inline(never)]
+fn try_merge_pending_blas(last: &mut ReadyBlas, next: &ReadyBlas, wave_scratch: u64, need_aligned: u64) -> bool {
+    if !coalesce_identical_blas_on()
+        || last.was_update_req || next.was_update_req || last.is_refit || next.is_refit
+        || last.source_gpu_va != 0 || next.source_gpu_va != 0
+        || last.source_va != 0 || next.source_va != 0
+        || last.inputs.is_some() || next.inputs.is_some()
+        || last.src_as.is_some() || next.src_as.is_some()
+        || next.base_flags & (FLAG_ALLOW_UPDATE | FLAG_PERFORM_UPDATE) != 0
+        || last.dest_gpu_va != next.dest_gpu_va || last.dest_va != next.dest_va
+        || !Arc::ptr_eq(&last.dest_as, &next.dest_as)
+        || last.base_flags != next.base_flags || last.flags != next.flags
+        || last.self_compact != next.self_compact
+        || last.logical_writes == u8::MAX
+        || wave_scratch.checked_sub(last.scratch_off) != Some(need_aligned)
+        || last.keys != next.keys
+        || !same_pending_blas_geometry(&last.geoms, &next.geoms)
+    {
+        return false;
+    }
+    last.logical_writes += 1;
+    DUPLICATE_BLAS_SAVED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn record_duplicate_blas_writes(out: &mut BatchOut, va: u64, placed: &Placed<Arc<HostAs>>, count: u8) {
+    for _ in 1..count {
+        out.events.push(Event::Set { va, placed: placed.clone() });
+    }
 }
 
 /// What the BLAS builds of one call leave for their list's step
@@ -8775,12 +8842,12 @@ impl HwRtManager {
         // this one in flight, builds in it.
         let Some((_, scratch_base)) = self.lease(list, wave_scratch) else {
             tracing::error!(n = wave.len(), "hwrt: no scratch for a wave of BLAS builds (a bug; not built, counted)");
-            NOT_DONE.fetch_add(wave.len() as u64, Ordering::Relaxed);
+            NOT_DONE.fetch_add(wave.iter().map(|r| u64::from(r.logical_writes)).sum::<u64>(), Ordering::Relaxed);
             wave.clear();
             return;
         };
         let Some(l) = l else {
-            NOT_DONE.fetch_add(wave.len() as u64, Ordering::Relaxed);
+            NOT_DONE.fetch_add(wave.iter().map(|r| u64::from(r.logical_writes)).sum::<u64>(), Ordering::Relaxed);
             wave.clear();
             return;
         };
@@ -8910,6 +8977,9 @@ impl HwRtManager {
                 inputs: r.inputs,
                 ..Placed::new(r.dest_as.serial, r.dest_as.clone(), true, r.base_flags, r.keys)
             };
+            if r.logical_writes > 1 {
+                record_duplicate_blas_writes(out, r.dest_va, &placed, r.logical_writes);
+            }
             out.events.push(Event::Set { va: r.dest_va, placed });
         }
         Self::record_wave_postbuild_sizes::<true, true>(l, &mut sized[wave_start..], batch_sizes, !batch_sizes);
@@ -9403,13 +9473,9 @@ impl HwRtManager {
                     || (source_gpu_va != 0 && w.dest_gpu_va == source_gpu_va)
                     || (w.source_gpu_va != 0 && w.source_gpu_va == dest_gpu)
             });
-            if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
-                self.emit_blas_wave(list, dxr.as_ref(), &mut wave, wave_scratch, out);
-                wave_scratch = 0;
-            }
-            let scratch_off = wave_scratch;
-            wave_scratch += need_aligned;
-            wave.push(ReadyBlas {
+            let can_coalesce = pb.inputs.is_none();
+            let mut ready = ReadyBlas {
+                logical_writes: 1,
                 was_update_req: pb.was_update_req,
                 is_refit,
                 self_compact: self_compacts(is_refit, base_flags),
@@ -9421,14 +9487,26 @@ impl HwRtManager {
                 src_as,
                 src_buf,
                 source_gpu_va,
-                scratch_off,
+                scratch_off: 0,
                 dest_va: pb.dest_va,
                 source_va: pb.source_va,
                 base_flags,
                 keys: geom_keys,
                 // (Of a structure written with `ALLOW_UPDATE` only.)
                 inputs: pb.inputs.filter(|_| base_flags & FLAG_ALLOW_UPDATE != 0),
-            });
+            };
+            if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
+                if hazard && can_coalesce && let Some(last) = wave.last_mut()
+                    && try_merge_pending_blas(last, &ready, wave_scratch, need_aligned)
+                {
+                    continue;
+                }
+                self.emit_blas_wave(list, dxr.as_ref(), &mut wave, wave_scratch, out);
+                wave_scratch = 0;
+            }
+            ready.scratch_off = wave_scratch;
+            wave_scratch += need_aligned;
+            wave.push(ready);
         }
         self.emit_blas_wave(list, dxr.as_ref(), &mut wave, wave_scratch, out);
         if !out.wave_size_storage.is_empty() && let Some(l) = dxr.as_ref() {
