@@ -1,0 +1,42 @@
+name: SGM - observed 3 percent engineering gate, existing evidence
+on:
+  push:
+    branches: ['ci/sgm-engineering-gate-20261209']
+    paths: ['validation/sgm-engineering-gate.py','.github/workflows/sgm-engineering-gate.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify preserved qualification and review observed 3 percent cap
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api repos/${{ github.repository }}/actions/runs/48193594411 > run.json
+          gh api repos/${{ github.repository }}/actions/runs/48193594411/jobs > jobs.json
+          gh api repos/${{ github.repository }}/actions/artifacts/16233395687 > artifact.json
+          python - <<'PY'
+          import json
+          r=json.load(open('run.json')); a=json.load(open('artifact.json')); jobs=json.load(open('jobs.json'))['jobs']
+          assert r['head_sha']=='89933ce6c1d87c96fca073477a94a4ea5000dcb4' and r['status']=='completed' and r['conclusion']=='failure'
+          assert len([j for j in jobs if j['name'].startswith('block (') and j['conclusion']=='success'])==4
+          assert all(any(j['name']==n and j['conclusion']=='success' for j in jobs) for n in ('windows_export','screen'))
+          assert a['name']=='sgm-3pct-assessment' and not a['expired'] and a['workflow_run']['id']==48193594411
+          assert a['digest']=='sha256:f0d520cdc642f47487db03ddf45f8ddc8f568dd1537227a6d96d36c5b744bd9b'
+          PY
+          gh api repos/${{ github.repository }}/actions/artifacts/16233395687/zip > evidence.zip
+          echo 'f0d520cdc642f47487db03ddf45f8ddc8f568dd1537227a6d96d36c5b744bd9b  evidence.zip' | sha256sum -c -
+          unzip -q evidence.zip -d evidence
+          python validation/sgm-engineering-gate.py --self-test
+          python validation/sgm-engineering-gate.py --input evidence/qualification.json --output engineering-review.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sgm-engineering-review
+          path: engineering-review.json
