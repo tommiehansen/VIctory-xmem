@@ -1,0 +1,14 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "candidate": "141fdf56c3092953dd1537f573b1960f7fe6b77a",
+  "baseline": "4642b0028e8e519aa407f69984f9315472faecd0",
+  "test_family": "838-full-array-depth-twin-clear",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/host.rs": "f2677cbec61c95538ac644e14c18b5f2583624b7"
+  },
+  "inputs": {
+    "job/fixture.rs": "ebc8f9d6e16d2846e7dd687191b32555f910c63f",
+    "job/gpu-timestamps.py": "a73c9f56d9955b703715eecb361fe1be78362352",
+    "job/windows.ps1": "570bcbf47aefd125f8712dde662f3c37966f7c46"
+  }
+}
