@@ -2163,3 +2163,84 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+
+#[test]
+fn dev2_bounded_xor_native_exact() {
+    use super::bitcode::opt::{XOR_MASK_FOLDS, XOR_RANGE_BASELINE};
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("a D3D12 execution device is required");
+    let validate_only = !host.runs_wave32();
+    if validate_only {
+        assert_eq!(std::env::var("VICTORY_WARP").as_deref(), Ok("1"), "wave32 execution required");
+    }
+    let (max_wave, _) = host.translation_caps().expect("query wave capabilities");
+    let mut cases = 0;
+    for bounded in [true, false] {
+        let mut body = vec![
+            vop2(0x1D, 2, 0, 0), // v2 = s0 xor lane
+            if bounded { vop2(0x1B, 3, k(31), 2) } else { vop1(1, 3, 258) },
+            vop2(0x1D, 4, k(1), 3),
+            vop2(0x1B, 5, k(31), 4),
+        ];
+        body.extend(stores([5, 2, 3, 4]));
+        let native = native_of(&body, false, 32);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("decode");
+        let translate = |baseline| {
+            XOR_RANGE_BASELINE.with(|flag| flag.set(baseline));
+            XOR_MASK_FOLDS.with(|n| n.set(0));
+            let result = lowered_sized(&native, &p, &HashSet::new(),
+                if validate_only { 32 } else { max_wave }, false);
+            let folds = XOR_MASK_FOLDS.with(|n| n.get());
+            XOR_RANGE_BASELINE.with(|flag| flag.set(false));
+            (result.expect("lower translated shader").1, folds)
+        };
+        let (baseline, baseline_folds) = translate(true);
+        let (candidate, candidate_folds) = translate(false);
+        println!("XOR_NATIVE_ACTIVATION bounded={bounded} baseline={baseline_folds} candidate={candidate_folds}");
+        if bounded {
+            assert!(candidate_folds > baseline_folds, "decoded bounded XOR must activate");
+            assert_ne!(baseline.dxil, candidate.dxil);
+        } else {
+            assert_eq!(candidate_folds, baseline_folds);
+        }
+        if validate_only {
+            let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref())
+                .expect("DXIL validator required");
+            for shader in [baseline, candidate] {
+                let mut dxil = shader.dxil;
+                validator.validate(&mut dxil).expect("validate translated DXIL");
+            }
+            continue;
+        }
+        for shader in [baseline, candidate] {
+            let (root, pso) = host.compute_pipeline(&shader).expect("create translated DXIL pipeline");
+            for seed in [0u32, 31, 32, 0x80000000, u32::MAX] {
+                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
+                        ud[u.index as usize] = seed;
+                    }
+                }
+                let out = host.dispatch(&root, &pso, &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(128)],
+                    samplers: &[], groups: [1, 1, 1],
+                }).expect("execute translated shader");
+                let want: Vec<u32> = (0..32u32).flat_map(|lane| {
+                    let x = seed ^ lane;
+                    let y = if bounded { x & 31 } else { x };
+                    let z = y ^ 1;
+                    [z & 31, x, y, z]
+                }).collect();
+                assert_eq!(out[0], want, "bounded={bounded} seed={seed}");
+                cases += 1;
+            }
+        }
+    }
+    if validate_only {
+        println!("XOR_NATIVE_VALIDATION_ONLY variants=2 dispatches=0");
+        return;
+    }
+    assert_eq!(cases, 20);
+    println!("XOR_NATIVE_EXACT variants=2 dispatches=20 words=2560");
+}
