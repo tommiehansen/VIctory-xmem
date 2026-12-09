@@ -70,6 +70,8 @@ pub(crate) enum Role {
     /// Clamps named reflection resolves (`VICTORY_AMBIENT_REFLECT_IN`, e.g.
     /// `CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha` for indoor glasses/eyes).
     ReflectedIn,
+    /// Checkerboard resolves write diffuse light at a distinct UAV.
+    ResolveCheckerboard,
 }
 
 fn reflect_in() -> &'static [String] {
@@ -116,7 +118,15 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
     } else if variant(b"CS_ResolveScreenSpace_") {
         Some(Role::ScreenHits)
     } else if has(b"CS_ScreenProbes_TemporalResolve") {
-        Some(Role::Resolve)
+        if variant(b"CS_ScreenProbes_TemporalResolve_CB_")
+            || variant(b"CS_ScreenProbes_TemporalResolve_CB_ReflectiveCaustics_")
+        {
+            Some(Role::ResolveCheckerboard)
+        } else if has(b"CS_ScreenProbes_TemporalResolve_CB") {
+            None
+        } else {
+            Some(Role::Resolve)
+        }
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
     } else if has(b"CS_AccumulateLocalLightInscatteringVolume") {
@@ -140,6 +150,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
 /// (The depth plane's view: `(0, 464)` is the stencil plane, which read as
 /// depth put every point at the far plane with no normals, creases or places.)
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+/// Diffuse output of the checkerboard resolve.
+pub(crate) const LIGHT_CB: (u8, u32) = (1, 184);
 pub(crate) const DEPTH: (u8, u32) = (0, 688);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
@@ -1161,7 +1173,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 views.size[1].div_ceil(8),
                 1,
             ),
-            Role::Resolve => {
+            Role::Resolve | Role::ResolveCheckerboard => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 12, 1);

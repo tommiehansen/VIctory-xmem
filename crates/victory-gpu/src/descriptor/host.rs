@@ -9466,3 +9466,35 @@ mod tests {
         crate::resource::release_test_resource(title_tex);
     }
 }
+
+/// The ambient checkerboard pass indexes mip 0 of a single-sample 2D
+/// uint UAV and a float-readable depth plane. Do not reinterpret a
+/// stencil plane, a different mip, an array or a buffer descriptor.
+pub(crate) fn checkerboard_view_contract(view: &View, resource: &D3D12_RESOURCE_DESC) -> bool {
+    if resource.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || resource.SampleDesc.Count != 1 || resource.DepthOrArraySize != 1
+        || resource.Width == 0 || resource.Height == 0 { return false; }
+    match view {
+        View::Unordered(_, 0, words) => {
+            if resource.Format != DXGI_FORMAT_R32_UINT { return false; }
+            words.as_ref().is_none_or(|words| {
+                let d = uav_desc(words);
+                d.Format == DXGI_FORMAT_R32_UINT && d.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D
+                    && unsafe { d.Anonymous.Texture2D.MipSlice == 0 && d.Anonymous.Texture2D.PlaneSlice == 0 }
+            })
+        }
+        View::Shader(_, words) => match words {
+            None => matches!(resource.Format, DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R16_UNORM),
+            Some(words) => {
+                let d = srv_desc(words);
+                matches!(d.Format, DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS
+                    | DXGI_FORMAT_R24_UNORM_X8_TYPELESS | DXGI_FORMAT_R16_UNORM)
+                    && d.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D
+                    && unsafe { d.Anonymous.Texture2D.MostDetailedMip == 0
+                        && d.Anonymous.Texture2D.PlaneSlice == 0 }
+            }
+        },
+        _ => false,
+    }
+}
+
