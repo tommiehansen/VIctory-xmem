@@ -168,6 +168,8 @@ impl Pending {
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
+            #[cfg(test)]
+            if self.static_mask.is_some() { B914_VARIANT_MAKES.fetch_add(1, Ordering::Relaxed); }
             let made = if is_bad_key(&self.key) {
                 SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
@@ -1291,3 +1293,11 @@ mod tests {
         assert!(Arc::ptr_eq(&p, &world) && urgent);
     }
 }
+
+#[cfg(test)]
+pub(super) fn b914_ready_variant(p: &Arc<Pending>) -> &HostPipeline {
+    assert!(now(p));
+    p.made.get().unwrap().as_ref().unwrap()
+}
+#[cfg(test)]
+pub(super) static B914_VARIANT_MAKES: AtomicU64 = AtomicU64::new(0);
