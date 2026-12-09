@@ -1,10 +1,11 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "fd3fb8f369c5a43ed9776654340a38454c40a28b",
-  "candidate": "2f256cc6e1704a7ede55d630d782c48e1f75e8dd",
+  "candidate": "26d59d1790b1a7dceba91f549584981b3770b6fe",
+  "production": "51985f68aac26a18f77d2bd825cf9bae505fa55f",
   "inputs": {
-    "job/export.py": "b1e737cb164fb2ae9ded390409afd743b0a429d9",
+    "job/export.py": "d29cc996c2709084f123adb889edf868ead8ce63",
     "job/windows.ps1": "403cd199fa8e395474601da9742bf26040c1a6f2"
   },
-  "test_family": "937-published-exact-checkerboard-dispatch"
+  "test_family": "coverage-persistent-actual-translation"
 }
