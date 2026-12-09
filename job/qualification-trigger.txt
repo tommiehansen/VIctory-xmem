@@ -1,1 +1,1 @@
-Approved exact producer 48295509579, attempt 1, artifact 16281290399; fixed full WARP replay, no recompilation.
+Prepared only; activate after producer 48307807061 completed success; 16 paired ABBA/BAAB and matched AA, no recompilation.

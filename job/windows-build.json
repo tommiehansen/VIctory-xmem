@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "e4febb220b0a31f00daf44d095d46603ba13192f",
-  "baseline": "54514c2963ef2e49239240030640c1fea81d45e5",
-  "test_family": "Tagged canonical immutable send plans: source-specific exact Windows export and correctness screen; separate mandatory paired WARP and physical qualification",
+  "candidate": "7767df2c8428ba0705ab5c7b7ec57ee1bf1afab3",
+  "baseline": "9a35cea47d2a99a052de46bb61a2489fb7200456",
+  "test_family": "Inline original sparse scatter pairs and encoded burst staging; dense legacy; exact export and correctness screen; exact current-main screen verifier pins",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "e1575ea3325ea9e455e4c88042555770bcad1b07",
+    "crates/victory-gpu/src/host.rs": "872325a3d9ec8f49e0934df6a89553ddece48910",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
-    "crates/victory-gpu/src/host/send.rs": "5f9e7c5b9e83951f04034371f8a1abf289451308"
+    "crates/victory-gpu/src/host/send.rs": "03a5bfeda79160e43f184ee0acca772ce2690dd6"
   },
   "inputs": {
-    "job/windows.ps1": "477f8c91412b0139e9d3accbb71d6b5aee77f3de"
+    "job/windows.ps1": "b020ab0b8062a66d28003a478487503223bcc09d"
   }
 }

@@ -8,8 +8,8 @@ import subprocess
 import sys
 import urllib.request
 
-RUN=48295509579
-SHA="e9963b23d627a2b652ef73ed29a2fcf3ae779f3b"
+RUN=48307807061
+SHA="190050b658c07791476b463f444ebf02b3953a5d"
 REPO="tommiehansen/VIctory-xmem"
 def digest(path):
     with path.open("rb") as stream:
