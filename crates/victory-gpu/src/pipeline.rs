@@ -1413,3 +1413,16 @@ pub(crate) fn b9_prewarm_sample_coverage(this: This) {
     let p = pipeline(this);
     assert!(make::now(p.coverage_pipeline.get().unwrap().as_ref().unwrap()));
 }
+
+#[cfg(all(test, windows))]
+pub(crate) fn b914_variant_burst(this: This, copies: usize, shared: bool) -> Vec<Arc<make::Pending>> {
+    make::b914_queued_variants(&pipeline(this).host, copies, shared)
+}
+#[cfg(all(test, windows))]
+pub(crate) fn b914_variant_ready(p: &Arc<make::Pending>) -> &host::HostPipeline {
+    make::b914_ready_variant(p)
+}
+#[cfg(all(test, windows))]
+pub(crate) fn b914_variant_makes() -> u64 {
+    make::B914_VARIANT_MAKES.load(std::sync::atomic::Ordering::Relaxed)
+}
