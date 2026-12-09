@@ -1027,7 +1027,29 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<(usize, usize)> {
 /// outer one).
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
+#[cfg(test)]
+thread_local! {
+    static DEV2_SKIP_MODE: std::cell::Cell<(bool, usize, usize)> = const { std::cell::Cell::new((false, 0, 0)) };
+}
+#[cfg(test)]
+pub(crate) fn dev2_skip_mode(original: bool) {
+    DEV2_SKIP_MODE.set((original, 0, 0));
+}
+#[cfg(test)]
+pub(crate) fn dev2_skip_counts() -> (usize, usize) {
+    let (_, calls, bypass) = DEV2_SKIP_MODE.get();
+    (calls, bypass)
+}
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    #[cfg(test)]
+    {
+        let (original, calls, bypass) = DEV2_SKIP_MODE.get();
+        let no_exec = !p.blocks.iter().any(dev2_skip_audit::eligible);
+        DEV2_SKIP_MODE.set((original, calls + 1, bypass + usize::from(no_exec)));
+        if original {
+            return dev2_skip_audit::without_skips_original(p, deep);
+        }
+    }
     // Only EXEC branches can be removed by this pass.
     if !p.blocks.iter().any(|b| {
         matches!(b.exit, Exit::Branch { .. })
@@ -2530,7 +2552,7 @@ mod dev2_skip_audit {
     use super::*;
     use std::{fs, hint::black_box, time::Instant};
 
-fn without_skips_original(p: &Program, deep: bool) -> Option<Program> {
+pub(super) fn without_skips_original(p: &Program, deep: bool) -> Option<Program> {
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -2669,7 +2691,7 @@ fn without_skips_original(p: &Program, deep: bool) -> Option<Program> {
     Some(rename(blocks, p.wave64, p.vgprs))
 }
 
-    fn eligible(b: &Block) -> bool {
+    pub(super) fn eligible(b: &Block) -> bool {
         matches!(b.exit, Exit::Branch { .. }) &&
             b.insts.last().is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
     }
