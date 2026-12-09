@@ -1,0 +1,14 @@
+# Dev — #838 full-array depth-clear follow-up (2026-12-09)
+
+Upstream 2f9ebc5de77c9499e0b852e67ba61fd866a7bd89. Existing #838 open, mergeable, tested delivery 5ca6b1f2. Do not mutate/replace the qualified PR, or revive #723. No new Dev assignment/CI in queue. BC4 #862 coordination remains unchanged.
+
+## Incremental GPU opportunity
+- #838 physical GPU times 19.380 -> 9.055 us for no-reader/no-producer, 25.125 -> 17.590 us for no-reader/producer (paired -53.31%, -29.85%). Its guard deliberately admits only single-slice, single-mip, one-plane D16/D32.
+- Current resource.rs Twin/twin_texture retain same array/mips/slices and one resource-wide behind bit per side. host.rs twin_use, plan_prelude and twin_copy copy whole resource, not a subresource. A full-array clear with one mip overwrites all those subresources, so there is a narrowly defined extension with no new per-subresource state.
+- D3D12_TEX2D_ARRAY_DSV documented fields MipSlice, FirstArraySlice, ArraySize: https://learn.microsoft.com/en-us/windows/win32/api/d3d12/ns-d3d12-d3d12_tex2d_array_dsv . Accept only exact live resource, explicit TEXTURE2DARRAY view, MipLevels=1, MipSlice=0, FirstArraySlice=0, ArraySize==DepthOrArraySize>0; preserve all #838 flags/depth/format/stencil/MSAA/rectangle and prior-reader checks. Ordinary TEXTURE2D stays single-slice. Reject default synthesized 2D for arrays, partial slices, remaining-count sentinels, multi-mip, unknown descriptors.
+- Independent combinatorial coverage model executed: 4,215,552 cases across mips 1..8, arrays 1..64, and valid/invalid mip, first slice, count; exactly 64 complete-array combinations, zero discrepancies. This validates only the subresource coverage predicate, not D3D12 runtime or timing.
+- A 2048² D32 four-slice full copy is 64 MiB payload (128 MiB theoretical read+write traffic), so potential is larger than the original 512² case; actual GPU time and real workload activation remain unknown. Do not assume linear scaling or claim FPS.
+- Required next evidence: existing profiler/capture confirms eligible live single-mip D16/D32 all-slice DSV clear with stale depth twin; no reader needed before clear or proof of same-list producer. Coordinate existing #838 PR owner and exact current-main integration. Then one physical GPU qualification with full/partial arrays, nonzero slice, mips, prior readers, producers, split lists, final per-slice readbacks and exact guards; compare against original #838, not older main. No new CI until real activation evidence. No SGM/HWRT changes.
+
+## Profiler Batch57A disposition
+Native run 48327585688: 1024 raw timestamp samples, 9,126,805,504 exact words. Matched worst-seed gain at best +4.2608%, savings 0.22us; max observed worst-seed savings 0.92us among positive gain cases, sparse/random group shape pattern2/1024/64 regresses (ratio0.859078). Cooperative shared depth gather is rejected; do not duplicate Dev2 or retry. Technical success is not qualification.
