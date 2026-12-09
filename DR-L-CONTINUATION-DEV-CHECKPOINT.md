@@ -1,5 +1,7 @@
 # Dev — current active checkpoint
 
+**NEW Profiler:** [Batch61A shared G-buffer input fusion](DEV-PROFILER-BATCH61-GBUFFER-HANDOFF.md) — +276.02% scattered stress, +149.37% coherent 1080p (0.397ms), actual production eligibility unknown. Dev owns source/host discovery; no speculative dispatch merge or new CI until proof.
+
 **NEW user-directed assignment:** [Batch56A compact BC4 history](DEV-PROFILER-BATCH56-BC4-HANDOFF.md), +232.65% actual reconstruction stage / +13.93% full decode. Review #862 first; coordinate complementary BMI2 variant, no duplicate PR or unauthorized external execution.
 
 **New:** [RAGE Batch50B](DEV-BATCH50-RAGE-HANDOFF.md) — +279% proxy, layer/host ownership; eligibility first.
