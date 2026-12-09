@@ -1,1 +1,1 @@
-Prepared only; activate after producer 48328729152 success; no new compilation. Full unchanged 16-block WARP release gate.
+Producer 48328729152 completed successfully; windows-input 16298865836 verified. Small burst P95 -8.315098% pooled / -6.316435% paired (diagnostic). Run unchanged full 16-block qualification without recompilation.
