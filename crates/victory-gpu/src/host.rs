@@ -1252,6 +1252,94 @@ pub(crate) fn run_joined(host: &Host, lists: Vec<Option<ID3D12CommandList>>, cut
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "synthetic native D3D12 transfer scope regression"]
+    fn transfer_waw_distinct_buffer_readback() {
+        use super::*;
+        use windows::core::Interface;
+        const BYTES: usize = 4096;
+        let host = super::host().expect("required D3D12 device");
+        let device = &host.device;
+        let mut exact = 0usize;
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            }).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let mut done = 0u64;
+            for seed in [17u8, 131] {
+                for n in [1usize, 2, 4] {
+                    for overlap in [false, true] {
+                        let (upload, ptr) = host.upload_buffer(((n + 1) * BYTES) as u64).unwrap();
+                        let source = std::slice::from_raw_parts_mut(ptr, (n + 1) * BYTES);
+                        for (i, byte) in source.iter_mut().enumerate() {
+                            *byte = seed.wrapping_add((i / BYTES) as u8 * 19).wrapping_add(i as u8);
+                        }
+                        let heap = D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        };
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: BYTES as u64,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        };
+                        let buffers: Vec<ID3D12Resource> = (0..n).map(|_| {
+                            let mut resource = None;
+                            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut resource).unwrap();
+                            resource.unwrap()
+                        }).collect();
+                        let readback = host.read_back_buffer((n * BYTES) as u64).unwrap();
+                        let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                        let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                        for (i, buffer) in buffers.iter().enumerate() {
+                            list.CopyBufferRegion(buffer, 0, &upload, (i * BYTES) as u64, BYTES as u64);
+                        }
+                        if overlap {
+                            // overlap the last destination, not the first tracked buffer
+                            list.CopyBufferRegion(&buffers[n - 1], (BYTES / 2) as u64,
+                                &upload, (n * BYTES) as u64, (BYTES / 2) as u64);
+                        }
+                        let barriers: Vec<_> = buffers.iter().map(|b| super::transition(b,
+                            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)).collect();
+                        list.ResourceBarrier(&barriers);
+                        for (i, buffer) in buffers.iter().enumerate() {
+                            list.CopyBufferRegion(&readback, (i * BYTES) as u64, buffer, 0, BYTES as u64);
+                        }
+                        list.Close().unwrap();
+                        queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                        done += 1;
+                        queue.Signal(&fence, done).unwrap();
+                        fence.SetEventOnCompletion(done, event).unwrap();
+                        assert_eq!(WaitForSingleObject(event, 30_000), windows::Win32::Foundation::WAIT_OBJECT_0);
+                        let mut data = std::ptr::null_mut();
+                        readback.Map(0, None, Some(&mut data)).unwrap();
+                        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), n * BYTES);
+                        for i in 0..n * BYTES {
+                            let at = if overlap && i >= n * BYTES - BYTES / 2 {
+                                n * BYTES + i - (n * BYTES - BYTES / 2)
+                            } else { i };
+                            assert_eq!(bytes[i], source[at], "seed={seed} n={n} overlap={overlap} byte={i}");
+                            exact += 1;
+                        }
+                        readback.Unmap(0, None);
+                    }
+                }
+            }
+            windows::Win32::Foundation::CloseHandle(event).unwrap();
+        }
+        assert_eq!(exact, 114688);
+        println!("TRANSFER_WAW_EXACT {exact}");
+    }
+
     /// A joint stands before the list each cut names, and nothing moves.
     #[test]
     fn joints_go_before_the_lists_that_begin_parts() {
