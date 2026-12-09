@@ -2313,4 +2313,118 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
     }
 
 
+    // Separate process per phase; only synthetic shaders and a private test cache.
+    #[test]
+    #[ignore]
+    fn persisted_compute_pso_diagnostic() {
+        let phase = std::env::var("VULKAN_PSO_PHASE").expect("cold or warm phase");
+        assert!(phase == "cold" || phase == "warm");
+        let cache = PathBuf::from(std::env::var_os("VULKAN_PSO_CACHE").expect("test cache"));
+        let dxil_dir = PathBuf::from(std::env::var_os("VULKAN_PSO_DXIL_DIR").expect("test shaders"));
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&dxil_dir).unwrap();
+        let host = host().expect("required GPU");
+        let device = &host.device;
+        super::super::library::use_pipeline_cache(cache.clone());
+        assert_eq!(super::super::library::folder().as_deref(), Some(cache.as_path()));
+        let inventory = super::super::prepared::inventory(&cache);
+        assert_eq!(inventory.len(), if phase == "cold" { 0 } else { 8 });
+        let temp = tempfile::tempdir().unwrap();
+        for variant in 0..8u32 {
+            let file = dxil_dir.join(format!("pso-{variant}.dxil"));
+            let bytes = if file.is_file() {
+                std::fs::read(&file).unwrap()
+            } else {
+                assert_eq!(phase, "cold");
+                let shader = format!(r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer output : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {{
+    output.Store(id.x * 4u, (id.x * 1664525u + 1013904223u) ^ {variant}u);
+}}
+"#);
+                let bytes = compile(&dxc().expect("required DXC"), temp.path(), &shader, "cs_6_0");
+                std::fs::write(&file, &bytes).unwrap();
+                bytes
+            };
+            let name = super::super::library::name("synthetic compute", &[], &[&bytes], "");
+            let cached = std::cell::Cell::new(0u32);
+            let empty = std::cell::Cell::new(0u32);
+            let loaded = super::super::library::LOADED.load(Ordering::Relaxed);
+            let made = super::super::library::MADE.load(Ordering::Relaxed);
+            unsafe {
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, &bytes).unwrap();
+                let pso = super::super::prepared::with(&name, || {
+                    super::super::prepared::pipeline(&name, |cache| {
+                        if cache.CachedBlobSizeInBytes == 0 {
+                            empty.set(empty.get() + 1);
+                        } else {
+                            cached.set(cached.get() + 1);
+                        }
+                        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                            pRootSignature: std::mem::transmute_copy(&root),
+                            CS: code(&bytes),
+                            CachedPSO: cache,
+                            ..Default::default()
+                        })
+                    })
+                }).unwrap();
+                let buffer = |heap_type, state, flags| {
+                    let mut out: Option<ID3D12Resource> = None;
+                    device.CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 256, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state, None, &mut out,
+                    ).unwrap();
+                    out.unwrap()
+                };
+                let output = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                let readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_FLAG_NONE);
+                let list = host.new_list().unwrap();
+                list.list.SetComputeRootSignature(&root);
+                list.list.SetPipelineState(&pso);
+                list.list.SetComputeRootUnorderedAccessView(0, output.GetGPUVirtualAddress());
+                list.list.Dispatch(1, 1, 1);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.list.CopyBufferRegion(&readback, 0, &output, 0, 256);
+                list.close();
+                host.execute(&[&list]);
+                device.GetDeviceRemovedReason().unwrap();
+                let mut ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                for i in 0..64u32 {
+                    let expected = i.wrapping_mul(1664525).wrapping_add(1013904223) ^ variant;
+                    assert_eq!(*ptr.cast::<u32>().add(i as usize), expected);
+                }
+                readback.Unmap(0, None);
+            }
+            let loaded = super::super::library::LOADED.load(Ordering::Relaxed) - loaded;
+            let made = super::super::library::MADE.load(Ordering::Relaxed) - made;
+            assert_eq!(loaded + made, 1);
+            if phase == "cold" {
+                assert_eq!((cached.get(), empty.get(), loaded, made), (0, 1, 0, 1));
+            } else {
+                assert_eq!(cached.get(), 1);
+                assert_eq!(empty.get() as u64, made);
+            }
+            println!("VULKAN_PSO phase={phase} variant={variant} cached={} empty={} loaded={loaded} made={made} exact=64",
+                cached.get(), empty.get());
+        }
+        assert_eq!(super::super::prepared::inventory(&cache).len(), 8);
+    }
+
 }
