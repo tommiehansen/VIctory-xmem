@@ -21,3 +21,9 @@ New source [exact export and screen](https://github.com/tommiehansen/VIctory-xme
 Conditional on both new-source gates and PR #1's final ownership/ancestry review: removes redundant allocation and copy-plan setup with original ownership/fallback intact. Not a claim of broad semantic-memory release or game FPS. No upstream submission yet.
 
 [SGM checkpoint](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/dr15-semantic-memory/DR15-ACTIVE-CHECKPOINT.md). Keep this pre-review out of Ready queue until SGM supplies exact successful evidence.
+
+
+## PR #1 independent pre-review
+- Verified current upstream 5588a21 and exact candidate e4febb22: two commits ahead, zero behind, exact merge base. Four files; shipping changes confined to host/send.rs, other Rust additions are diagnostic tests; assessor is validation tooling.
+- Reviewed Direct/Encoded/Legacy selection and actual card_before/card_done caller: canonical dirty snapshot, disjoint ordered aligned 64B encoded layout, bounded payload and dispatch, default-off opt-in, allocation/PSO fallback to legacy, flight-held shadow and staging ownership retained. Both compact plans use separate COMMON-state prelude as original; no mixed copy/UAV state within compact plans. No obvious scope defect in static review. #870 patch has no send.rs changes; host.rs candidate additions are test-only. Full external ownership re-audit required at final publication.
+- Title accepted provisionally. Before publication require exact producer receipt, both independent WARP and physical verdicts, including direct/encoded activation, default-off, invalid/mixed/overlap and fallback, exact readback, complete paired domain, >=10% pack improvement and <=3% pooled AND paired regression ceiling. Confirm PSO/allocation failure fallback coverage. Do not equate host timing with GPU execution timing. Producer 48295509579 still in progress at review. No upstream submission or new CI from PR #1.
