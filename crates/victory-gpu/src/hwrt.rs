@@ -90,6 +90,12 @@ use crate::object::This;
 pub(crate) mod lean_real;
 mod decoded_cache;
 use decoded_cache::DecodedCache;
+#[cfg(test)]
+mod duplicate_blas_bench;
+#[cfg(test)]
+static DUPLICATE_BLAS_SAVED: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+fn coalesce_identical_blas_on() -> bool { false }
 mod quant24_cpu;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
