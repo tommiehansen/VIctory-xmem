@@ -3936,6 +3936,41 @@ fn same_pending_blas_geometry(a: &[D3D12_RAYTRACING_GEOMETRY_DESC], b: &[D3D12_R
     })
 }
 
+// Keep the full proof outside the normal wave-recording function.
+#[cold]
+#[inline(never)]
+fn try_merge_pending_blas(last: &mut ReadyBlas, next: &ReadyBlas, wave_scratch: u64, need_aligned: u64) -> bool {
+    if !coalesce_identical_blas_on()
+        || last.was_update_req || next.was_update_req || last.is_refit || next.is_refit
+        || last.source_gpu_va != 0 || next.source_gpu_va != 0
+        || last.source_va != 0 || next.source_va != 0
+        || last.inputs.is_some() || next.inputs.is_some()
+        || last.src_as.is_some() || next.src_as.is_some()
+        || next.base_flags & (FLAG_ALLOW_UPDATE | FLAG_PERFORM_UPDATE) != 0
+        || last.dest_gpu_va != next.dest_gpu_va || last.dest_va != next.dest_va
+        || !Arc::ptr_eq(&last.dest_as, &next.dest_as)
+        || last.base_flags != next.base_flags || last.flags != next.flags
+        || last.self_compact != next.self_compact
+        || last.logical_writes == u8::MAX
+        || wave_scratch.checked_sub(last.scratch_off) != Some(need_aligned)
+        || last.keys != next.keys
+        || !same_pending_blas_geometry(&last.geoms, &next.geoms)
+    {
+        return false;
+    }
+    last.logical_writes += 1;
+    DUPLICATE_BLAS_SAVED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+#[cold]
+#[inline(never)]
+fn record_duplicate_blas_writes(out: &mut BatchOut, va: u64, placed: &Placed<Arc<HostAs>>, count: u8) {
+    for _ in 1..count {
+        out.events.push(Event::Set { va, placed: placed.clone() });
+    }
+}
+
 /// What the BLAS builds of one call leave for their list's step
 /// ([`HwRtManager::apply_events`]), in their order.
 struct BatchOut {
@@ -8692,8 +8727,8 @@ impl HwRtManager {
                 inputs: r.inputs,
                 ..Placed::new(r.dest_as.serial, r.dest_as.clone(), true, r.base_flags, r.keys)
             };
-            for _ in 1..r.logical_writes {
-                out.events.push(Event::Set { va: r.dest_va, placed: placed.clone() });
+            if r.logical_writes > 1 {
+                record_duplicate_blas_writes(out, r.dest_va, &placed, r.logical_writes);
             }
             out.events.push(Event::Set { va: r.dest_va, placed });
         }
@@ -8917,36 +8952,8 @@ impl HwRtManager {
                     || (source_gpu_va != 0 && w.dest_gpu_va == source_gpu_va)
                     || (w.source_gpu_va != 0 && w.source_gpu_va == dest_gpu)
             });
-            // The existing hazard scan identifies the only path where a
-            // duplicate can occur. Independent builds do not run the proof.
-            if hazard && !is_refit && !pb.was_update_req
-                && source_gpu_va == 0 && pb.source_va == 0 && pb.inputs.is_none()
-                && base_flags & (FLAG_ALLOW_UPDATE | FLAG_PERFORM_UPDATE) == 0
-                && coalesce_identical_blas_on()
-                && let Some(last) = wave.last_mut()
-                && last.dest_gpu_va == dest_gpu && last.dest_va == pb.dest_va
-                && Arc::ptr_eq(&last.dest_as, &dest_as)
-                && !last.was_update_req && !last.is_refit
-                && last.source_gpu_va == 0 && last.source_va == 0
-                && last.inputs.is_none() && last.src_as.is_none()
-                && last.base_flags == base_flags && last.flags == ready_flags
-                && last.self_compact == self_compacts(is_refit, base_flags)
-                && last.logical_writes < u8::MAX
-                && wave_scratch.checked_sub(last.scratch_off) == Some(need_aligned)
-                && last.keys == geom_keys
-                && same_pending_blas_geometry(&last.geoms, &host_geoms)
-            {
-                last.logical_writes += 1;
-                DUPLICATE_BLAS_SAVED.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
-                self.emit_blas_wave(list, &mut wave, wave_scratch, out);
-                wave_scratch = 0;
-            }
-            let scratch_off = wave_scratch;
-            wave_scratch += need_aligned;
-            wave.push(ReadyBlas {
+            let can_coalesce = pb.inputs.is_none();
+            let mut ready = ReadyBlas {
                 logical_writes: 1,
                 was_update_req: pb.was_update_req,
                 is_refit,
@@ -8959,14 +8966,26 @@ impl HwRtManager {
                 src_as,
                 src_buf,
                 source_gpu_va,
-                scratch_off,
+                scratch_off: 0,
                 dest_va: pb.dest_va,
                 source_va: pb.source_va,
                 base_flags,
                 keys: geom_keys,
                 // (Of a structure written with `ALLOW_UPDATE` only.)
                 inputs: pb.inputs.filter(|_| base_flags & FLAG_ALLOW_UPDATE != 0),
-            });
+            };
+            if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
+                if hazard && can_coalesce && let Some(last) = wave.last_mut()
+                    && try_merge_pending_blas(last, &ready, wave_scratch, need_aligned)
+                {
+                    continue;
+                }
+                self.emit_blas_wave(list, &mut wave, wave_scratch, out);
+                wave_scratch = 0;
+            }
+            ready.scratch_off = wave_scratch;
+            wave_scratch += need_aligned;
+            wave.push(ready);
         }
         self.emit_blas_wave(list, &mut wave, wave_scratch, out);
     }
