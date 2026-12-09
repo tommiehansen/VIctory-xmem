@@ -3,13 +3,13 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out/dxil-fixtures"
-git init -q "$RUNNER_TEMP/dev-914-direct-family-qual"
-cd "$RUNNER_TEMP/dev-914-direct-family-qual"
+git init -q "$RUNNER_TEMP/dev-914-static-only-qual"
+cd "$RUNNER_TEMP/dev-914-static-only-qual"
 rustc -Vv > "$out/toolchain.txt"
 export VICTORY_D3D12_WARP=1 VICTORY_WARP=1 B914_COPIES=2
 for arm in A B; do
-    pin=dfd1499c3a9c9dd1da1eb5a3be3387ecd0853ded
-    [[ "$arm" != B ]] || pin=24e02710581ecb232962c3e38155dcd8c41d4aca
+    pin=44915905ee1ec7cfb1588984a08d15d9d1318ec3
+    [[ "$arm" != B ]] || pin=c1bee9c122534739314514e6e06f7590e53d2262
     git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git "$pin"
     git checkout --detach FETCH_HEAD
     test "$(git rev-parse HEAD)" = "$pin"
