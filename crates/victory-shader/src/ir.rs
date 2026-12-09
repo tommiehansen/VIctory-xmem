@@ -1014,6 +1014,15 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<(usize, usize)> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    // Only EXEC branches can be removed by this pass.
+    if !p.blocks.iter().any(|b| {
+        matches!(b.exit, Exit::Branch { .. })
+            && b.insts.last().is_some_and(|i| {
+                matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz")
+            })
+    }) {
+        return None;
+    }
     let n = p.blocks.len();
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
