@@ -2318,7 +2318,17 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
     fn b914_pipeline_compile_pressure_exact() {
         let host = host().expect("WARP host");
         let device = &host.device;
-        let dxc = dxc().expect("SDK dxc");
+        let imported = std::env::var_os("B914_DXIL_DIR").map(PathBuf::from);
+        let dxc = if imported.is_some() { PathBuf::new() } else { dxc().expect("SDK dxc") };
+        let compile = |dxc: &Path, dir: &Path, src: &str, profile: &str| {
+            let name = format!("{profile}-{}.dxil", blake3::hash(src.as_bytes()).to_hex());
+            if let Some(from) = &imported { return std::fs::read(from.join(name)).expect("verified DXIL fixture"); }
+            let bytes = self::compile(dxc, dir, src, profile);
+            if let Some(out) = std::env::var_os("B914_EXPORT_DIR") {
+                std::fs::write(PathBuf::from(out).join(name), &bytes).unwrap();
+            }
+            bytes
+        };
         let dir = tempfile::tempdir().unwrap();
         // Pending::make uses the prepared PSO cache; unit tests do not initialize it.
         let cache = dir.path().join("pipeline-cache");
