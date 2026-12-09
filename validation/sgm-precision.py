@@ -16,7 +16,7 @@ import time
 ORDER = ("baseline","semantic","semantic","baseline",
          "semantic","baseline","baseline","semantic")
 BASE = "34eab43e7e3d1da599a9542e719b20b663ccf287"
-CANDIDATE = "adc555e3aef79fca687e40f9c1b3f24aa7c1904a"
+CANDIDATE = "d2ac48f225d6eb3572d2ebac02d678fa51ef9322"
 
 
 def digest(path):
@@ -41,12 +41,16 @@ def verify(root):
 	return payload
 
 
-def execute(payload, binary, mode, test, log, ignored=True):
+def execute(payload, binary, mode, test, log, ignored=True, inline_clock=None):
 	env = os.environ.copy()
 	env.update(VICTORY_D3D12_WARP="1", DR15_REPLAY_MODE=mode,
 	           VICTORY_SGM_RUN_STAGING="1" if mode=="semantic" else "0",
 	           VICTORY_HEAP_DEDUP="0", VICTORY_HEAP_JOURNAL="0",
 	           VICTORY_DXC=str((payload/"dxc.exe").resolve()))
+	if inline_clock is not None:
+		env["VICTORY_SGM_INLINE_CLOCK"] = "1" if inline_clock else "0"
+	else:
+		env.pop("VICTORY_SGM_INLINE_CLOCK", None)
 	args = [str((payload/f"{binary}.exe").resolve()),test,"--exact","--nocapture","--test-threads=1"]
 	if ignored:
 		args.append("--ignored")
@@ -85,8 +89,8 @@ def validate_precision(path, mode):
 	return observations
 
 
-def replay(payload,binary,mode,path):
-	s = execute(payload,binary,mode,"host::dr15_precision_replay_exact",path)
+def replay(payload,binary,mode,path,inline_clock=None):
+	s = execute(payload,binary,mode,"host::dr15_precision_replay_exact",path,inline_clock=inline_clock)
 	assert s.count(f"DR15_REPLAY_EXACT mode={mode} frames=1024 warmup=16 bytes=1048576")==1
 	return validate_precision(path,mode)
 
@@ -117,11 +121,11 @@ def screen(payload,out):
 	for i, mode in enumerate(ORDER[:4]):
 		log = out/f"small-burst-{i}.log"
 		replay(payload,mode,mode,log)
-		txt = log.read_text(encoding="utf-8",errors="replace")
-		values = []
-		for line in txt.splitlines():
-			if f"DR15_SAMPLE mode={mode} scenario=burst " in line:
-				values.append(int(dict(re.findall(r"(\w+)=([\w.]+)",line))["wall_ns"]))
+		# Use the canonical parser: sample scenarios are numeric, summaries named.
+		spec = importlib.util.spec_from_file_location("assessor",payload/"dr15-replay-assess.py")
+		assessor = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(assessor)
+		values = [row["wall_ns"] for row in assessor.load_block(log,mode)["burst"]]
 		assert len(values) == 256
 		burst.append((mode, values))
 	def p95(values):
@@ -130,7 +134,23 @@ def screen(payload,out):
 	c = [p95(v) for m,v in burst if m=="semantic"]
 	pb = p95([x for m,v in burst if m=="baseline" for x in v])
 	pc = p95([x for m,v in burst if m=="semantic" for x in v])
-	print(f"DR15_SMALL_BURST_SCREEN p95_baseline={b} p95_candidate={c} pooled_delta_pct={(pc/pb-1)*100:.6f} paired_delta_pct={statistics.mean([c[0]/b[0]-1,c[1]/b[1]-1])*100:.6f} diagnostic=1",flush=True)
+	print(f"DR15_SMALL_BURST_SCREEN p95_baseline={b} p95_candidate={c} pooled_delta_pct={(pc/pb-1)*100:.6f} paired_delta_pct={(statistics.mean(c)/statistics.mean(b)-1)*100:.6f} diagnostic=1",flush=True)
+
+	# isolate the new completion path with staging active in both arms
+	clock_order = (False,True,True,False,True,False,False,True)
+	clock_rows = []
+	for i,enabled in enumerate(clock_order):
+		log = out/f"inline-clock-{i}.log"
+		replay(payload,"semantic","semantic",log,inline_clock=enabled)
+		clock_rows.append(assessor.load_block(log,"semantic"))
+	for scenario in assessor.SCENARIOS:
+		for metric in ("p95","wall_ns","gpu_interval_us","prep_us"):
+			values = [assessor.value(r[scenario],metric) for r in clock_rows]
+			before = [v for v,e in zip(values,clock_order) if not e]
+			after = [v for v,e in zip(values,clock_order) if e]
+			base_pool = assessor.value([x for r,e in zip(clock_rows,clock_order) if not e for x in r[scenario]],metric)
+			cand_pool = assessor.value([x for r,e in zip(clock_rows,clock_order) if e for x in r[scenario]],metric)
+			print("SGM_INLINE_CLOCK",json.dumps(dict(scenario=scenario,metric=metric,off=before,on=after,paired_pct=(statistics.mean(after)/statistics.mean(before)-1)*100 if statistics.mean(before) else None,pooled_pct=(cand_pool/base_pool-1)*100 if base_pool else None)),flush=True)
 
 
 def block(payload,out,index):
