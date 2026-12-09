@@ -7373,6 +7373,9 @@ float4 lit() : SV_Target { return 1.0; }
                         let(mut allocator,mut list)=(null,null);
                         assert_eq!(crate::list::create_allocator(null,0,&allocator_iid,&mut allocator),S_OK);
                         assert_eq!(crate::list::create_list(null,0,0,allocator,null,&list_iid,&mut list),S_OK);
+                        if physical {
+                            println!("DEV2_724_PRE_COPY placed={placed} base={:#x} capacity={capacity} start={:#x} len={len} range_placeable={}", data as usize, at as usize, crate::um::placeable(at as u64,len));
+                        }
                         let count = crate::host::dev2_staged_texture_source_count();
                         slot::<Copy>(list,0x80)(list,&to,0,0,0,&from,null.cast());
                         assert_eq!(crate::host::dev2_staged_texture_source_count() - count, u64::from(placed), "actual staged place_source activation");

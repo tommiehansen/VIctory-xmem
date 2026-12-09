@@ -567,12 +567,26 @@ unsafe fn wait_after_compute_copy(
 /// The host copy of `[src, src + len)` if shaders write it: what it holds at
 /// a place in a list is not what title memory holds at submission.
 fn shaders_own(src: usize, len: usize) -> Option<std::sync::Arc<Shadow>> {
-    if crate::um::placeable(src as u64, len as u64)
-        && let Some(placed) = crate::shadow::find(src as u64, len as u64).filter(|s| s.in_place())
-    {
-        return Some(placed);
+    let placeable = crate::um::placeable(src as u64, len as u64);
+    #[cfg(test)]
+    let report = |stage: &str, found: Option<&Shadow>| {
+        if std::env::var("DEV2_724_UM_AMD").as_deref() == Ok("1") {
+            println!("DEV2_724_SOURCE stage={stage} src={src:#x} len={len} placeable={placeable} found={} in_place={}",
+                found.is_some(), found.is_some_and(|s| s.in_place()));
+        }
+    };
+    if placeable {
+        let found = crate::shadow::find(src as u64, len as u64);
+        #[cfg(test)]
+        report("find", found.as_deref());
+        if let Some(placed) = found.filter(|s| s.in_place()) {
+            return Some(placed);
+        }
     }
-    crate::shadow::peek(src as u64, len as u64).filter(|s| s.in_place())
+    let found = crate::shadow::peek(src as u64, len as u64);
+    #[cfg(test)]
+    report("peek", found.as_deref());
+    found.filter(|s| s.in_place())
 }
 
 impl HostList {
@@ -718,7 +732,12 @@ impl HostList {
     pub(crate) fn place_source(&self, src: usize, len: usize) -> Option<ID3D12Resource> {
         let host = host()?;
         let from = shaders_own(src, len)?;
-        let between = self.between(host, len as u64)?;
+        let between = self.between(host, len as u64);
+        #[cfg(test)]
+        if std::env::var("DEV2_724_UM_AMD").as_deref() == Ok("1") {
+            println!("DEV2_724_SOURCE stage=between src={src:#x} len={len} allocated={}", between.is_some());
+        }
+        let between = between?;
         if !from.in_place() {
             from.refresh(self, src as u64, len as u64);
         }
