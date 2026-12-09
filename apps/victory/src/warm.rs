@@ -43,6 +43,27 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
+// The same scope is used when queuing work and checking its completion.
+fn requested_keys<'a>(
+    keys: &'a [String],
+    early: &HashSet<&str>,
+    used: bool,
+) -> Vec<(usize, &'a str)> {
+    keys.iter()
+        .enumerate()
+        .map(|(n, key)| (n, key.as_str()))
+        .filter(|&(_, key)| !used || early.contains(key))
+        .collect()
+}
+
+fn sort_requested(all: &mut [usize], keys: &[String], early: &HashSet<&str>, used: bool) {
+    if used {
+        all.sort_by_key(|&n| &keys[n]);
+    } else {
+        all.sort_by_cached_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    }
+}
+
 pub fn run(
     jobs: Option<usize>,
     limit: Option<usize>,
@@ -97,21 +118,23 @@ pub fn run(
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     // Those earlier runs drew with first, the others in no order (by key).
-    let mut all: Vec<usize> = (0..keys.len())
-        .filter(|&n| {
-            let key = keys[n].as_str();
+    let requested = requested_keys(&keys, &early, used);
+    let mut all: Vec<usize> = requested
+        .iter()
+        .copied()
+        .filter(|&(n, key)| {
             if bad.contains(key) || given_up.contains(key) {
                 return false;
             }
             if let Some(native) = &native {
                 !native.contains(key)
             } else {
-                (again || !done.contains(&(stamp(n).as_str(), key)))
-                    && (!used || early.contains(key))
+                again || !done.contains(&(stamp(n).as_str(), key))
             }
         })
+        .map(|(n, _)| n)
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    sort_requested(&mut all, &keys, &early, used);
     all.truncate(limit.unwrap_or(usize::MAX));
     let jobs = jobs.unwrap_or_else(known::preparation_jobs).max(1);
     println!(
@@ -227,9 +250,9 @@ pub fn run(
             .collect();
         let refused_now = std::fs::read_to_string(&refused_file).unwrap_or_default();
         let refused_now = refusals(&refused_now, &revision);
-        let absent: Vec<&str> = keys
+        let absent: Vec<&str> = requested
             .iter()
-            .map(String::as_str)
+            .map(|&(_, key)| key)
             .filter(|k| !durable.contains(*k) && !bad_now.contains(k))
             .collect();
         let missing = absent
@@ -241,13 +264,19 @@ pub fn run(
             "{missing} native pipelines still missing; rerun play to resume"
         );
         println!(
-            "{} of {} native pipelines on disk ({} skipped as bad/hung, {} refused by the host)",
-            keys.iter().filter(|k| durable.contains(k.as_str())).count(),
-            keys.len(),
-            bad_now.len(),
+            "{} of {} {}native pipelines on disk ({} skipped as bad/hung, {} refused by the host)",
+            requested.iter().filter(|&&(_, k)| durable.contains(k)).count(),
+            requested.len(),
+            if used { "requested " } else { "" },
+            if used {
+                requested.iter().filter(|&&(_, k)| bad_now.contains(k)).count()
+            } else {
+                bad_now.len()
+            },
             absent.len() - missing
         );
-        if missing == 0 && limit.is_none() {
+        // A successful partial warm is not proof that the full cache is complete.
+        if !used && missing == 0 && limit.is_none() {
             prune_sets(&dir);
         }
     }
@@ -604,8 +633,96 @@ fn make(dir: &Path, these: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn batch12_catalog_production_exact() {
+        let hashes: [[u8; 32]; 8] = [[0x5c,0xf0,0x0d,0xc3,0x90,0x42,0xed,0xaf,0x0b,0xce,0x07,0x9f,0x28,0xf9,0x1b,0x11,0xa4,0x47,0xb2,0x0d,0x41,0x8c,0x51,0x8b,0x57,0x55,0x69,0x63,0xbf,0x92,0xc5,0x00],[0x17,0xaf,0x15,0xc4,0x01,0x5c,0xb4,0xb6,0x03,0x9a,0x47,0x25,0x82,0x78,0x93,0x1d,0xde,0x63,0x7a,0xcc,0x55,0x2a,0x7b,0x82,0xe2,0x6d,0x9b,0xc7,0x28,0x49,0xd0,0x3f],[0x55,0x67,0x9a,0x05,0x47,0x64,0x9d,0x0b,0x0e,0xee,0x4e,0x85,0xb8,0x08,0x44,0xcb,0x86,0x36,0x07,0x96,0xb8,0xfe,0xc6,0x65,0x12,0x8d,0x22,0xc0,0x83,0x50,0xb2,0xc5],[0x92,0x09,0x77,0x7e,0x8f,0xac,0xe9,0xdd,0xcb,0xbc,0xbc,0x21,0x1f,0x1b,0xcb,0x05,0x66,0x74,0x09,0xa0,0x6c,0xe1,0xb8,0x24,0xa7,0x20,0xef,0xc1,0x4b,0x11,0xcb,0xd8],[0x42,0xf7,0x17,0xf1,0xb4,0xd1,0x8e,0x94,0x39,0x84,0x28,0x38,0x3c,0x60,0x64,0x4a,0x4a,0xa8,0x7f,0x22,0xc5,0x7c,0x51,0x51,0x3a,0x0c,0xd8,0x90,0x39,0x6c,0x9a,0xb1],[0xfd,0xd5,0x6d,0x97,0xa8,0x06,0xbc,0xca,0xd1,0x7f,0xcb,0xaf,0x17,0xe1,0x29,0xf6,0xd2,0xc2,0xc2,0x66,0x11,0x58,0x1d,0x80,0x3e,0x7c,0xc2,0xa8,0xf6,0x46,0xf5,0xf4],[0x1c,0x4b,0x3c,0x05,0x47,0xe3,0xe6,0xfa,0x61,0x43,0xf7,0x1c,0x29,0x8d,0x9f,0xbf,0xc7,0x19,0xfe,0x93,0xbc,0xd9,0x13,0x3c,0xd3,0xae,0x33,0x92,0x4f,0x44,0x48,0x29],[0x89,0xd0,0x8e,0x56,0x18,0x97,0xd4,0xe5,0xde,0x61,0x55,0xb4,0xf4,0x51,0xdf,0x4b,0xfe,0x48,0xd9,0x2f,0x60,0x6d,0x5e,0xbf,0x47,0x45,0xd4,0xa6,0x3a,0x63,0x19,0x2f]];
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("known-pipelines.bin");
+        let mut bytes = Vec::new();
+        let mut expected = Vec::new();
+        let mut revised = HashSet::new();
+        for i in 0..88481usize {
+            let id = ((if i > 0 && i % 997 == 0 { i - 1 } else { i }) as u128)
+                .wrapping_mul(0x0123456789abcdef0123456789abcdef);
+            let mut entry = id.to_le_bytes().to_vec();
+            if i % 101 == 0 {
+                entry.truncate(i % 16);
+                expected.push(String::new());
+            } else {
+                expected.push(entry.iter().map(|b| format!("{b:02x}")).collect::<String>());
+                if i % 103 == 0 {
+                    entry.extend([3,5,1,2,3,4]);
+                } else {
+                    entry.push(1);
+                    entry.push(5);
+                    if i % 13 == 0 {
+                        entry.extend(hashes[(i / 13) % 8]);
+                        revised.insert(i);
+                    } else {
+                        entry.extend([0u8;32]);
+                    }
+                    entry.push(0);
+                }
+            }
+            bytes.extend((entry.len() as u32).to_le_bytes());
+            bytes.extend(entry);
+        }
+        bytes.extend(100u32.to_le_bytes());
+        bytes.extend([1,2,3]);
+        std::fs::write(&file, bytes).unwrap();
+        let (actual, actual_revised) = known::warm_catalog(dir.path());
+        assert_eq!(actual, expected);
+        assert_eq!(actual_revised, revised);
+        println!("BATCH12_CATALOG_EXACT records={} revised={}",actual.len(),actual_revised.len());
+        std::fs::write(&file, []).unwrap();
+        assert_eq!(known::warm_catalog(dir.path()), (Vec::new(),HashSet::new()));
+    }
+
+    #[test]
+    fn batch12_sort_production_exact() {
+        let mut keys: Vec<String> = (0..88481u128).map(|i|
+            format!("{:032x}",i.wrapping_mul(0x0123456789abcdef0123456789abcdef))).collect();
+        for i in (997..keys.len()).step_by(997) { keys[i]=keys[i-1].clone(); }
+        for early_count in [0usize,2337,88481] {
+            let early: HashSet<&str>=(0..early_count).map(|i|keys[(i*37)%keys.len()].as_str()).collect();
+            for used in [false,true] {
+                for cached in [false,true] {
+                    let mut all: Vec<usize>=requested_keys(&keys,&early,used).into_iter()
+                        .filter(|&(i,_)| !cached || i%10==0)
+                        .map(|(i,_)|i).collect();
+                    let mut expected=all.clone();
+                    expected.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+                    sort_requested(&mut all,&keys,&early,used);
+                    assert_eq!(all,expected);
+                    println!("BATCH12_SORT_EXACT early={early_count} used={used} cached={cached} count={}",all.len());
+                }
+            }
+        }
+    }
+
+
     use super::*;
     use std::os::windows::process::CommandExt;
+
+    #[test]
+    fn used_warm_scope_covers_queue_and_native_completion() {
+        let keys = ["unused", "drawn", "cached", "bad", "refused"].map(String::from);
+        let early = HashSet::from(["drawn", "cached", "bad", "refused", "obsolete"]);
+        let durable = HashSet::from(["cached"]);
+        let bad = HashSet::from(["bad"]);
+        let refused = HashSet::from(["refused"]);
+        let requested = requested_keys(&keys, &early, true);
+        assert_eq!(requested, [(1, "drawn"), (2, "cached"), (3, "bad"), (4, "refused")]);
+        let queued: Vec<_> = requested.iter().copied()
+            .filter(|&(_, k)| !durable.contains(k) && !bad.contains(k) && !refused.contains(k))
+            .collect();
+        assert_eq!(queued, [(1, "drawn")]);
+        let durable = HashSet::from(["cached", "drawn"]);
+        assert!(requested.iter().all(|&(_, k)| durable.contains(k) || bad.contains(k) || refused.contains(k)));
+        assert_eq!(requested_keys(&keys, &early, false).len(), keys.len());
+        assert!(requested_keys(&keys, &HashSet::new(), true).is_empty());
+        assert_eq!(requested_keys(&keys, &HashSet::new(), false).len(), keys.len());
+    }
 
     fn fake_child(script: &str, stdout: Stdio) -> Result<Child> {
         let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");

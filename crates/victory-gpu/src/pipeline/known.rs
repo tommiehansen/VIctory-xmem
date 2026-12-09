@@ -400,12 +400,19 @@ pub fn warm_catalog(dir: &Path) -> (Vec<String>, HashSet<usize>) {
     let mut revised = HashSet::new();
     walk_pipelines(dir, |n, entry| {
         keys.push(
-            entry
-                .get(..16)
-                .unwrap_or_default()
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect(),
+            {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                if let Some(id) = entry.get(..16) {
+                    let mut bytes = [0u8; 32];
+                    for (i, &b) in id.iter().enumerate() {
+                        bytes[2 * i] = HEX[(b >> 4) as usize];
+                        bytes[2 * i + 1] = HEX[(b & 15) as usize];
+                    }
+                    String::from_utf8(bytes.to_vec()).expect("ASCII hex")
+                } else {
+                    String::new()
+                }
+            },
         );
         if let Some((&count, tail)) = entry.get(16..).and_then(|tail| tail.split_first())
             && tail
