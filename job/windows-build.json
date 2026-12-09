@@ -1,9 +1,12 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "636dd30492d63cba94b52e41e6205f7f17474de0",
-  "candidate": "d627426689fbeed70fa8e253a516d414b69c7677",
-  "production": "4e31a98a8eeefea082ac656ff39b341cae7c5ff7",
+  "source_repository": "lobomfz/VIctory-xmem",
+  "baseline": "2f9ebc5de77c9499e0b852e67ba61fd866a7bd89",
+  "candidate": "298d1199eeb2b1af54caf9759fd83f663678ac15",
+  "test_family": "811 Windows production qualification",
   "inputs": {
-    "job/windows.ps1": "7f6ba65c5429134b908fc0f66ae940f755a426af"
+    "job/patch.py": "5b165880adfd2121b556158d4a456804a43f87d0",
+    "job/warm-tests.rs": "586a3026d1b685d9597f7b9c7a8aeda1de67922b",
+    "job/windows.ps1": "309ac20a5c0e1604b0a091c802e8fb39136ae9e3"
   }
 }
