@@ -4326,3 +4326,147 @@ mod barycentric_tests {
         assert!(!super::container::signature(&xw, false).is_empty());
     }
 }
+
+
+#[cfg(test)]
+mod dev2_skip_full_path {
+    use super::*;
+    use crate::native::{ComputeIo, ResourceType, RootParam, StageIo, UsedResource};
+    use std::{hint::black_box, time::Instant};
+
+const S_ENDPGM: u32 = 0xBF81_0000;
+
+/// 64 threads in one console wave. Each thread t holds the bit `1 << (t >> 1)`; the threads
+/// below s0 (a root constant) OR theirs over the wave inside `if (t < s0) { ... }` and store
+/// the result to dword 0 of the raw UAV.
+/// `skip`: the branch past the body when no thread is below s0: `s_cbranch_execz`, or
+/// `s_cbranch_scc0` on the SCC `s_and_saveexec` sets ("some lane is left").
+fn program(skip: u32) -> NativeProgram {
+    let mut words = vec![
+        0x7E0A_0281, // v_mov_b32 v5, 1
+        0x2C0C_0081, // v_lshrrev_b32 v6, 1, v0
+        0x340E_0B06, // v_lshlrev_b32 v7, v6, v5
+        0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+        0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+        skip | 23,   // the branch to the restore of EXEC
+    ];
+    words.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+    words.extend_from_slice(&[
+        0x7E00_0207, // v_mov_b32 v0, s7
+        0x38 << 26 | 0x1C << 18,
+        0x80 << 24 | 2 << 16, // buffer_store_dword v0, off, s[8:11], 0
+        0xBEFE_040C,          // s_mov_b64 exec, s[12:13]
+    ]);
+    native(&words)
+}
+
+/// A wave64 compute program of 64 threads (one console wave; the thread index in v0) with 4
+/// root constants in s0..s3 and a raw UAV's descriptor in s[8:11], then `body`.
+fn native(body: &[u32]) -> NativeProgram {
+    native_of(body, true, 64)
+}
+
+/// The same for a console of 32-lane waves when `wave64` is not set, with `threads` threads.
+fn native_of(body: &[u32], wave64: bool, threads: u32) -> NativeProgram {
+    let mut words = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 2,
+        125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+    ];
+    words.extend_from_slice(body);
+    words.push(S_ENDPGM);
+    NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+            threads: [threads, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    }
+}
+
+
+
+    fn compile(native: &NativeProgram) -> Result<HostShader, ShaderError> {
+        let bytes = crate::dxbc::build(&[]);
+        let c = Container::parse(&bytes)?;
+        let p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+        let st = structure::structure(&p)?;
+        let io = io::raise(&p, native)?;
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
+        emit_with_retries(&c, native, &p, &st, &io, &res)
+    }
+
+    fn digest(r: Result<HostShader, ShaderError>) -> String {
+        match r {
+            Ok(s) => format!("ok:{}", blake3::hash(&s.dxil).to_hex()),
+            Err(e) => format!("error:{e:?}"),
+        }
+    }
+
+    #[test]
+    fn replay() {
+        let was = lower::TEST_HOST_WAVE.replace(Some(32));
+        // Reuse the two actual wave64 regression fixtures, differing only in branch kind.
+        let fixtures = [program(0xBF85_0000), program(0xBF88_0000)];
+        let mut exercised = 0;
+        for (index, fixture) in fixtures.iter().enumerate() {
+            ir::dev2_skip_mode(true);
+            let before = digest(compile(fixture));
+            let original_counts = ir::dev2_skip_counts();
+            ir::dev2_skip_mode(false);
+            let after = digest(compile(fixture));
+            let counts = ir::dev2_skip_counts();
+            assert_eq!(before, after);
+            assert_eq!(original_counts, counts);
+            exercised += counts.0;
+            println!("DEV2_FULL_EXACT fixture={index} calls={} no_exec={} digest={after}",counts.0,counts.1);
+            for round in 0..8 {
+                let order = if round % 2 == 0 { [true,false,false,true,true,true] }
+                    else { [true,true,false,true,true,false] };
+                let ns = order.map(|original| {
+                    ir::dev2_skip_mode(original);
+                    let start = Instant::now();
+                    let out = black_box(compile(black_box(fixture)));
+                    let elapsed = start.elapsed().as_nanos();
+                    assert_eq!(digest(out), before);
+                    elapsed
+                });
+                println!("DEV2_FULL_TIMING fixture={index} round={round} original={order:?} ns={ns:?}");
+            }
+        }
+        ir::dev2_skip_mode(false);
+        lower::TEST_HOST_WAVE.set(was);
+        println!("DEV2_FULL_ACTIVATION calls={exercised}");
+    }
+}
