@@ -1,0 +1,13 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "candidate": "ddbe0de727ae68e8fb6a64f18733a67fb6cfa890",
+  "test_family": "925-ml-framegen-windows",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/framegen.rs": "6c3dd7b3e3126ef6d61958373ac225d294b9086a",
+    "crates/victory-gpu/src/framegen/camera.rs": "b8c2c4c189a08536dbf049eb03fe880b1323b1f1",
+    "crates/victory-gpu/src/draw.rs": "146fda547a11cf577d260fa6cb824c0fe1a980f0",
+    "crates/victory-gpu/src/external.rs": "1a74b6eefe978e315663eccc0bafd88c22068f55",
+    "apps/victory/src/run.rs": "6fe5714d0089d656f938d9c0a7c27239283a7ca7"
+  },
+  "scope": "Windows GPU framegen unit tests with mocked provider queries and application cargo check; no title execution or real ML provider"
+}
