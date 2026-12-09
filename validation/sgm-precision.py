@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Fixed, full-evidence precision replay; original assessment is retained."""
 import argparse
+import ctypes
+from ctypes import wintypes
 import hashlib
 import importlib.util
 import json
@@ -41,6 +43,32 @@ def verify(root):
 	return payload
 
 
+# timing telemetry is captured outside the benchmark's measured intervals.
+def filetime_ticks(value):
+	return (value.dwHighDateTime << 32) | value.dwLowDateTime
+
+
+def system_times():
+	idle, kernel, user = (wintypes.FILETIME() for _ in range(3))
+	k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+	k32.GetSystemTimes.argtypes = [ctypes.POINTER(wintypes.FILETIME)] * 3
+	k32.GetSystemTimes.restype = wintypes.BOOL
+	if not k32.GetSystemTimes(ctypes.byref(idle),ctypes.byref(kernel),ctypes.byref(user)):
+		raise ctypes.WinError(ctypes.get_last_error())
+	return tuple(filetime_ticks(v) for v in (idle,kernel,user))
+
+
+def child_times(proc):
+	created, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
+	k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+	k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+	k32.GetProcessTimes.restype = wintypes.BOOL
+	if not k32.GetProcessTimes(wintypes.HANDLE(int(proc._handle)),
+		ctypes.byref(created),ctypes.byref(exited),ctypes.byref(kernel),ctypes.byref(user)):
+		raise ctypes.WinError(ctypes.get_last_error())
+	return filetime_ticks(kernel),filetime_ticks(user)
+
+
 def execute(payload, binary, mode, test, log, ignored=True):
 	env = os.environ.copy()
 	env.update(VICTORY_D3D12_WARP="1", DR15_REPLAY_MODE=mode,
@@ -50,12 +78,36 @@ def execute(payload, binary, mode, test, log, ignored=True):
 	args = [str((payload/f"{binary}.exe").resolve()),test,"--exact","--nocapture","--test-threads=1"]
 	if ignored:
 		args.append("--ignored")
+	system_before=system_times()
 	begin = time.monotonic_ns()
 	with log.open("wb") as stream:
-		r = subprocess.run(args,env=env,stdout=stream,stderr=subprocess.STDOUT,
-		                   creationflags=subprocess.ABOVE_NORMAL_PRIORITY_CLASS,timeout=90)
+		with subprocess.Popen(args,env=env,stdout=stream,stderr=subprocess.STDOUT,
+		                      creationflags=subprocess.ABOVE_NORMAL_PRIORITY_CLASS) as r:
+			try:
+				r.wait(timeout=90)
+			except subprocess.TimeoutExpired:
+				r.kill()
+				r.wait()
+				raise
+			end=time.monotonic_ns()
+			system_after=system_times()
+			kernel,user=child_times(r)
+			exit_code=r.returncode
+	delta=[b-a for a,b in zip(system_before,system_after)]
+	assert all(v>=0 for v in delta)
+	# GetSystemTimes includes idle in kernel time, and counts all logical CPUs.
+	busy_ticks=delta[1]+delta[2]-delta[0]
+	wall_ns=end-begin
+	assert wall_ns>0 and busy_ticks>=0
+	telemetry=dict(binary=binary,mode=mode,test=test,wall_ns=wall_ns,
+		child_kernel_100ns=kernel,child_user_100ns=user,system_idle_100ns=delta[0],
+		system_kernel_100ns=delta[1],system_user_100ns=delta[2],
+		other_busy_100ns=busy_ticks-kernel-user,cpu_count=os.cpu_count(),
+		priority="ABOVE_NORMAL",exit_code=exit_code,
+		host=os.environ.get("COMPUTERNAME"),processor=os.environ.get("PROCESSOR_IDENTIFIER"))
+	log.with_suffix(".telemetry.json").write_text(json.dumps(telemetry,indent=2)+"\n")
 	s = log.read_text(encoding="utf-8",errors="replace")
-	if r.returncode or "test result: ok. 1 passed; 0 failed;" not in s:
+	if exit_code or "test result: ok. 1 passed; 0 failed;" not in s:
 		print(s[-12000:])
 		raise RuntimeError(f"{log}: failed or missing exact test")
 	print(f"{log.name}: {((time.monotonic_ns()-begin)/1e9):.2f}s",flush=True)
