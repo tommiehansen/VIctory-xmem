@@ -1,9 +1,9 @@
 import os,pathlib,subprocess,json,hashlib,shutil,re
-root=pathlib.Path(os.environ['RUNNER_TEMP'])/'dev-864-fd3fb8f3-source'
+root=pathlib.Path(os.environ['RUNNER_TEMP'])/'dev-937-exact-delivery-source'
 payload=pathlib.Path(os.environ['CI_ARTIFACT_DIR'])
 root.mkdir()
 env=dict(os.environ,VICTORY_WARP='1',VICTORY_D3D12_WARP='1',VICTORY_AMBIENT='constant:0.25',VICTORY_BVH_BUILDER='0',VICTORY_AMBIENT_RT='0',CARGO_INCREMENTAL='0',CARGO_TARGET_DIR=str(root/'target'))
-pin='ae1fdac6adb71edf263d98c62dbecbb0e7533ff6'
+pin='2f256cc6e1704a7ede55d630d782c48e1f75e8dd'
 tree=root/'candidate';tree.mkdir()
 def git(*args):return subprocess.check_output(['git','-C',str(tree),*args],text=True).strip()
 def save(p,s):p.write_text(s,encoding='utf-8',newline='\n')
@@ -11,7 +11,7 @@ git('init','-q');git('config','core.autocrlf','false')
 git('fetch','--no-tags','--depth=1','https://github.com/tommiehansen/VIctory-xmem.git',pin)
 git('checkout','--detach','FETCH_HEAD')
 assert git('rev-parse','HEAD')==pin
-pins={"ambient.rs":"e4e949b5f4b872a99986d256e26a1a997ae6946e","descriptor/host.rs":"fe19b1c1937e4ab7aa55f7df0137898ce8f9bf00","draw.rs":"85c199c2947199e0c3ae0609ab37df179989a86b","pipeline.rs":"a3e79691dec8a0b326e1f7e1793dd12f54ab75cc","resource.rs":"c5ee0d4610a053ce103cd29b4b486c6e5e21baae"}
+pins={"ambient.rs":"e13d9197a44bf11afbed7f9c4e9b71c77103d816","descriptor/host.rs":"fe19b1c1937e4ab7aa55f7df0137898ce8f9bf00","draw.rs":"31b01d6ad54b54d507a3f86d8f34ce97dff52756","pipeline.rs":"891cf24bfeec132c214c5f8b726c0a9d7e24e93a","resource.rs":"9c0d24e85565987673d35da196c77f8796e22fb2"}
 for path,blob in pins.items():assert git('hash-object','crates/victory-gpu/src/'+path)==blob,path
 for features in [[],['--features','diagnostics']]:
     subprocess.run(['cargo','check','--locked','-p','victory-gpu','--all-targets',*features],cwd=tree,env=env,check=True)
