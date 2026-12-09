@@ -1026,10 +1026,18 @@ fn menu_confirmation_eligible(id: u32, state: u32) -> bool {
     ].contains(&id)
 }
 
+fn resolve_menu_with<T>(
+    menu: &[u32],
+    play: &[u32],
+    mut resolve: impl FnMut(&[u32], bool) -> Option<T>,
+) -> Option<T> {
+    resolve(menu, false)
+        .or_else(|| resolve(menu, true))
+        .or_else(|| resolve(play, false))
+}
+
 fn resolve_menu_sources(base: usize, menu: &[u32], play: &[u32]) -> Option<(u32, Vec<(u32, bool, f32)>)> {
-    resolve_active_sources(base, menu)
-        .or_else(|| resolve_sources(base, menu, true))
-        .or_else(|| resolve_active_sources(base, play))
+    resolve_menu_with(menu, play, |actions, fallback| resolve_sources(base, actions, fallback))
 }
 
 fn resolve_sources(base: usize, actions: &[u32], menu_fallback: bool) -> Option<(u32, Vec<(u32, bool, f32)>)> {
@@ -1594,7 +1602,6 @@ pub fn start(base: usize) {
 mod tests {
     use super::*;
 
-    /// Ids read from the title's action table (bindings dump 2026-11-27).
     #[test]
     fn menu_confirmation_fallback_is_limited_to_confirm_and_cancel() {
         for id in [
@@ -1619,6 +1626,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn menu_resolution_preserves_active_priority_and_never_relaxes_play() {
+        let menu = [1];
+        let play = [2];
+        for hit in 0..=3 {
+            let mut seen = Vec::new();
+            let result = resolve_menu_with(&menu, &play, |ids, fallback| {
+                seen.push((ids[0], fallback));
+                (seen.len() == hit).then_some(ids[0])
+            });
+            assert_eq!(seen, [(1, false), (1, true), (2, false)][..if hit == 0 { 3 } else { hit }]);
+            assert_eq!(result, match hit { 1 | 2 => Some(1), 3 => Some(2), _ => None });
+        }
+    }
+
+    /// Ids read from the title's action table (bindings dump 2026-11-27).
     #[test]
     fn names_hash_to_the_titles_action_ids() {
         assert_eq!(joaat("INPUT_MOVE_UD"), 0xfda8_3190);
