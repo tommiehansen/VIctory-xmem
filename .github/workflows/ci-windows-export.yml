@@ -1,4 +1,4 @@
-name: SGM canonical current-main 3 percent qualification
+name: SGM release source export and exact correctness screen
 on:
   push:
     branches: ['ci-windows/**']
@@ -83,47 +83,4 @@ jobs:
         if: always()
         with:
           name: sgm-3pct-screen
-          path: evidence/
-  block:
-    needs: screen
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        job: [0,1,2,3]
-    runs-on: windows-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-input
-          path: windows-output
-      - name: Fixed 4 paired blocks plus A/A, no compilation
-        run: python validation/sgm-3pct.py block --job ${{ matrix.job }}
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: sgm-3pct-block-${{ matrix.job }}
-          path: evidence/
-  assess:
-    needs: block
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-input
-          path: windows-output
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: sgm-3pct-block-*
-          path: blocks
-      - name: Observed 3 percent hard cap and retained strict statistical diagnostics
-        run: python validation/sgm-3pct.py assess --inputs blocks/sgm-3pct-block-0 blocks/sgm-3pct-block-1 blocks/sgm-3pct-block-2 blocks/sgm-3pct-block-3
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: sgm-3pct-assessment
           path: evidence/

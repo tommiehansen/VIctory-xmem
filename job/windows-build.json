@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "f0e2f74f5898207917c02ef2bb22b28c22efc8b7",
-  "baseline": "88a344e4ec316ec10265acb90fcbd71cf72c86f5",
-  "test_family": "Canonical inline singleton direct plan and vector staging; exact default-off/fallback; fixed 16 paired blocks and matched A/A; 3% observed cap",
+  "candidate": "e4febb220b0a31f00daf44d095d46603ba13192f",
+  "baseline": "54514c2963ef2e49239240030640c1fea81d45e5",
+  "test_family": "Tagged canonical immutable send plans: source-specific exact Windows export and correctness screen; separate mandatory paired WARP and physical qualification",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "e1575ea3325ea9e455e4c88042555770bcad1b07",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
-    "crates/victory-gpu/src/host/send.rs": "23ac88839334c384db673b85198311272e559d23"
+    "crates/victory-gpu/src/host/send.rs": "5f9e7c5b9e83951f04034371f8a1abf289451308"
   },
   "inputs": {
-    "job/windows.ps1": "308d14cb2dfd6fbfb10182795e52f62136469799"
+    "job/windows.ps1": "477f8c91412b0139e9d3accbb71d6b5aee77f3de"
   }
 }
