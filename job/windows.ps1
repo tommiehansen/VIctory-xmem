@@ -3,11 +3,11 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
-git init -q "$RUNNER_TEMP/guest-um-source-baseline"
-cd "$RUNNER_TEMP/guest-um-source-baseline"
-git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 4c7e381b2a5276c40881d88604b98d749d087ea3
+git init -q "$RUNNER_TEMP/guest-um-direct-current"
+cd "$RUNNER_TEMP/guest-um-direct-current"
+git fetch --depth=1 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 9da55d5f1c9c2f8395527bacb6ba13e32eaf4bf7
 git checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "4c7e381b2a5276c40881d88604b98d749d087ea3"
+test "$(git rev-parse HEAD)" = "9da55d5f1c9c2f8395527bacb6ba13e32eaf4bf7"
 git rev-parse HEAD > "$out/candidate.source.txt"
 sha256sum crates/victory-gpu/src/{resource.rs,host.rs,host/place.rs,list.rs,um.rs,shadow.rs} > "$out/candidate.source.sha256"
 rustc -Vv > "$out/toolchain.txt"
@@ -17,10 +17,14 @@ cp "$exe" "$out/candidate.exe"
 "$out/candidate.exe" --list | tr -d '\r' > "$out/test-list.txt"
 name=resource::tests::b10_guest_um_source_admission
 grep -Fx "$name: test" "$out/test-list.txt"
-VICTORY_D3D12_WARP=1 "$out/candidate.exe" --exact "$name" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/lease.warp.log"
-grep -F 'DEV2_724_GUEST_UM_TOTAL physical=false exact=8' "$out/lease.warp.log"
+VICTORY_TEXTURE_DIRECT_SOURCE=0 VICTORY_D3D12_WARP=1 "$out/candidate.exe" --exact "$name" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/lease.warp.log"
+grep -F 'DEV2_724_GUEST_UM_TOTAL physical=false direct=false exact=8' "$out/lease.warp.log"
 test "$(grep -c 'DEV2_724_GUEST_UM_EXACT physical=false placed=false' "$out/lease.warp.log")" -eq 8
 grep -F '1 passed; 0 failed' "$out/lease.warp.log"
+VICTORY_TEXTURE_DIRECT_SOURCE=1 VICTORY_D3D12_WARP=1 "$out/candidate.exe" --exact "$name" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/direct.warp.log"
+grep -F 'DEV2_724_GUEST_UM_TOTAL physical=false direct=true exact=8' "$out/direct.warp.log"
+test "$(grep -c 'DEV2_724_GUEST_UM_EXACT physical=false placed=false' "$out/direct.warp.log")" -eq 8
+grep -F '1 passed; 0 failed' "$out/direct.warp.log"
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
 if ($LASTEXITCODE -ne 0) { throw "Windows guest UM common-baseline proof failed: $LASTEXITCODE" }
