@@ -2232,3 +2232,85 @@ fn dev2_s4_closed_lds_xor_exact() {
     assert_eq!(cases,12);
     println!("DEV2_S4_CLOSED_LDS_EXACT variants=3 admitted=1 dispatches=12 words=1536");
 }
+
+
+// actual decoded guest LDS tile access, with disjoint output for each workgroup.
+#[test]
+#[ignore = "physical paired shader timing"]
+fn dev2_s4_closed_lds_xor_timing() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("native D3D12 device");
+    let (max_wave, _) = host.translation_caps().expect("wave caps");
+    assert!(max_wave >= 64 && host.runs_wave32());
+    let width = 32u32;
+    for groups in [1024u32, 4096] {
+        for columns in [8u32, 32] {
+            let mut body = vec![
+                vop2(0x1A, 9, k(7), 0),
+                vop2(0x25, 2, 0, 0),
+            ];
+            for col in 0..columns {
+                let mut write = ds(DS_WRITE_B32, 0, 9, 2);
+                write[0] |= 4 * col;
+                body.extend(write);
+            }
+            body.extend([0xBF8C_0000, 0xBF8A_0000]);
+            body.extend([vop2(0x1D, 10, k(31), 0), vop2(0x1A, 10, k(7), 10),
+                vop1(1, 5, k(0))]);
+            for col in 0..columns {
+                let mut read = ds(DS_READ_B32, 7, 10, 0);
+                read[0] |= 4 * col;
+                body.extend(read);
+                body.extend([0xBF8C_0000, vop2(0x25, 5, v(7), 5)]);
+            }
+            body.extend([vop1(1, 14, 7), vop2(0x1A, 14, k(9), 14),
+                vop2(0x1A, 15, k(4), 0), vop2(0x25, 15, v(14), 15)]);
+            for (i, reg) in [5, 0, 9, 14].into_iter().enumerate() {
+                body.extend([0xE070_1000 | 4 * i as u32, 0x8002_0000 | reg << 8 | 15]);
+            }
+            let mut native = native_of(&body, false, width);
+            if let StageIo::Cs(cs) = &mut native.io { cs.rsrc2 |= (8 << 15) | (1 << 7); }
+            native.code.splice(0..0, sop1(3, 7, 5).to_le_bytes());
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("decode");
+            lower::DEV2_LDS_XOR_BASELINE.set(true);
+            let baseline = lowered_sized(&native, &p, &HashSet::new(), max_wave, false).expect("baseline lower").1;
+            lower::DEV2_LDS_XOR_BASELINE.set(false);
+            lower::DEV2_LDS_XOR_HITS.set(0);
+            let candidate = lowered_sized(&native, &p, &HashSet::new(), max_wave, false).expect("candidate lower").1;
+            assert!(lower::DEV2_LDS_XOR_HITS.get() > 0);
+            assert_ne!(baseline.dxil, candidate.dxil);
+            let passes = [baseline, candidate].map(|shader| {
+                let (root, pso) = host.compute_pipeline(&shader).expect("pipeline");
+                (shader, root, pso)
+            });
+            let initial = u32::MAX - 4;
+            let expected: Vec<u32> = (0..groups).flat_map(|group| (0..width).flat_map(move |lane|
+                [initial.wrapping_add(31-lane).wrapping_mul(columns), lane, lane << 7, group * width * 16])).collect();
+            let run = |arm: usize| {
+                let (shader, root, pso) = &passes[arm];
+                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    if let (RootType::Constants, 0, d @ 0..=3) = (u.root, u.slot, u.dword) {
+                        ud[u.index as usize] = [initial, 0, 0, 0][d as usize];
+                    }
+                }
+                let (out, stamps) = host.dispatch_timed(root, pso, &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(4 * width * groups)],
+                    samplers: &[], groups: [groups, 1, 1],
+                }).expect("physical timed dispatch");
+                assert_eq!(out[0], expected, "exact readback width={width} columns={columns} arm={arm}");
+                stamps
+            };
+            for arm in [0, 1, 1, 0] { run(arm); }
+            for block in 0..8 {
+                for (phase, order) in [("AA", [0,0,0,0]), ("AB", if block % 2 == 0 { [0,1,1,0] } else { [1,0,0,1] })] {
+                    for (sample, arm) in order.into_iter().enumerate() {
+                        let (begin,end,frequency,wall) = run(arm);
+                        println!("DEV2_S4_TIMING width={width} groups={groups} columns={columns} block={block} phase={phase} sample={sample} arm={arm} begin={begin} end={end} frequency={frequency} wall_ns={wall} exact_words={}", expected.len());
+                    }
+                }
+            }
+        }
+    }
+    println!("DEV2_S4_TIMING_COMPLETE blocks=32 samples=256");
+}
