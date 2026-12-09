@@ -1,0 +1,22 @@
+name: Dev2 full decoded emission audit
+on:
+  push:
+    branches: [audit/dev2-skip-full-path-20261209]
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: shader-ir-audit
+      - name: Compare original and candidate full decoded emission
+        run: cargo test --locked --release -p victory-shader --lib emit::dev2_skip_full_path::replay -- --exact --nocapture --test-threads=1
