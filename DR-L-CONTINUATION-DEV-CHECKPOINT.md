@@ -1,5 +1,7 @@
 # Dev — current active checkpoint
 
+**NEW user-directed assignment:** [Batch56A compact BC4 history](DEV-PROFILER-BATCH56-BC4-HANDOFF.md), +232.65% actual reconstruction stage / +13.93% full decode. Review #862 first; coordinate complementary BMI2 variant, no duplicate PR or unauthorized external execution.
+
 **New:** [RAGE Batch50B](DEV-BATCH50-RAGE-HANDOFF.md) — +279% proxy, layer/host ownership; eligibility first.
 
 Authority: [P0](DR-LI-UPSTREAM-CUTOVER-P0.md), [Lead register](PHASES-8-10.md), [Batch12](DEV-BATCH12.md), [active Batch12 evidence](DEV-BATCH12-STATUS.md), [Batch11](DEV-BATCH11.md), [Batch11 coordination](DEV-BATCH11-COORDINATION.md), [correctness handoff](DEV-BATCH11-CORRECTNESS-HANDOFF.md). Previous detailed checkpoint preserved at [68a283bf](https://github.com/tommiehansen/VIctory-xmem/blob/68a283bffc93c947ce7c703f8581754d76df20ae/DR-L-CONTINUATION-DEV-CHECKPOINT.md). Do not reload historical detail unless needed. Active context <=16 KiB.
