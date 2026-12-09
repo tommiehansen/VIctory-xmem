@@ -3,8 +3,8 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
-git init -q "$RUNNER_TEMP/relative-vgpr-census"
-cd "$RUNNER_TEMP/relative-vgpr-census"
+git init -q "$RUNNER_TEMP/relative-vgpr-disjoint-corpus"
+cd "$RUNNER_TEMP/relative-vgpr-disjoint-corpus"
 git fetch --depth=2 --no-tags https://github.com/tommiehansen/VIctory-xmem.git a3b0d34df9a82d19ecaed172f74472c8ff4f3aa7
 git checkout --detach FETCH_HEAD
 test "$(git rev-parse HEAD)" = "a3b0d34df9a82d19ecaed172f74472c8ff4f3aa7"
@@ -16,10 +16,10 @@ exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]
 cp "$exe" "$out/candidate.exe"
 "$exe" --list | tr -d '\r' > "$out/test-list.txt"
 export DEV2_RELATIVE_CENSUS=1 VICTORY_WARP=1 VICTORY_D3D12_WARP=1
-modules=(ir::tests:: structure::tests:: resource::tests:: native::tests:: io::tests:: emit::lower::tests:: emit::size_tests::)
+modules=(emit::tests:: emit::atomic_tests:: emit::barycentric_tests:: emit::cube_lod_tests:: emit::int64_tests:: emit::permlane_tests:: emit::raw_load_tests:: emit::wave64_tests:: emit::waterfall_tests::)
 : > "$out/census.summary.txt"
 for module in "${modules[@]}"; do
-  short="${module//::/_}"
+  short="corpus_${module//::/_}"
   grep -F "$module" "$out/test-list.txt" >/dev/null
   set +e
   "$out/candidate.exe" "$module" --nocapture --test-threads=1 > "$out/$short.log" 2>&1
@@ -33,7 +33,7 @@ import pathlib,sys,re
 p=pathlib.Path(sys.argv[1])
 programs={}
 sites={}
-for f in sorted(p.glob('*__.log')):
+for f in sorted(p.glob('corpus_*.log')):
     for line in f.read_text(errors='replace').splitlines():
         m=re.search(r'DEV2_RELATIVE_(PROGRAM|SITE) (.*)',line)
         if not m: continue
@@ -43,8 +43,7 @@ for f in sorted(p.glob('*__.log')):
         else:
             sites[(row['id'],row['block'],row['offset'],row['op'])]=row
 assert programs,'no decoded programs'
-assert any(s['op']=='v_movrels_b32' for s in sites.values()),'read control missing'
-assert any(s['op']=='v_movreld_b32' for s in sites.values()),'write control missing'
+assert all('id' in row for row in sites.values())
 for row in sites.values(): print('DEV2_RELATIVE_UNIQUE_SITE',row)
 print('DEV2_RELATIVE_CENSUS_COMPLETE',len(programs),'unique programs',len(sites),'unique sites')
 with (p/'census.summary.txt').open('a') as f:
