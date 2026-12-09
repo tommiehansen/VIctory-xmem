@@ -89,6 +89,10 @@ impl Pending {
     /// Quad sample mask variant of `base` (`super::quad_pipeline`): reuses
     /// `base`'s shaders and graphics state under its own 32-hex key.
     pub(crate) fn quad_of(base: &Arc<Pending>) -> Pending {
+        Self::variant_of(base, quad_key(&base.key), None, false)
+    }
+
+    fn variant_of(base: &Arc<Pending>, key: String, static_mask: Option<u32>, coverage: bool) -> Pending {
         Pending {
             screen: base.screen,
             shaders: base.shaders.clone(),
@@ -96,11 +100,11 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             was_slow: AtomicBool::new(false),
             made: OnceLock::new(),
-            key: quad_key(&base.key),
+            key,
             used: AtomicBool::new(false),
             base: Some(base.clone()),
-            static_mask: None,
-            coverage: false,
+            static_mask,
+            coverage,
         }
     }
 
@@ -114,14 +118,11 @@ impl Pending {
         {
             return None;
         }
-        let mut p = Self::quad_of(base);
         let mut key = blake3::Hasher::new();
         key.update(b"victory static sample mask ");
         key.update(base.key.as_bytes());
         key.update(&mask.to_le_bytes());
-        p.key = key.finalize().to_hex()[..32].to_owned();
-        p.static_mask = Some(mask);
-        Some(p)
+        Some(Self::variant_of(base, key.finalize().to_hex()[..32].to_owned(), Some(mask), false))
     }
 
     pub(super) fn coverage_of(base: &Arc<Pending>) -> Option<Pending> {
@@ -133,13 +134,10 @@ impl Pending {
             || !base.shaders.iter().any(|s| s.stage == "pixel")
             || base.shaders.iter().any(|s| s.stage == "mesh")
         { return None; }
-        let mut p = Self::quad_of(base);
         let mut key = blake3::Hasher::new();
         key.update(b"victory nonuniform sample coverage v1 ");
         key.update(base.key.as_bytes());
-        p.key = key.finalize().to_hex()[..32].to_owned();
-        p.coverage = true;
-        Some(p)
+        Some(Self::variant_of(base, key.finalize().to_hex()[..32].to_owned(), None, true))
     }
 
     fn make_coverage(&self, base: &Pending) -> Option<HostPipeline> {
@@ -558,52 +556,81 @@ pub(crate) fn shared_quad(base: &Arc<Pending>) -> Arc<Pending> {
     entry
 }
 
-/// Share only live sample variants. The local pipeline's OnceLock remains the owner;
-/// the registry must not retain PSOs or their source pipelines after their last use.
-fn shared_sample(candidate: Pending) -> Arc<Pending> {
+/// One owner per live, identical base pipeline. A family owns the variant slots,
+/// never the other way round. The registry retains only weak references.
+pub(super) struct SampleFamily {
+    base: Arc<Pending>,
+    state: Option<Vec<u8>>,
+    slots: OnceLock<Box<[OnceLock<Option<Arc<Pending>>>]>>,
+    coverage: OnceLock<Option<Arc<Pending>>>,
+    static_count: usize,
+    allowed: u32,
+}
+
+impl SampleFamily {
+    fn new(base: &Arc<Pending>, state: Option<Vec<u8>>) -> Self {
+        let (static_count, allowed) = base.graphics.as_ref().filter(|g| {
+            matches!(g.samples.Count, 2 | 4 | 8)
+                && g.topology == windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+                && !base.shaders.iter().any(|s| s.stage == "mesh")
+        }).map_or((0, 0), |g| (1usize << g.samples.Count, g.sample_mask));
+        Self {
+            base: base.clone(), state, slots: OnceLock::new(),
+            coverage: OnceLock::new(), static_count, allowed,
+        }
+    }
+
+    pub(super) fn static_mask(&self, mask: u32) -> Option<&Arc<Pending>> {
+        if mask as usize >= self.static_count || mask & !self.allowed != 0 {
+            return None;
+        }
+        let slots = self.slots.get_or_init(|| {
+            (0..self.static_count).map(|_| OnceLock::new()).collect()
+        });
+        slots[mask as usize].get_or_init(|| {
+            Pending::static_mask_of(&self.base, mask).map(Arc::new)
+        }).as_ref()
+    }
+
+    pub(super) fn coverage(&self) -> Option<&Arc<Pending>> {
+        self.coverage.get_or_init(|| Pending::coverage_of(&self.base).map(Arc::new)).as_ref()
+    }
+}
+
+pub(super) fn sample_family(base: &Arc<Pending>) -> Arc<SampleFamily> {
     use std::sync::Weak;
     #[derive(Default)]
-    struct Variants {
-        entries: BTreeMap<String, Weak<Pending>>,
-        inserted: usize,
+    struct Registry {
+        entries: BTreeMap<String, Weak<SampleFamily>>,
+        next_prune: usize,
     }
-    static VARIANTS: Mutex<Option<Variants>> = Mutex::new(None);
-    let mut held = VARIANTS.lock().unwrap_or_else(|e| e.into_inner());
-    let variants = held.get_or_insert_with(Variants::default);
-    if let Some(prior) = variants.entries.get(&candidate.key).and_then(Weak::upgrade) {
-        let a = prior.base.as_ref().expect("sample variant base");
-        let b = candidate.base.as_ref().expect("sample variant base");
-        let same_shaders = a.shaders.len() == b.shaders.len()
-            && a.shaders.iter().zip(&b.shaders).all(|(x, y)| Arc::ptr_eq(x, y));
-        let same_state = Arc::ptr_eq(a, b) || match (&a.graphics, &b.graphics) {
-            (Some(x), Some(y)) => x.describe() == y.describe()
-                && x.rasterizer.DepthBiasClamp.to_bits() == y.rasterizer.DepthBiasClamp.to_bits()
-                && x.rasterizer.SlopeScaledDepthBias.to_bits() == y.rasterizer.SlopeScaledDepthBias.to_bits(),
-            _ => false,
-        };
-        if prior.static_mask == candidate.static_mask && prior.coverage == candidate.coverage
-            && same_shaders && same_state {
+    static REGISTRY: OnceLock<[Mutex<Registry>; 16]> = OnceLock::new();
+    // Exact state bytes are constructed once per first-use family lookup,
+    // before acquiring a shard. Never format graphics state under the lock.
+    let state = base.graphics.as_ref().and_then(GraphicsState::sample_identity);
+    let Some(ref identity) = state else {
+        return Arc::new(SampleFamily::new(base, state));
+    };
+    let shard = base.key.as_bytes().first().and_then(|b| char::from(*b).to_digit(16)).unwrap_or(0) as usize;
+    let mut registry = REGISTRY.get_or_init(|| std::array::from_fn(|_| Mutex::new(Registry::default())))[shard]
+        .lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prior) = registry.entries.get(&base.key).and_then(Weak::upgrade) {
+        if Arc::ptr_eq(&prior.base, base) || (prior.state.as_ref() == Some(identity)
+            && prior.base.shaders.len() == base.shaders.len()
+            && prior.base.shaders.iter().zip(&base.shaders).all(|(a, b)| Arc::ptr_eq(a, b))) {
             return prior;
         }
-        // A short cache-key collision must not alias live pipeline state.
-        return Arc::new(candidate);
+        // Never merge different live pipeline descriptions on a short-key collision.
+        drop(registry);
+        return Arc::new(SampleFamily::new(base, state));
     }
-    let pending = Arc::new(candidate);
-    variants.entries.insert(pending.key.clone(), Arc::downgrade(&pending));
-    variants.inserted += 1;
-    if variants.inserted == 256 {
-        variants.entries.retain(|_, entry| entry.strong_count() != 0);
-        variants.inserted = 0;
+    let family = Arc::new(SampleFamily::new(base, state));
+    registry.entries.insert(base.key.clone(), Arc::downgrade(&family));
+    if registry.entries.len() >= registry.next_prune.max(128) {
+        registry.entries.retain(|_, entry| entry.strong_count() != 0);
+        registry.next_prune = registry.entries.len().saturating_mul(2).max(128);
     }
-    pending
-}
-
-pub(super) fn shared_static_mask(base: &Arc<Pending>, mask: u32) -> Option<Arc<Pending>> {
-    Pending::static_mask_of(base, mask).map(shared_sample)
-}
-
-pub(super) fn shared_coverage(base: &Arc<Pending>) -> Option<Arc<Pending>> {
-    Pending::coverage_of(base).map(shared_sample)
+    family
 }
 
 /// Like [`ready`], without blocking the calling thread: queues `p` on a worker

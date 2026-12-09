@@ -810,6 +810,18 @@ macro_rules! numbers {
 }
 
 impl GraphicsState {
+    /// Exact state identity for live sharing; reject descriptions that cannot
+    /// be represented losslessly by the existing catalogue encoding.
+    pub(super) fn sample_identity(&self) -> Option<Vec<u8>> {
+        if self.inputs.len() != self.names.len() || self.inputs.len() > u8::MAX as usize
+            || self.names.iter().any(|name| name.as_bytes().len() > u8::MAX as usize) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(512 + self.inputs.len() * 40);
+        self.put(&mut bytes);
+        Some(bytes)
+    }
+
     /// The state as bytes.
     fn put(&self, out: &mut Vec<u8>) {
         out.push(u8::from(self.depth_bounds));
