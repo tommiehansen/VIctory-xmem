@@ -2254,3 +2254,97 @@ fn dev2_b38_prebranch_readlane() {
     }
     println!("DEV2_B38_PILOT_EXACT admitted=1 refused=3 dispatches={exact} words={}", exact*256);
 }
+
+
+// Actual decoded full-wave diamond, one lane read and disjoint records per group.
+#[test]
+#[ignore = "physical paired prebranch readlane timing"]
+fn dev2_b38_prebranch_readlane_timing() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut body = vec![
+        vop2(0x25, 6, 1, 0),
+        vop1(1, 7, LIT), 0xABCD_1234,
+        0x7D88_0000, 0xBE8C_246A,
+    ];
+    let mut arm = readlane(14, 6, 3);
+    arm.push(vop1(1, 7, 14));
+    body.push(0xBF88_0000 | arm.len() as u32);
+    body.extend(arm);
+    body.push(0xBEFE_040C);
+    body.extend([vop1(1, 14, 7), vop2(0x1A, 14, k(10), 14),
+        vop2(0x1A, 15, k(4), 0), vop2(0x25, 15, v(14), 15)]);
+    for (i, reg) in [7, 6, 0, 14].into_iter().enumerate() {
+        body.extend([0xE070_1000 | 4 * i as u32, 0x8002_0000 | reg << 8 | 15]);
+    }
+    let mut native = native_of(&body, true, 64);
+    if let StageIo::Cs(cs) = &mut native.io { cs.rsrc2 |= 1 << 7; }
+    native.code.splice(0..0, sop1(3, 7, 5).to_le_bytes());
+    let p = ir::build(&native.code, true, native.vgprs).expect("decoded guest");
+    let st = structure::structure_wide(&p, &HashSet::new()).expect("CFG");
+    assert!(lower::dev2_b38_plan(&native, &p, &st, 64).is_some());
+    let wide: HashSet<_> = lower::lane_op_splits(&p, &st).expect("baseline splits").into_iter().collect();
+    assert!(!wide.is_empty());
+    lower::DEV2_B38_PILOT.set(false);
+    let baseline = lowered_sized(&native, &p, &wide, 64, false).expect("widened baseline").1;
+    lower::DEV2_B38_PILOT.set(true);
+    lower::DEV2_B38_HITS.set(0);
+    let result = lowered_sized(&native, &p, &HashSet::new(), 64, false);
+    lower::DEV2_B38_PILOT.set(false);
+    let candidate = result.expect("hoisted candidate").1;
+    assert_eq!(lower::DEV2_B38_HITS.get(), 1);
+    assert_ne!(baseline.dxil, candidate.dxil);
+    let host = Host::new(false).expect("native D3D12");
+    let (max_wave, _) = host.translation_caps().expect("wave support");
+    if max_wave < 64 {
+        assert_eq!(std::env::var("VICTORY_WARP").as_deref(), Ok("1"));
+        let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator");
+        for shader in [baseline, candidate] {
+            let mut dxil = shader.dxil;
+            validator.validate(&mut dxil).expect("validate");
+        }
+        println!("DEV2_B38_TIMING_VALIDATION_ONLY variants=2 dispatches=0");
+        return;
+    }
+    let passes = [baseline, candidate].map(|shader| {
+        let (root,pso) = host.compute_pipeline(&shader).expect("pipeline");
+        (shader,root,pso)
+    });
+    let mut exact=0;
+    for groups in [1024u32,4096] {
+        for cutoff in [8u32,32] {
+            for seed in [17u32,u32::MAX-2] {
+                let expected: Vec<u32> = (0..groups).flat_map(|group| (0..64u32).flat_map(move |lane| [
+                    if lane < cutoff { seed.wrapping_add(3) } else { 0xABCD_1234 },
+                    seed.wrapping_add(lane), lane, group * 1024
+                ])).collect();
+                let mut run = |arm: usize| {
+                    let (shader,root,pso)=&passes[arm];
+                    let mut ud=vec![0u32;shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {
+                        if let (RootType::Constants,0,d @ 0..=3)=(u.root,u.slot,u.dword) {
+                            ud[u.index as usize]=[cutoff,seed,0,0][d as usize];
+                        }
+                    }
+                    let (out,stamps)=host.dispatch_timed(root,pso,&Dispatch {
+                        roots:vec![(0,Root::Constants(ud))], views:&[View::RawUav(groups*256)],
+                        samplers:&[],groups:[groups,1,1],
+                    }).expect("timed dispatch");
+                    assert_eq!(out[0],expected,"groups={groups} cutoff={cutoff} seed={seed} arm={arm}");
+                    exact+=1;
+                    stamps
+                };
+                for arm in [0,1,1,0] { run(arm); }
+                for block in 0..8 {
+                    for (phase,order) in [("AA",[0,0,0,0]),("AB",if block%2==0 {[0,1,1,0]} else {[1,0,0,1]})] {
+                        for (sample,arm) in order.into_iter().enumerate() {
+                            let (begin,end,frequency,wall)=run(arm);
+                            println!("DEV2_B38_TIMING groups={groups} cutoff={cutoff} seed={seed} block={block} phase={phase} sample={sample} arm={arm} begin={begin} end={end} frequency={frequency} wall_ns={wall} exact_words={}",expected.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(exact,544);
+    println!("DEV2_B38_TIMING_COMPLETE cases=8 blocks=64 samples=512 full_readbacks={exact}");
+}
