@@ -1,1 +1,3 @@
-Prepared only; activate after producer 48323050992 completed success; 16 paired ABBA/BAAB and matched AA, no recompilation.
+Prepared only; activate after producer 48326746607 completed success; 16 paired ABBA/BAAB and matched AA, no recompilation.
+
+Activate with verified successful recovered export. No new compilation.
