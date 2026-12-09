@@ -2,7 +2,7 @@
   "repository": "tommiehansen/VIctory-xmem",
   "candidate": "4145b13e4a7ef5497e282f0fa4681170a3437eb8",
   "baseline": "8c7bcbaad895821e29619c3e31b9358065326f01",
-  "test_family": "Direct immutable contiguous dirty intervals and vectorized run staging; unchanged full strict qualification, exact default-off and direct/unaligned fallback",
+  "test_family": "Prospective user-approved 3% maximum regression; exact existing binary reuse; 16 fixed paired blocks and matched A/A, raw nanosecond pack gate",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "31127bbd7c7fce31401c12f3526667cfc50aefd4",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",

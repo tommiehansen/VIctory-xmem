@@ -1,72 +1,50 @@
-name: Windows validation export
+name: SGM - prospective 3 percent qualification, exact binary reuse
 on:
   push:
-    branches: ['ci-windows/**']
+    branches: ['ci-windows/sgm-3pct-requalification-20261209']
     paths: ['job/**']
 permissions:
   contents: read
   actions: read
 jobs:
   windows_export:
-    runs-on: windows-latest
-    timeout-minutes: 90
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Check shared Windows dependency cache
-        id: compiler_cache
-        continue-on-error: true
+      - name: Execute Windows export
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python scripts/windows-compiler-cache.py plan
-      - name: Restore compiled dependencies
-        if: steps.compiler_cache.outputs.run_id != ''
-        uses: actions/download-artifact@v4
-        continue-on-error: true
-        with:
-          name: ${{ steps.compiler_cache.outputs.name }}
-          path: ${{ steps.compiler_cache.outputs.restore_path }}
-          run-id: ${{ steps.compiler_cache.outputs.run_id }}
-          github-token: ${{ github.token }}
-      - name: Start verified compiler object cache
-        if: steps.compiler_cache.outputs.enabled == 'true'
-        continue-on-error: true
-        run: python scripts/windows-compiler-cache.py start
-      - name: Execute Windows export
-        shell: pwsh
+        shell: bash
         run: |
-          $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $true
-          $env:CI_ARTIFACT_DIR = Join-Path $PWD 'windows-output/payload'
-          New-Item -ItemType Directory -Force $env:CI_ARTIFACT_DIR | Out-Null
-          & ./job/windows.ps1
-          if (-not $?) { throw 'Windows exporter failed' }
-      - name: Record compiler cache hits
-        id: compiler_snapshot
-        if: steps.compiler_cache.outputs.enabled == 'true'
-        continue-on-error: true
-        run: python scripts/windows-compiler-cache.py finish
-      - name: Create transfer manifest
-        run: python scripts/windows-export-manifest.py
+          set -euo pipefail
+          echo 'Reusing previously compiled exact binaries; no compilation.'
+          gh api repos/${{ github.repository }}/actions/runs/48185514752 > run.json
+          gh api repos/${{ github.repository }}/actions/runs/48185514752/attempts/1/jobs > jobs.json
+          gh api repos/${{ github.repository }}/actions/artifacts/16229820981 > artifact.json
+          python - <<'PY'
+          import json
+          r=json.load(open('run.json')); a=json.load(open('artifact.json')); jobs=json.load(open('jobs.json'))['jobs']
+          assert r['head_sha']=='550c8fa7514c24984d0e3a18c335b62268861a57' and r['status']=='completed'
+          assert r['conclusion']=='failure' and r['run_attempt']==1
+          assert any(j['name']=='windows_export' and j['conclusion']=='success' and any(s['name']=='Execute Windows export' and s['conclusion']=='success' for s in j['steps']) for j in jobs)
+          assert a['name']=='windows-input' and not a['expired'] and a['workflow_run']['id']==48185514752
+          assert a['digest']=='sha256:c9c567285d450183e57966ac79f856a8626f4c6185d42e70a6d567e4564fa651'
+          PY
+          gh api repos/${{ github.repository }}/actions/artifacts/16229820981/zip > exact.zip
+          echo 'c9c567285d450183e57966ac79f856a8626f4c6185d42e70a6d567e4564fa651  exact.zip' | sha256sum -c -
+          unzip -q exact.zip -d windows-output
+          git fetch --no-tags --depth=1 origin 550c8fa7514c24984d0e3a18c335b62268861a57
+          git show FETCH_HEAD:job/windows-build.json > original-build.json
+          python validation/sgm-3pct.py self-test
+          python validation/sgm-3pct.py verify
+          python scripts/windows-export-manifest.py
       - uses: actions/upload-artifact@v4
         with:
           name: windows-input
           path: windows-output/
           if-no-files-found: error
           retention-days: 7
-          include-hidden-files: true
-      - name: Publish compiled dependency snapshot
-        if: steps.compiler_snapshot.outputs.publish == 'true'
-        continue-on-error: true
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.compiler_cache.outputs.name }}
-          path: ${{ steps.compiler_cache.outputs.snapshot_path }}
-          if-no-files-found: error
-          retention-days: 7
-          compression-level: 0
-          include-hidden-files: true
   screen:
     needs: windows_export
     runs-on: windows-latest
@@ -77,12 +55,12 @@ jobs:
         with:
           name: windows-input
           path: windows-output
-      - name: Exact activation, default-off, large burst and negative screen
+      - name: Reverify exact activation and default-off, short large-burst screen
         run: python validation/sgm-precision.py screen
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sgm-precision-screen
+          name: sgm-3pct-screen
           path: evidence/
   block:
     needs: screen
@@ -90,7 +68,7 @@ jobs:
       fail-fast: false
       max-parallel: 1
       matrix:
-        block: [0, 1]
+        job: [0,1,2,3]
     runs-on: windows-latest
     timeout-minutes: 5
     steps:
@@ -99,12 +77,12 @@ jobs:
         with:
           name: windows-input
           path: windows-output
-      - name: Fixed paired independent source replay
-        run: python validation/sgm-precision.py block --block ${{ matrix.block }}
+      - name: Fixed 4 paired blocks plus A/A, no compilation
+        run: python validation/sgm-3pct.py block --job ${{ matrix.job }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sgm-precision-block-${{ matrix.block }}
+          name: sgm-3pct-block-${{ matrix.job }}
           path: evidence/
   assess:
     needs: block
@@ -118,16 +96,12 @@ jobs:
           path: windows-output
       - uses: actions/download-artifact@v4
         with:
-          name: sgm-precision-block-0
-          path: block0
-      - uses: actions/download-artifact@v4
-        with:
-          name: sgm-precision-block-1
-          path: block1
-      - name: Original strict gate and raw nanosecond evidence
-        run: python validation/sgm-precision.py assess --inputs block0 block1
+          pattern: sgm-3pct-block-*
+          path: blocks
+      - name: Prospective 3 percent hard cap, matched A/A capability, confidence
+        run: python validation/sgm-3pct.py assess --inputs blocks/sgm-3pct-block-0 blocks/sgm-3pct-block-1 blocks/sgm-3pct-block-2 blocks/sgm-3pct-block-3
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sgm-precision-assessment
+          name: sgm-3pct-assessment
           path: evidence/
