@@ -240,8 +240,81 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
     }
     split_irreducible(&mut blocks)?;
 
-    Ok(rename(blocks, wave64, vgprs))
+    let program = rename(blocks, wave64, vgprs);
+    #[cfg(test)]
+    if std::env::var_os("DEV2_RELATIVE_CENSUS").is_some() {
+        dev2_relative_census(code, &program);
+    }
+    Ok(program)
 }
+
+// Discovery only: count the actual SSA ranges, not the declared VGPR count.
+#[cfg(test)]
+fn dev2_relative_census(code: &[u8], p: &Program) {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    code.hash(&mut hash);
+    p.wave64.hash(&mut hash);
+    p.vgprs.hash(&mut hash);
+    let id = hash.finish();
+    let mut defs = HashMap::new();
+    let mut phis = HashSet::new();
+    let mut uses = HashSet::new();
+    for block in &p.blocks {
+        for phi in &block.phis {
+            phis.insert(phi.value);
+            uses.extend(phi.args.iter().copied());
+        }
+        for inst in &block.insts {
+            defs.extend(inst.writes.iter().map(|&(_, v)| (v, inst)));
+            uses.extend(inst.reads.iter().map(|&(_, v)| v));
+        }
+    }
+    let mut reads = 0;
+    let mut writes = 0;
+    let mut lane_reads = 0;
+    for (b, block) in p.blocks.iter().enumerate() {
+        for inst in &block.insts {
+            let name = inst.name();
+            if name == "v_readlane_b32" { lane_reads += 1; }
+            if !matches!(name, "v_movrels_b32" | "v_movreld_b32") { continue; }
+            let Fields::Valu(v) = &inst.fields else { continue; };
+            let (Some(Operand::Vector { reg: src, .. }), Some(Operand::Vector { reg: dst, .. })) =
+                (v.src.first().copied(), v.dst) else { continue; };
+            let indexed_read = name == "v_movrels_b32";
+            let (base, range) = if indexed_read {
+                reads += 1;
+                (src, (src..=255).take_while(|&r| inst.read(Reg::V(r)).is_some()).count())
+            } else {
+                writes += 1;
+                (dst, (dst..=255).take_while(|&r| inst.write(Reg::V(r)).is_some()).count())
+            };
+            let distinct_sources: HashSet<_> = (base..=255).take(range)
+                .filter_map(|r| inst.read(Reg::V(r))).collect();
+            let live_destinations = (base..=255).take(range)
+                .filter_map(|r| inst.write(Reg::V(r))).filter(|v| uses.contains(v)).count();
+            let m0 = inst.read(Reg::S(M0));
+            let (origin, producer) = match m0 {
+                Some(v) if phis.contains(&v) => ("phi", "phi"),
+                Some(v) if p.inputs.iter().any(|&(_, w)| w == v) => ("input", "input"),
+                Some(v) if defs.contains_key(&v) => {
+                    let d = defs[&v];
+                    let literal = matches!(&d.fields, Fields::Sop { src, .. }
+                        if d.name() == "s_mov_b32" &&
+                            matches!(src.as_slice(), [Operand::Const(128..=208) | Operand::Literal(_)]));
+                    (if literal { "literal" } else { "defined" }, d.name())
+                }
+                _ => ("unknown", "unknown"),
+            };
+            // These are candidate attributes, not a proof of wave uniformity or EXEC safety.
+            println!("DEV2_RELATIVE_SITE id={id:016x} block={b} offset={} op={name} base={base} range={range} unique_sources={} live_destinations={live_destinations} m0={origin} producer={producer}",
+                inst.machine.offset, distinct_sources.len());
+        }
+    }
+    println!("DEV2_RELATIVE_PROGRAM id={id:016x} wave64={} vgprs={} blocks={} reads={reads} writes={writes} lane_reads={lane_reads}",
+        p.wave64, p.vgprs, p.blocks.len());
+}
+
 
 /// Scalar registers the compiler parked in lanes of a VGPR, as scalar moves.
 ///
