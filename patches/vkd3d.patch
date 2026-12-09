@@ -53,7 +53,7 @@ index 2fa163c..f3ac3c7 100644
 -            vk_barrier.dstAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
 +        VkBufferMemoryBarrier2 vk_buf_barrier;
 +        if (list->transfer_batch.tracked_copy_texture_count == 0 &&
-+            list->transfer_batch.tracked_copy_buffer_count > 0 &&
++            list->transfer_batch.tracked_copy_buffer_count == 1 &&
 +            list->transfer_batch.tracked_copy_buffers[0].vk_buffer != VK_NULL_HANDLE &&
 +            !(list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_RESOLVE_BIT))
 +        {
@@ -314,7 +314,7 @@ index 2fa163c..f3ac3c7 100644
 -            list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_WRITE_BIT,
 -            list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 +    const bool buffer_only = list->transfer_batch.tracked_copy_texture_count == 0 &&
-+            list->transfer_batch.tracked_copy_buffer_count > 0 &&
++            list->transfer_batch.tracked_copy_buffer_count == 1 &&
 +            list->transfer_batch.tracked_copy_buffers[0].vk_buffer != VK_NULL_HANDLE &&
 +            !(list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_RESOLVE_BIT);
 +    if (buffer_only)
