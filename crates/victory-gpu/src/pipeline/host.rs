@@ -390,6 +390,40 @@ impl GraphicsState {
     /// Everything the state holds, as text: part of a pipeline's name in
     /// the library and of the key a title pipeline is started early by.
     pub(crate) fn describe(&self) -> String {
+        let mut out = String::new();
+        self.write_description(&mut out).expect("String formatting");
+        out
+    }
+
+    /// Hash the exact existing description bytes without a temporary heap string.
+    pub(super) fn hash_description(&self, hash: &mut blake3::Hasher) {
+        struct Writer<'a> {
+            hash: &'a mut blake3::Hasher,
+            bytes: [u8; 4096],
+            len: usize,
+        }
+        impl std::fmt::Write for Writer<'_> {
+            fn write_str(&mut self, value: &str) -> std::fmt::Result {
+                let mut src = value.as_bytes();
+                while !src.is_empty() {
+                    let n = src.len().min(self.bytes.len() - self.len);
+                    self.bytes[self.len..self.len + n].copy_from_slice(&src[..n]);
+                    self.len += n;
+                    src = &src[n..];
+                    if self.len == self.bytes.len() {
+                        self.hash.update(&self.bytes);
+                        self.len = 0;
+                    }
+                }
+                Ok(())
+            }
+        }
+        let mut out = Writer { hash, bytes: [0; 4096], len: 0 };
+        self.write_description(&mut out).expect("hash formatting");
+        out.hash.update(&out.bytes[..out.len]);
+    }
+
+    fn write_description(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         let inputs: Vec<String> = self
             .inputs
             .iter()
@@ -411,7 +445,8 @@ impl GraphicsState {
         } else {
             ""
         };
-        format!(
+        write!(
+            out,
             "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
             self.blend,
             self.sample_mask,
