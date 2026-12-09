@@ -704,6 +704,17 @@ pub(crate) struct PlacedFootprint {
 }
 
 impl PlacedFootprint {
+    pub(crate) fn direct_source_profiled(&self) -> bool {
+        self.format == 28 && self.width == 2048 && self.height == 2048 && self.depth == 1
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn exact_host_copy(&self, native: &windows::Win32::Graphics::Direct3D12::D3D12_SUBRESOURCE_FOOTPRINT) -> bool {
+        self.format == native.Format.0 as u32 && self.width == native.Width
+            && self.height == native.Height && self.depth == native.Depth
+            && self.row_pitch == native.RowPitch
+    }
+
     /// The bytes it spans in a buffer: every row pitched but the last.
     pub(crate) fn bytes(&self) -> Option<u64> {
         let (element, block) = element(self.format)?;
@@ -4277,6 +4288,10 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    pub(crate) fn private_copy_target(&self) -> bool {
+        self.piece.is_none() && self.base == 0
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
@@ -4758,6 +4773,18 @@ fn host_texture_in(
         });
     }
     texture.map(|t| (t, castable_r9g9b9e5, applied_casts, override_state))
+}
+
+/// A private committed title texture with a known, non-wrapping allocation.
+#[cfg(windows)]
+pub(crate) fn direct_texture_copy_span(this: This) -> Option<(u64, u64)> {
+    if this.is_null() { return None; }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER || !matches!(&r.backing, Backing::Committed(_)) { return None; }
+    texture_layout(&r.desc)?;
+    let len = footprint(&r.desc)?.size;
+    let start = r.data() as u64;
+    (len != 0 && start != 0 && start.checked_add(len).is_some()).then_some((start, len))
 }
 
 /// A texture's console memory and description; `None` for buffers.
@@ -7346,6 +7373,137 @@ float4 lit() : SV_Target { return 1.0; }
         // The resource keeps the heap alive.
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 1);
         assert_eq!(slot::<Release>(placed, 0x10)(placed), 0);
+    }
+
+    // exercise the real guest copy entry point with ordinary nonplaced buffers.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "actual guest UM source and direct path correctness on current main"]
+    fn b10_guest_um_source_admission() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let host = crate::host::host().expect("native host");
+        let physical = std::env::var("DEV2_724_UM_AMD").as_deref() == Ok("1");
+        let direct = std::env::var("VICTORY_TEXTURE_DIRECT_SOURCE").as_deref() == Ok("1");
+        if physical {
+            assert_eq!(u32::from_le_bytes(host.adapter_id()[..4].try_into().unwrap()), 0x1002);
+        }
+        let mut exact = 0u32;
+        // A single bounded, process-owned UM allocation (released on process exit).
+        let mut um_address = None;
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        #[repr(C)]
+        struct Location {
+            resource: This,
+            kind: u32,
+            footprint: PlacedFootprint,
+        }
+        type Copy = extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
+        let queue_iid = guid(0x0ec870a6,0x5d7e,0x4c22,[0x8c,0xfc,0x5b,0xaa,0xe0,0x76,0x16,0xed]);
+        let allocator_iid = guid(0x6102dee4,0xaf59,0x4b09,[0xb9,0x99,0xb4,0x4d,0x73,0xf0,0x9b,0x24]);
+        let list_iid = guid(0x5b160d0f,0xac1b,0x4185,[0x8b,0xa8,0xb3,0xae,0x42,0xa5,0xa4,0x55]);
+        let mut queue = null;
+        let queue_desc = [0u32;4];
+        assert_eq!(crate::queue::create(null,queue_desc.as_ptr().cast(),&queue_iid,&mut queue),S_OK);
+        for seed in [0u32,1] {
+            for &placed in if physical { &[false, true][..] } else { &[false][..] } {
+                let format = 28u32;
+                let size = 2048u32;
+                {
+                    let mut target = null;
+                    assert_eq!(create_committed(null,&PROPERTIES,0,&ResourceDesc { flags: 4, ..texture(size as u64,size,format,1) },0x400,null.cast(),iid,&mut target),S_OK);
+                    let native = host_resource(target).expect("host texture");
+                    assert!(!crate::texture::title_written(native));
+                    assert!(twin(target).is_none());
+                    if placed && direct {
+                        assert!(host_copy(target).unwrap().private_copy_target(), "private host texture required");
+                        assert!(direct_texture_copy_span(target).is_some(), "private guest texture required");
+                    }
+                    let desc = unsafe { native.GetDesc() };
+                    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+                    let(mut rows,mut row,mut len)=(0u32,0u64,0u64);
+                    unsafe { host.device.GetCopyableFootprints(&desc,0,1,0,Some(&mut footprint),Some(&mut rows),Some(&mut row),Some(&mut len)); }
+                    assert!(rows>0 && row>0 && len>0 && row<=u64::from(footprint.Footprint.RowPitch));
+                    let fp=footprint.Footprint;
+                    let mut source=null;
+                    if placed {
+                        let base = *um_address.get_or_insert_with(|| crate::um::own((len+512) as usize, false).expect("actual patched unified memory"));
+                        assert_eq!(create_at_address(null,base as u64,&buffer(len+512),0,null.cast(),iid,&mut source),S_OK);
+                    } else {
+                        assert_eq!(create_committed(null,&PROPERTIES,0,&buffer(len+512),0,null.cast(),iid,&mut source),S_OK);
+                    }
+                    let(data,capacity)=buffer_bytes(source).unwrap();
+                    assert!(capacity>=len+512);
+                    let at=unsafe {data.add(512)};
+                    assert_eq!(crate::um::placeable(at as u64,len),placed,"actual guest source admission");
+                    let guest=PlacedFootprint{offset:512,format,width:fp.Width,height:fp.Height,depth:fp.Depth,row_pitch:fp.RowPitch};
+                    assert_eq!(guest.bytes(),Some(len));
+                    let from=Location{resource:source,kind:1,footprint:guest};
+                    let to=Location{resource:target,kind:0,footprint:PlacedFootprint{offset:0,..guest}};
+                    let rb=host.read_back_buffer(len).unwrap();
+                    for sample in 0..4 {
+                        let pattern:Vec<u8>=(0..len as usize).map(|i|(i.wrapping_mul(if seed==0 {37}else{113})^(i>>6)^(i>>16)^(seed as usize*157)^(sample*43)) as u8).collect();
+                        unsafe {std::ptr::copy_nonoverlapping(pattern.as_ptr(),at,pattern.len());}
+                        let(mut allocator,mut list)=(null,null);
+                        assert_eq!(crate::list::create_allocator(null,0,&allocator_iid,&mut allocator),S_OK);
+                        assert_eq!(crate::list::create_list(null,0,0,allocator,null,&list_iid,&mut list),S_OK);
+                        if physical {
+                            println!("DEV2_724_PRE_COPY placed={placed} base={:#x} capacity={capacity} start={:#x} len={len} range_placeable={}", data as usize, at as usize, crate::um::placeable(at as u64,len));
+                        }
+                        use std::sync::atomic::Ordering::Relaxed;
+                        let staged_before = crate::list::DEV2_724_STAGED.load(Relaxed);
+                        let direct_before = crate::list::DEV2_724_DIRECT.load(Relaxed);
+                        slot::<Copy>(list,0x80)(list,&to,0,0,0,&from,null.cast());
+                        assert_eq!(slot::<extern "system" fn(This)->HRESULT>(list,0x48)(list),S_OK);
+                        slot::<extern "system" fn(This,u32,*const This)>(queue,0x50)(queue,1,&list);
+                        crate::queue::before_sync();
+                        crate::host::settle_for_fence();
+                        // thin lists translate asynchronously; inspect activation after submission settles.
+                        assert_eq!(crate::list::DEV2_724_STAGED.load(Relaxed) - staged_before, u64::from(placed && !direct), "actual staged activation");
+                        assert_eq!(crate::list::DEV2_724_DIRECT.load(Relaxed) - direct_before, u64::from(placed && direct), "actual direct activation");
+                        if placed {
+                            let shadow = crate::shadow::find(at as u64, len).expect("real placed source");
+                            assert!(shadow.in_place());
+                            assert!(shadow.offset(at as u64).is_multiple_of(512));
+                        }
+                        let back=host.new_list().unwrap();
+                        crate::list::ensure_state(&back,target,0x800);
+                        let native=host_resource(target).unwrap();
+                        let into=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:unsafe{std::mem::transmute_copy(&rb)},Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:footprint}
+                        };
+                        let out=D3D12_TEXTURE_COPY_LOCATION{
+                            pResource:unsafe{std::mem::transmute_copy(native)},Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}
+                        };
+                        unsafe{back.list.CopyTextureRegion(&into,0,0,0,&out,None);}
+                        back.close();
+                        host.execute(&[&back]);
+                        let mut mapped=std::ptr::null_mut();
+                        unsafe {
+                            host.device.GetDeviceRemovedReason().unwrap();
+                            rb.Map(0,None,Some(&mut mapped)).unwrap();
+                            let got=std::slice::from_raw_parts(mapped.cast::<u8>(),len as usize);
+                            for y in 0..rows as usize {
+                                let i=y*fp.RowPitch as usize;
+                                assert_eq!(&got[i..i+row as usize],&pattern[i..i+row as usize]);
+                            }
+                            rb.Unmap(0,None);
+                        }
+                        slot::<Release>(list,0x10)(list);
+                        slot::<Release>(allocator,0x10)(allocator);
+                        exact += 1;
+                        println!("DEV2_724_GUEST_UM_EXACT physical={physical} placed={placed} seed={seed} sample={sample} bytes={len}");
+                    }
+                    slot::<Release>(source,0x10)(source);
+                    slot::<Release>(target,0x10)(target);
+                }
+            }
+        }
+        slot::<Release>(queue,0x10)(queue);
+        assert_eq!(exact, if physical { 16 } else { 8 });
+        println!("DEV2_724_GUEST_UM_TOTAL physical={physical} direct={direct} exact={exact}");
     }
 
     #[test]

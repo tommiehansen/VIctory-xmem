@@ -736,6 +736,75 @@ impl HostList {
         Some(between)
     }
 
+    pub(crate) fn direct_texture_source_enabled(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_DIRECT_SOURCE").as_deref() == Ok("1"))
+    }
+
+    /// The exact, retained placed buffer can feed a whole texture copy directly.
+    pub(crate) fn direct_texture_source(
+        &self, src: u64, len: u64, target: &ID3D12Resource, sub: u32,
+        guest: &crate::resource::PlacedFootprint, target_span: (u64, u64),
+    ) -> Option<(ID3D12Resource, u64)> {
+        self.direct_texture_source_profiled_resolved(src, len, target, sub, guest, target_span,
+            || crate::um::placeable(src, len),
+            || crate::shadow::find(src, len).filter(|s| s.in_place()))
+    }
+
+    fn direct_texture_source_profiled_resolved(
+        &self, src: u64, len: u64, target: &ID3D12Resource, sub: u32,
+        guest: &crate::resource::PlacedFootprint, target_span: (u64, u64),
+        placeable: impl FnOnce() -> bool,
+        resolve: impl FnOnce() -> Option<std::sync::Arc<Shadow>>,
+    ) -> Option<(ID3D12Resource, u64)> {
+        if !guest.direct_source_profiled() { return None; }
+        self.direct_texture_source_resolved(src, len, target, sub, guest, target_span, placeable, resolve)
+    }
+
+    fn direct_texture_source_resolved(
+        &self, src: u64, len: u64, target: &ID3D12Resource, sub: u32,
+        guest: &crate::resource::PlacedFootprint, target_span: (u64, u64),
+        placeable: impl FnOnce() -> bool,
+        resolve: impl FnOnce() -> Option<std::sync::Arc<Shadow>>,
+    ) -> Option<(ID3D12Resource, u64)> {
+        let host = host()?;
+        let desc = unsafe { target.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || desc.SampleDesc.Count != 1
+            || desc.DepthOrArraySize != 1 || sub >= u32::from(desc.MipLevels)
+            || !matches!(desc.Format.0, 2 | 10 | 11 | 28 | 29 | 87 | 91 | 71 | 72 | 74 | 75 | 77 | 78 | 80 | 81 | 83 | 84 | 95 | 96 | 98 | 99)
+            || !placeable() { return None; }
+        {
+            let d = self.deferred();
+            if !d.backs.is_empty() || !d.texture_backs.is_empty() || !d.back_wanted.is_empty()
+                || !d.writes.is_empty() || !d.after_gpu.is_empty() { return None; }
+        }
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut rows = 0;
+        let mut row = 0;
+        let mut total = 0;
+        unsafe {
+            host.device.GetCopyableFootprints(&desc, sub, 1, 0, Some(&mut footprint),
+                Some(&mut rows), Some(&mut row), Some(&mut total));
+        }
+        if !guest.exact_host_copy(&footprint.Footprint)
+            || !direct_pitched_source_span(row, rows, footprint.Footprint.RowPitch, len, total) {
+            return None;
+        }
+        let from = resolve()?;
+        if !from.in_place() { return None; }
+        let offset = from.offset(src);
+        if !direct_source_span(src, len, offset, from.width(), target_span) { return None; }
+        from.refresh(self, src, len);
+        self.keep(&from.buffer);
+        unsafe { wait_for_all(host, &self.list) };
+        Some((from.buffer.clone(), offset))
+    }
+
+    pub(crate) fn finish_direct_texture_source(&self) {
+        let host = host().expect("direct texture source requires the host");
+        unsafe { wait_for_all(host, &self.list) };
+    }
+
     /// A buffer on the card for this recording alone.
     fn between(&self, host: &Host, len: u64) -> Option<ID3D12Resource> {
         let alloc = len.next_multiple_of(1 << 16);
@@ -745,6 +814,20 @@ impl HostList {
         self.keep(&buffer);
         Some(buffer)
     }
+}
+
+fn direct_source_span(src: u64, len: u64, offset: u64, width: u64, target: (u64, u64)) -> bool {
+    if len == 0 || target.1 == 0 || !offset.is_multiple_of(512)
+        || offset.checked_add(len).is_none_or(|end| end > width) { return false; }
+    let (Some(end), Some(target_end)) = (src.checked_add(len), target.0.checked_add(target.1)) else { return false; };
+    end <= target.0 || target_end <= src
+}
+
+fn direct_pitched_source_span(row: u64, rows: u32, pitch: u32, len: u64, total: u64) -> bool {
+    let pitch = u64::from(pitch);
+    row != 0 && rows != 0 && row <= pitch && pitch.is_multiple_of(256)
+        && pitch.checked_mul(u64::from(rows - 1)).and_then(|n| n.checked_add(row)) == Some(len)
+        && total == len
 }
 
 #[cfg(test)]

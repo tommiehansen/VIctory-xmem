@@ -1399,6 +1399,11 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
+#[cfg(all(test, windows))]
+pub(crate) static DEV2_724_STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(all(test, windows))]
+pub(crate) static DEV2_724_DIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Texture to texture on the GPU; buffer to texture through an upload
 /// buffer filled at submission. Texture to buffer (read back) is not done
 /// yet.
@@ -1467,6 +1472,7 @@ extern "system" fn copy_texture_region(
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
         let _upload; // keeps the source alive while this call records it
+        let mut direct_source = false;
         #[cfg(feature = "diagnostics")]
         let mut read = None;
         if src.kind == FOOTPRINT {
@@ -1476,26 +1482,47 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let buffer = match list.place_source(data as usize, bytes as usize) {
-                // What shaders wrote to it, at this place of the list.
-                Some(buffer) => buffer,
-                None => {
-                    let Some((buffer, staging)) = list.upload(host, bytes) else {
-                        return;
-                    };
-                    // The list owns this mapped D3D12 upload buffer. Wine can
-                    // report its address as MEM_FREE, so use the host-upload
-                    // path.
-                    list.defer_fill(staging, data, bytes as usize);
-                    buffer
-                }
+            let direct = if src.footprint.direct_source_profiled()
+                && list.direct_texture_source_enabled()
+                && dst.kind != FOOTPRINT && (x, y, z) == (0, 0, 0) && source_box.is_null()
+                && !crate::texture::title_written(to)
+                && crate::resource::twin(dst.resource).is_none() {
+                crate::resource::host_copy(dst.resource)
+                    .filter(|copy| copy.private_copy_target() && copy.texture.as_raw() == to.as_raw())
+                    .and_then(|_| crate::resource::direct_texture_copy_span(dst.resource))
+                    .and_then(|span| list.direct_texture_source(data as u64, bytes, to,
+                        dst.footprint.offset as u32, &src.footprint, span))
+            } else { None };
+            let (buffer, offset) = if let Some((buffer, offset)) = direct {
+                direct_source = true;
+                (buffer, offset)
+            } else {
+                let buffer = match list.place_source(data as usize, bytes as usize) {
+                    // What shaders wrote to it, at this place of the list.
+                    Some(buffer) => {
+                        #[cfg(test)]
+                        DEV2_724_STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        buffer
+                    },
+                    None => {
+                        let Some((buffer, staging)) = list.upload(host, bytes) else {
+                            return;
+                        };
+                        // The list owns this mapped D3D12 upload buffer. Wine can
+                        // report its address as MEM_FREE, so use the host-upload
+                        // path.
+                        list.defer_fill(staging, data, bytes as usize);
+                        buffer
+                    }
+                };
+                (buffer, 0)
             };
             from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = 0;
+            from.footprint.offset = offset;
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
-                read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
+                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + offset, bytes));
             }
             _upload = buffer;
         } else {
@@ -1602,6 +1629,11 @@ extern "system" fn copy_texture_region(
             list.ran(crate::waits::COPIES);
         } else {
             list.ran_buf_copy();
+        }
+        if direct_source {
+            list.finish_direct_texture_source();
+            #[cfg(test)]
+            DEV2_724_DIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         // The views placed over the destination have textures of their own:
         // they take the level too (`VICTORY_PLACED_COPIED`; else nothing).
