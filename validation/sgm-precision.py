@@ -117,11 +117,11 @@ def screen(payload,out):
 	for i, mode in enumerate(ORDER[:4]):
 		log = out/f"small-burst-{i}.log"
 		replay(payload,mode,mode,log)
-		txt = log.read_text(encoding="utf-8",errors="replace")
-		values = []
-		for line in txt.splitlines():
-			if f"DR15_SAMPLE mode={mode} scenario=burst " in line:
-				values.append(int(dict(re.findall(r"(\w+)=([\w.]+)",line))["wall_ns"]))
+		# Use the canonical parser: sample scenarios are numeric, summaries named.
+		spec = importlib.util.spec_from_file_location("assessor",payload/"dr15-replay-assess.py")
+		assessor = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(assessor)
+		values = [row["wall_ns"] for row in assessor.load_block(log,mode)["burst"]]
 		assert len(values) == 256
 		burst.append((mode, values))
 	def p95(values):
@@ -130,7 +130,7 @@ def screen(payload,out):
 	c = [p95(v) for m,v in burst if m=="semantic"]
 	pb = p95([x for m,v in burst if m=="baseline" for x in v])
 	pc = p95([x for m,v in burst if m=="semantic" for x in v])
-	print(f"DR15_SMALL_BURST_SCREEN p95_baseline={b} p95_candidate={c} pooled_delta_pct={(pc/pb-1)*100:.6f} paired_delta_pct={statistics.mean([c[0]/b[0]-1,c[1]/b[1]-1])*100:.6f} diagnostic=1",flush=True)
+	print(f"DR15_SMALL_BURST_SCREEN p95_baseline={b} p95_candidate={c} pooled_delta_pct={(pc/pb-1)*100:.6f} paired_delta_pct={(statistics.mean(c)/statistics.mean(b)-1)*100:.6f} diagnostic=1",flush=True)
 
 
 def block(payload,out,index):
