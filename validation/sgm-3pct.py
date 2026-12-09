@@ -22,8 +22,8 @@ T_TWO=2.131449546 # two-sided 95%, df=15
 METRICS=("wall_ns","p50","p95","prep_us","announce_ns","pack_ns","gpu_interval_us")
 OLD_RUN="48185514752"
 OLD_SHA="550c8fa7514c24984d0e3a18c335b62268861a57"
-BASE="9a35cea47d2a99a052de46bb61a2489fb7200456"
-CANDIDATE="7767df2c8428ba0705ab5c7b7ec57ee1bf1afab3"
+BASE="34eab43e7e3d1da599a9542e719b20b663ccf287"
+CANDIDATE="adc555e3aef79fca687e40f9c1b3f24aa7c1904a"
 
 def load(name,path):
 	s=importlib.util.spec_from_file_location(name,path)

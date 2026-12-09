@@ -1,7 +1,7 @@
 name: SGM full paired WARP qualification (exact existing source export)
 on:
   push:
-    branches: ['ci-windows/sgm-release-warp-4a76151-*']
+    branches: ['ci-windows/sgm-release-warp-burst-2f9ebc5-*']
     paths: ['job/**']
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
         with:
           name: windows-input
           path: windows-output
-          run-id: 48307807061
+          run-id: 48323050992
           github-token: ${{ github.token }}
       - name: Verify payload and rebind manifest to qualification run
         shell: pwsh

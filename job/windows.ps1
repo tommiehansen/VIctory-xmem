@@ -4,8 +4,8 @@ $env:CARGO_INCREMENTAL = '0'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $payload | Out-Null
 $specs = @(
-    @{ name='baseline'; source='9a35cea47d2a99a052de46bb61a2489fb7200456'; path='crates/victory-gpu/src/host.rs'; blob='03298e1123b2d16acdaea04ccbc104df79fa8ac2'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' },
-    @{ name='semantic'; source='7767df2c8428ba0705ab5c7b7ec57ee1bf1afab3'; path='crates/victory-gpu/src/host.rs'; blob='872325a3d9ec8f49e0934df6a89553ddece48910'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' }
+    @{ name='baseline'; source='34eab43e7e3d1da599a9542e719b20b663ccf287'; path='crates/victory-gpu/src/host.rs'; blob='03298e1123b2d16acdaea04ccbc104df79fa8ac2'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' },
+    @{ name='semantic'; source='adc555e3aef79fca687e40f9c1b3f24aa7c1904a'; path='crates/victory-gpu/src/host.rs'; blob='872325a3d9ec8f49e0934df6a89553ddece48910'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' }
 )
 foreach ($spec in $specs) {
     $root = Join-Path $env:RUNNER_TEMP "dr15-$($spec.name)"
@@ -16,7 +16,7 @@ foreach ($spec in $specs) {
     git -C $root checkout --detach FETCH_HEAD
     if ((git -C $root rev-parse HEAD).Trim() -ne $spec.source) { throw 'source mismatch' }
     if ((git -C $root hash-object $spec.path).Trim() -ne $spec.blob) { throw 'fixture mismatch' }
-    $send = if ($spec.name -eq 'semantic') {'03a5bfeda79160e43f184ee0acca772ce2690dd6'} else {'3a4f6c49bde93615095c0a96726cf0cf35ec5741'}
+    $send = if ($spec.name -eq 'semantic') {'b2955c05e316d1c221cdd5c2021b661be7e52eb8'} else {'3a4f6c49bde93615095c0a96726cf0cf35ec5741'}
     if ((git -C $root hash-object crates/victory-gpu/src/host/send.rs).Trim() -ne $send) { throw 'staging source mismatch' }
     if ((git -C $root hash-object crates/victory-gpu/src/shadow.rs).Trim() -ne '035505b7ec7109538b230521a461c49cd2be9e42') { throw 'shadow mismatch' }
     if (@(git -C $root diff --name-only).Count -ne 0) { throw 'unexpected source edit' }
