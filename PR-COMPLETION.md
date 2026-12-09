@@ -106,3 +106,5 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 **#812 current-main qualification PASS:** [Dev handoff](DEV-812-MAIN677-HANDOFF.md), exact c44f6842 on 677d43a; CPU48170195837 96/96 paired wins +50.14..+135.32% throughput, exact hashes; full Mesa compile and physical native correctness48170619773 PASS. Existing #812 clean; PR #1 update existing PR as appropriate, no duplicate or FPS claim.
 
 **#899 integrated; #900 superseded by #913 Ready.** Historical proof in Git. SGM48168530652 and 48171620396 failed.
+
+**P0 #937 PASS — PR #1 finalization:** [Dev handoff](DEV-937-FD3FB8F-HANDOFF.md), exact published2f256cc6 on fd3fb8f3, Windows48284534199 and physical48286987539 PASS3/3 each, 64+64 exact texels and 4 refusals/backend. Update/promote existing Draft, no duplicate test or PR.
