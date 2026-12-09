@@ -807,6 +807,8 @@ struct Lower<'a> {
     phi_at: HashMap<Value, (usize, usize)>,
     /// Shared read-only program-wide use lists, descriptor uses, sections, and `Meets` cache.
     idx: &'a LowerIndex,
+    #[cfg(test)]
+    dev2_b38_reads: HashMap<(usize, usize), V>,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
@@ -1135,6 +1137,73 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
         }
     }
     Some(out)
+}
+
+// test-only preflight: one full-wave entry diamond, constant lane and unchanged SSA source.
+#[cfg(test)]
+thread_local! {
+    pub(super) static DEV2_B38_PILOT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static DEV2_B38_HITS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn dev2_b38_plan(
+    native: &NativeProgram, p: &Program, st: &Structured, host_wave: u32,
+) -> Option<((usize, usize), Value, u32)> {
+    let width = if native.wave64 { 64 } else { 32 };
+    let StageIo::Cs(cs) = native.io else { return None };
+    if native.stage != HwStage::Cs || host_wave != width
+        || cs.threads.iter().product::<u32>() != width
+        || p.blocks.len() != 3 || !p.blocks[0].preds.is_empty()
+        || !st.wide.is_empty() || st.reach[0] != Bool::TRUE
+    { return None; }
+    let regions = lane_regions(st)?;
+    let [(head, region)] = regions.as_slice() else { return None };
+    if *head != 0 || region[0] { return None; }
+    let LaneExit::Branch { taken, not_taken, .. } = st.exits[0] else { return None };
+    let (body, join) = if region[taken] && !region[not_taken] {
+        (taken, not_taken)
+    } else if region[not_taken] && !region[taken] {
+        (not_taken, taken)
+    } else { return None };
+    if !matches!(st.exits[body], LaneExit::Jump(b) if b == join)
+        || !matches!(st.exits[join], LaneExit::End)
+        || p.blocks[body].preds.as_slice() != [0]
+        || !p.blocks[body].phis.is_empty()
+    { return None; }
+    let mut reads = p.blocks.iter().enumerate().flat_map(|(b, block)|
+        block.insts.iter().enumerate().filter_map(move |(i, inst)|
+            matches!(inst.name(), "v_readlane_b32" | "v_writelane_b32").then_some((b, i, inst))));
+    let (b, i, inst) = reads.next()?;
+    if reads.next().is_some() || b != body || inst.name() != "v_readlane_b32" { return None; }
+    let Fields::Valu(v) = &inst.fields else { return None };
+    if v.abs != 0 || v.neg != 0 || v.opsel != 0 || v.clamp || v.omod != 0
+        || v.sdwa.is_some() || v.dpp.is_some()
+    { return None; }
+    let [Operand::Vector { reg, dwords: 1 }, Operand::Const(lane)] = v.src.as_slice() else { return None };
+    let lane = u32::from(lane.checked_sub(128)?);
+    if lane >= width { return None; }
+    let [(Reg::S(dst), result)] = inst.writes.as_slice() else { return None };
+    if *dst >= 106 { return None; }
+    let source = inst.read(Reg::V(*reg))?;
+    let (def, producer) = p.blocks[0].insts.iter().enumerate()
+        .find(|(_, x)| x.write(Reg::V(*reg)) == Some(source))?;
+    if st.guards[0][def].is_some() || !matches!(producer.name(),
+        "v_mov_b32" | "v_add_nc_u32" | "v_xor_b32" | "v_mul_lo_u32")
+    { return None; }
+    // a scalar result must never escape the divergent arm or enter a phi.
+    let mut uses = 0;
+    for (b, block) in p.blocks.iter().enumerate() {
+        if block.phis.iter().any(|phi| phi.args.contains(result)) { return None; }
+        for (j, use_inst) in block.insts.iter().enumerate() {
+            if use_inst.reads.iter().any(|(_, value)| value == result) {
+                if b != body || j <= i || use_inst.name() != "v_mov_b32" { return None; }
+                uses += 1;
+            }
+        }
+    }
+    if uses == 0 { return None; }
+    Some(((body, i), source, lane))
 }
 
 pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>> {
@@ -2997,6 +3066,8 @@ impl<'a> Lower<'a> {
             lane_bits: HashMap::new(),
             phi_at,
             idx,
+            #[cfg(test)]
+            dev2_b38_reads: HashMap::new(),
             mask_phis: HashMap::new(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
@@ -3787,6 +3858,14 @@ impl<'a> Lower<'a> {
     fn run(mut self, counted: bool, exits: bool) -> Result<Lowered, Stop> {
         let p = self.x.p;
         self.halves_only = self.places_read_as_halves();
+        #[cfg(test)]
+        let dev2_b38_plan = if DEV2_B38_PILOT.get() && !counted && !exits
+            && self.exchange.is_none() && self.halves.is_none() && !self.local
+            && !self.maybe_partial_wave && !self.rq.is_active()
+            && self.idx.sections.values().all(|s| s.is_empty())
+        {
+            dev2_b38_plan(self.x.native, p, self.x.st, host_max_wave())
+        } else { None };
         if counted {
             self.maybe_partial_wave = true;
             // Before anything else, so that wave counts, reads of the first
@@ -3952,6 +4031,14 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
+            }
+            #[cfg(test)]
+            if b == 0 && let Some((site, source, lane)) = dev2_b38_plan {
+                let x = self.i32_of(source).map_err(|why| unsupported(0, why))?;
+                self.cross_lane(false).map_err(|why| unsupported(0, why))?;
+                let lane = self.s.m.i32(lane);
+                let read = self.read_lane(x, lane);
+                self.dev2_b38_reads.insert(site, read);
             }
             self.tail[b] = Some(self.cur);
             self.exit_with_sample_coverage(b, sample_coverage)?;
@@ -15450,6 +15537,11 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_readlane_b32" => {
+                #[cfg(test)]
+                if let Some(&read) = self.dev2_b38_reads.get(&(b, i)) {
+                    DEV2_B38_HITS.set(DEV2_B38_HITS.get() + 1);
+                    return int(self, read);
+                }
                 let (a, lane) = (s(self, 0)?, s(self, 1)?);
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.

@@ -2163,3 +2163,94 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+
+// decoded, full-wave arbitrary read of a lane that may not enter the branch.
+#[test]
+#[ignore = "batch38 narrow physical lane-read pilot"]
+fn dev2_b38_prebranch_readlane() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let mut body = vec![
+        vop2(0x25, 6, 1, 0),
+        vop1(1, 7, LIT), 0xABCD_1234,
+        0x7D88_0000, 0xBE8C_246A,
+    ];
+    let mut arm = readlane(14, 6, 3);
+    arm.push(vop1(1, 7, 14));
+    body.push(0xBF88_0000 | arm.len() as u32);
+    body.extend(arm);
+    body.push(0xBEFE_040C);
+    body.extend(stores([7, 6, 0, 0]));
+    let native = native_of(&body, true, 64);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("decoded source");
+    let st = structure::structure_wide(&p, &HashSet::new()).expect("original structured CFG");
+    let plan = lower::dev2_b38_plan(&native, &p, &st, 64);
+    println!("DEV2_B38_PREFLIGHT blocks={} branches={:?} plan={plan:?}", p.blocks.len(), lower::lane_op_splits(&p, &st));
+    assert!(plan.is_some(), "positive decoded lane read must admit");
+    assert!(lower::dev2_b38_plan(&native, &p, &st, 32).is_none());
+    let partial = native_of(&body, true, 63);
+    assert!(lower::dev2_b38_plan(&partial, &p, &st, 64).is_none());
+    // alter the source within the arm: its reaching SSA value no longer dominates.
+    let mut modified = body.clone();
+    modified.insert(6, vop2(0x25, 6, k(1), 6));
+    modified[5] += 1;
+    let changed = native_of(&modified, true, 64);
+    let cp = ir::build(&changed.code, true, changed.vgprs).expect("changed source");
+    let cs = structure::structure_wide(&cp, &HashSet::new()).expect("changed CFG");
+    assert!(lower::dev2_b38_plan(&changed, &cp, &cs, 64).is_none());
+    // use a scalar target instead of a constant.
+    let mut modified = body.clone();
+    modified[7] = (2 << 9) | (256 + 6);
+    let changed = native_of(&modified, true, 64);
+    let cp = ir::build(&changed.code, true, changed.vgprs).expect("dynamic lane");
+    let cs = structure::structure_wide(&cp, &HashSet::new()).expect("dynamic CFG");
+    assert!(lower::dev2_b38_plan(&changed, &cp, &cs, 64).is_none());
+    let wide: HashSet<_> = lower::lane_op_splits(&p, &st).expect("baseline splits").into_iter().collect();
+    assert!(!wide.is_empty());
+    lower::DEV2_B38_PILOT.set(false);
+    let baseline = lowered_sized(&native, &p, &wide, 64, false).expect("widened baseline").1;
+    lower::DEV2_B38_PILOT.set(true);
+    lower::DEV2_B38_HITS.set(0);
+    let result = lowered_sized(&native, &p, &HashSet::new(), 64, false);
+    lower::DEV2_B38_PILOT.set(false);
+    let candidate = result.expect("hoisted candidate").1;
+    assert_eq!(lower::DEV2_B38_HITS.get(), 1);
+    assert_ne!(baseline.dxil, candidate.dxil);
+    let host = Host::new(false).expect("D3D12 device");
+    let (max_wave, _) = host.translation_caps().expect("wave support");
+    if max_wave < 64 {
+        assert_eq!(std::env::var("VICTORY_WARP").as_deref(), Ok("1"));
+        let mut validator = validator::Validator::load(validator::Validator::default_path().as_deref()).expect("DXIL validator");
+        for shader in [baseline, candidate] {
+            let mut dxil = shader.dxil;
+            validator.validate(&mut dxil).expect("validate");
+        }
+        println!("DEV2_B38_VALIDATION_ONLY admitted=1 refused=3 dispatches=0");
+        return;
+    }
+    let mut exact = 0;
+    for shader in [baseline, candidate] {
+        let (root,pso) = host.compute_pipeline(&shader).expect("pipeline");
+        for seed in [17u32, u32::MAX-2] {
+            for cutoff in [0u32, 1, 3, 4, 17, 64] {
+                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    if let (RootType::Constants, 0, d @ 0..=3) = (u.root, u.slot, u.dword) {
+                        ud[u.index as usize] = [cutoff, seed, 0, 0][d as usize];
+                    }
+                }
+                let got = host.dispatch(&root,&pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))], views:&[View::RawUav(256)],
+                    samplers:&[], groups:[1,1,1],
+                }).expect("dispatch");
+                let want: Vec<u32> = (0..64u32).flat_map(|lane| [
+                    if lane < cutoff { seed.wrapping_add(3) } else { 0xABCD_1234 },
+                    seed.wrapping_add(lane), lane, lane,
+                ]).collect();
+                assert_eq!(got[0], want, "seed={seed} cutoff={cutoff}");
+                exact += 1;
+            }
+        }
+    }
+    println!("DEV2_B38_PILOT_EXACT admitted=1 refused=3 dispatches={exact} words={}", exact*256);
+}
