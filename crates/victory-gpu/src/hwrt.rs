@@ -3879,6 +3879,7 @@ struct PreparedBlas {
 }
 
 struct ReadyBlas {
+    logical_writes: u8,
     was_update_req: bool,
     is_refit: bool,
     /// Its compacted size is asked for right after its wave, for a ticket
@@ -3902,6 +3903,37 @@ struct ReadyBlas {
     base_flags: i32,
     keys: Vec<GeomKey>,
     inputs: Option<Arc<Inputs>>,
+}
+
+static DUPLICATE_BLAS_SAVED: AtomicU64 = AtomicU64::new(0);
+
+fn coalesce_identical_blas_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_COALESCE_IDENTICAL_BLAS").is_some_and(|v| v == "1"))
+}
+
+// Restrict elimination to the same pending, full, opaque unindexed geometry.
+#[inline(never)]
+fn same_pending_blas_geometry(a: &[D3D12_RAYTRACING_GEOMETRY_DESC], b: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> bool {
+    !a.is_empty() && a.len() == b.len() && a.iter().zip(b).all(|(g, h)| {
+        if g.Type != D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES
+            || h.Type != g.Type || g.Flags != D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE
+            || h.Flags != g.Flags
+        {
+            return false;
+        }
+        let (x, y) = unsafe { (&g.Anonymous.Triangles, &h.Anonymous.Triangles) };
+        x.Transform3x4 == 0 && y.Transform3x4 == 0
+            && x.IndexCount == 0 && y.IndexCount == 0
+            && x.IndexBuffer == 0 && y.IndexBuffer == 0
+            && x.IndexFormat == DXGI_FORMAT_UNKNOWN && y.IndexFormat == DXGI_FORMAT_UNKNOWN
+            && x.VertexFormat == DXGI_FORMAT_R32G32B32_FLOAT && y.VertexFormat == x.VertexFormat
+            && x.VertexCount > 0 && x.VertexCount % 3 == 0 && x.VertexCount == y.VertexCount
+            && x.VertexBuffer.StartAddress != 0
+            && x.VertexBuffer.StartAddress == y.VertexBuffer.StartAddress
+            && x.VertexBuffer.StrideInBytes >= 12
+            && x.VertexBuffer.StrideInBytes == y.VertexBuffer.StrideInBytes
+    })
 }
 
 /// What the BLAS builds of one call leave for their list's step
@@ -8548,12 +8580,12 @@ impl HwRtManager {
         // this one in flight, builds in it.
         let Some((_, scratch_base)) = self.lease(list, wave_scratch) else {
             tracing::error!(n = wave.len(), "hwrt: no scratch for a wave of BLAS builds (a bug; not built, counted)");
-            NOT_DONE.fetch_add(wave.len() as u64, Ordering::Relaxed);
+            NOT_DONE.fetch_add(wave.iter().map(|r| u64::from(r.logical_writes)).sum::<u64>(), Ordering::Relaxed);
             wave.clear();
             return;
         };
         let Some(l) = list4(list) else {
-            NOT_DONE.fetch_add(wave.len() as u64, Ordering::Relaxed);
+            NOT_DONE.fetch_add(wave.iter().map(|r| u64::from(r.logical_writes)).sum::<u64>(), Ordering::Relaxed);
             wave.clear();
             return;
         };
@@ -8660,6 +8692,9 @@ impl HwRtManager {
                 inputs: r.inputs,
                 ..Placed::new(r.dest_as.serial, r.dest_as.clone(), true, r.base_flags, r.keys)
             };
+            for _ in 1..r.logical_writes {
+                out.events.push(Event::Set { va: r.dest_va, placed: placed.clone() });
+            }
             out.events.push(Event::Set { va: r.dest_va, placed });
         }
         if sized.is_empty() {
@@ -8882,6 +8917,29 @@ impl HwRtManager {
                     || (source_gpu_va != 0 && w.dest_gpu_va == source_gpu_va)
                     || (w.source_gpu_va != 0 && w.source_gpu_va == dest_gpu)
             });
+            // The existing hazard scan identifies the only path where a
+            // duplicate can occur. Independent builds do not run the proof.
+            if hazard && !is_refit && !pb.was_update_req
+                && source_gpu_va == 0 && pb.source_va == 0 && pb.inputs.is_none()
+                && base_flags & (FLAG_ALLOW_UPDATE | FLAG_PERFORM_UPDATE) == 0
+                && coalesce_identical_blas_on()
+                && let Some(last) = wave.last_mut()
+                && last.dest_gpu_va == dest_gpu && last.dest_va == pb.dest_va
+                && Arc::ptr_eq(&last.dest_as, &dest_as)
+                && !last.was_update_req && !last.is_refit
+                && last.source_gpu_va == 0 && last.source_va == 0
+                && last.inputs.is_none() && last.src_as.is_none()
+                && last.base_flags == base_flags && last.flags == ready_flags
+                && last.self_compact == self_compacts(is_refit, base_flags)
+                && last.logical_writes < u8::MAX
+                && wave_scratch.checked_sub(last.scratch_off) == Some(need_aligned)
+                && last.keys == geom_keys
+                && same_pending_blas_geometry(&last.geoms, &host_geoms)
+            {
+                last.logical_writes += 1;
+                DUPLICATE_BLAS_SAVED.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             if !wave.is_empty() && (hazard || wave_scratch + need_aligned > MAX_WAVE_SCRATCH) {
                 self.emit_blas_wave(list, &mut wave, wave_scratch, out);
                 wave_scratch = 0;
@@ -8889,6 +8947,7 @@ impl HwRtManager {
             let scratch_off = wave_scratch;
             wave_scratch += need_aligned;
             wave.push(ReadyBlas {
+                logical_writes: 1,
                 was_update_req: pb.was_update_req,
                 is_refit,
                 self_compact: self_compacts(is_refit, base_flags),
