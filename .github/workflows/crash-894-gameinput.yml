@@ -1,0 +1,33 @@
+name: GameInput timing qualification
+on:
+  push:
+    branches: [ci-windows/crash-894-gameinput-20261209]
+permissions:
+  contents: read
+jobs:
+  gameinput:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      VICTORY_NATIVE_INPUT: '0'
+      VICTORY_PC_CONTROLS: '0'
+      VICTORY_KBM_PC: '0'
+      VICTORY_INPUT_TIMING: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 92794c94b4de94cb5f3f75482a7dd58f310285ec
+      - name: Verify source and toolchain
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '92794c94b4de94cb5f3f75482a7dd58f310285ec') { throw 'source mismatch' }
+          rustup show
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: crash-gameinput-msvc-1.98.1
+      - name: GameInput unit tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-hle --lib modules::gameinput:: -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
