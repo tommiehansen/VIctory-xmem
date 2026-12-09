@@ -808,7 +808,7 @@ struct Lower<'a> {
     /// Shared read-only program-wide use lists, descriptor uses, sections, and `Meets` cache.
     idx: &'a LowerIndex,
     #[cfg(test)]
-    dev2_b38_reads: HashMap<(usize, usize), V>,
+    dev2_b38_reads: HashMap<Value, V>,
     /// Descriptor dwords with no host value (addresses, formats, all of a constant
     /// buffer's): no program reads them as numbers ([`Self::dead`]).
     stale: HashSet<Value>,
@@ -4038,7 +4038,8 @@ impl<'a> Lower<'a> {
                 self.cross_lane(false).map_err(|why| unsupported(0, why))?;
                 let lane = self.s.m.i32(lane);
                 let read = self.read_lane(x, lane);
-                self.dev2_b38_reads.insert(site, read);
+                let result = p.blocks[site.0].insts[site.1].writes[0].1;
+                self.dev2_b38_reads.insert(result, read);
             }
             self.tail[b] = Some(self.cur);
             self.exit_with_sample_coverage(b, sample_coverage)?;
@@ -15538,7 +15539,7 @@ impl<'a> Lower<'a> {
             }
             "v_readlane_b32" => {
                 #[cfg(test)]
-                if let Some(&read) = self.dev2_b38_reads.get(&(b, i)) {
+                if let Some(&read) = inst.writes.first().and_then(|(_, result)| self.dev2_b38_reads.get(result)) {
                     DEV2_B38_HITS.set(DEV2_B38_HITS.get() + 1);
                     return int(self, read);
                 }
