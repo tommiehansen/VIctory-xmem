@@ -15,8 +15,8 @@ import time
 
 ORDER = ("baseline","semantic","semantic","baseline",
          "semantic","baseline","baseline","semantic")
-BASE = "9a35cea47d2a99a052de46bb61a2489fb7200456"
-CANDIDATE = "7767df2c8428ba0705ab5c7b7ec57ee1bf1afab3"
+BASE = "34eab43e7e3d1da599a9542e719b20b663ccf287"
+CANDIDATE = "adc555e3aef79fca687e40f9c1b3f24aa7c1904a"
 
 
 def digest(path):
@@ -111,6 +111,26 @@ def screen(payload,out):
 	print(f"DR15_PRECISION_SCREEN_VERDICT wall_saving={wall:.6f} pack_saving={pack:.6f} diagnostic=1")
 	# The original negative screening rule, not a release gate waiver.
 	assert wall>0 or pack>=0.10, "negative screen"
+	# Small burst diagnostic: unchanged 1024-frame replay, complete ABBA.
+	# Not a release gate; retain every sample, no normalization or filtering.
+	burst = []
+	for i, mode in enumerate(ORDER[:4]):
+		log = out/f"small-burst-{i}.log"
+		replay(payload,mode,mode,log)
+		txt = log.read_text(encoding="utf-8",errors="replace")
+		values = []
+		for line in txt.splitlines():
+			if f"DR15_SAMPLE mode={mode} scenario=burst " in line:
+				values.append(int(dict(re.findall(r"(\w+)=([\w.]+)",line))["wall_ns"]))
+		assert len(values) == 256
+		burst.append((mode, values))
+	def p95(values):
+		return sorted(values)[(len(values)*95+99)//100-1]
+	b = [p95(v) for m,v in burst if m=="baseline"]
+	c = [p95(v) for m,v in burst if m=="semantic"]
+	pb = p95([x for m,v in burst if m=="baseline" for x in v])
+	pc = p95([x for m,v in burst if m=="semantic" for x in v])
+	print(f"DR15_SMALL_BURST_SCREEN p95_baseline={b} p95_candidate={c} pooled_delta_pct={(pc/pb-1)*100:.6f} paired_delta_pct={statistics.mean([c[0]/b[0]-1,c[1]/b[1]-1])*100:.6f} diagnostic=1",flush=True)
 
 
 def block(payload,out,index):

@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "7767df2c8428ba0705ab5c7b7ec57ee1bf1afab3",
-  "baseline": "9a35cea47d2a99a052de46bb61a2489fb7200456",
-  "test_family": "Inline original sparse scatter pairs and encoded burst staging; dense legacy; exact export and correctness screen; exact current-main screen verifier pins",
+  "candidate": "adc555e3aef79fca687e40f9c1b3f24aa7c1904a",
+  "baseline": "34eab43e7e3d1da599a9542e719b20b663ccf287",
+  "test_family": "Compact small-burst vector group distribution; full exact replay diagnostic ABBA and unchanged large burst screen",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "872325a3d9ec8f49e0934df6a89553ddece48910",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
-    "crates/victory-gpu/src/host/send.rs": "03a5bfeda79160e43f184ee0acca772ce2690dd6"
+    "crates/victory-gpu/src/host/send.rs": "b2955c05e316d1c221cdd5c2021b661be7e52eb8"
   },
   "inputs": {
-    "job/windows.ps1": "b020ab0b8062a66d28003a478487503223bcc09d"
+    "job/windows.ps1": "2ed749d7868743e166318a1c3bced867cc4d5b3f"
   }
 }
