@@ -1406,3 +1406,57 @@ pub(crate) fn b9_prewarm_sample_coverage(this: This) {
     let p = pipeline(this);
     assert!(make::now(sample_family(p).unwrap().coverage().unwrap()));
 }
+
+#[cfg(all(test, windows))]
+pub(crate) const B914_FAMILY_OPTIMIZED: bool = true;
+
+#[cfg(all(test, windows))]
+pub(crate) struct B914Owners(Vec<Box<Pipeline>>);
+
+#[cfg(all(test, windows))]
+pub(crate) fn b914_make_owners(this: This, copies: usize) -> B914Owners {
+    let source = pipeline(this);
+    let graphics = source.host.graphics.as_ref().unwrap();
+    assert!(graphics.inputs.is_empty() && graphics.names.is_empty());
+    let owners = (0..copies).map(|_| {
+        let g = host::GraphicsState {
+            blend: graphics.blend, sample_mask: graphics.sample_mask,
+            rasterizer: graphics.rasterizer, depth: graphics.depth, depth_bounds: graphics.depth_bounds,
+            inputs: Vec::new(), names: Vec::new(), strip_cut: graphics.strip_cut,
+            topology: graphics.topology, targets: graphics.targets,
+            depth_format: graphics.depth_format, samples: graphics.samples,
+        };
+        Box::new(Pipeline {
+            object: Object::new(&FUNCTIONS), packet: [0;8],
+            shaders: source.shaders.clone(), bound: std::sync::atomic::AtomicBool::new(false),
+            host: Arc::new(make::Pending::new(source.shaders.clone(), Some(Box::new(g)))),
+            quad: OnceLock::new(), sample_family: OnceLock::new(), builder: false, native: None,
+        })
+    }).collect();
+    B914Owners(owners)
+}
+
+#[cfg(all(test, windows))]
+impl B914Owners {
+    pub(crate) fn enqueue(&self) -> Vec<Arc<make::Pending>> {
+        let mut jobs = Vec::with_capacity(self.0.len()*8);
+        for owner in &self.0 {
+            let this = std::ptr::from_ref(owner.as_ref()).cast_mut().cast();
+            for mask in [1,2,3,5,15,51,85,127] {
+                let _ = static_sample_pipeline(this, mask);
+                jobs.push(sample_family(owner).unwrap().static_mask(mask).unwrap().clone());
+            }
+        }
+        jobs
+    }
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn b914_variant_ready(p: &Arc<make::Pending>) -> &host::HostPipeline {
+    make::b914_ready_variant(p)
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn b914_variant_makes() -> u64 {
+    make::B914_VARIANT_MAKES.load(std::sync::atomic::Ordering::Relaxed)
+}
