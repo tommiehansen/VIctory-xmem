@@ -4817,6 +4817,12 @@ impl Host {
         clock.sent.notify_one();
     }
 
+    fn sgm_inline_clock_enabled() -> bool {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        *ENABLED.get_or_init(|| send::encoded_enabled()
+            && std::env::var("VICTORY_SGM_INLINE_CLOCK").as_deref() != Ok("0"))
+    }
+
     // synchronous submissions already wait for the real submission fence;
     // keep the clock generation local to that waiter, without another signal.
     fn card_sent_inline(&self) -> Option<(&'static CardClock, u64)> {
@@ -5593,7 +5599,7 @@ impl Host {
             image_fence::sending(*submitted);
             self.queue.ExecuteCommandLists(&lists);
             EXECUTES[0].fetch_add(1, Ordering::Relaxed);
-            let inline_clock = if send::encoded_enabled() {
+            let inline_clock = if Self::sgm_inline_clock_enabled() {
                 self.card_sent_inline()
             } else {
                 self.card_sent();
@@ -11995,7 +12001,7 @@ fn dr15_precision_replay_exact(){
         host.execute(&[&list]);
         let wall_ns=begin.elapsed().as_nanos() as u64;
         let [clock_started,clock_done]=DR15_INLINE_CLOCK.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
-        if enabled {assert!(clock_started>=1);assert_eq!(clock_started,clock_done,"inline clock completion frame={frame}");}
+        if enabled && std::env::var("VICTORY_SGM_INLINE_CLOCK").as_deref()!=Ok("0") {assert!(clock_started>=1);assert_eq!(clock_started,clock_done,"inline clock completion frame={frame}");}
         else {assert_eq!((clock_started,clock_done),(0,0));}
         let prep_us=SUBMISSION_US[0].swap(0,Ordering::Relaxed);
         let gpu_interval_us=SUBMISSION_US[1].swap(0,Ordering::Relaxed);
