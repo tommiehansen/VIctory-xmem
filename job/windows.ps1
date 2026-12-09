@@ -7,10 +7,10 @@ New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
 git -C $root config core.autocrlf false
 rustup toolchain install stable --profile minimal
-git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git 5ba5fd74c0ddb031dac79f827b5c5e960cace813
+git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git de6f50ff381b5bfc55046c0e08e7864ea29cea33
 git -C $root checkout --detach FETCH_HEAD
-if ((git -C $root rev-parse HEAD).Trim() -ne '5ba5fd74c0ddb031dac79f827b5c5e960cace813') { throw 'source mismatch' }
-if ((git -C $root hash-object crates/victory-gpu/src/hwrt.rs).Trim() -ne 'fcdafdd75a82d9ea1b3b51c1983f6fa521445ca6') { throw 'production source mismatch' }
+if ((git -C $root rev-parse HEAD).Trim() -ne 'de6f50ff381b5bfc55046c0e08e7864ea29cea33') { throw 'source mismatch' }
+if ((git -C $root hash-object crates/victory-gpu/src/hwrt.rs).Trim() -ne 'e4a10607fb8d4f7fec8ef82b07908649b83d1c69') { throw 'production source mismatch' }
 Push-Location $root
 try {
     $rows = @(cargo +stable test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json)
@@ -25,4 +25,4 @@ try {
     & $exe hwrt:: --test-threads=1
     $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
 } finally { Pop-Location }
-@("reference=2f9ebc5de77c9499e0b852e67ba61fd866a7bd89","source=5ba5fd74c0ddb031dac79f827b5c5e960cace813","production_blob=fcdafdd75a82d9ea1b3b51c1983f6fa521445ca6","exe_sha256=$hash") | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
+@("reference=64d0bc0f8c03a323324a4f3c797db76876644156","source=de6f50ff381b5bfc55046c0e08e7864ea29cea33","production_blob=e4a10607fb8d4f7fec8ef82b07908649b83d1c69","exe_sha256=$hash") | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
