@@ -91,6 +91,12 @@ pub(crate) mod lean_real;
 mod decoded_cache;
 use decoded_cache::DecodedCache;
 mod quant24_cpu;
+#[cfg(test)]
+mod duplicate_blas_bench;
+#[cfg(test)]
+static DUPLICATE_BLAS_SAVED: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+fn coalesce_identical_blas_on() -> bool { false }
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
 /// `XboxBvhBuilder` calls are tapped (`victory-hle`'s `xboxbvh`) and become
@@ -7632,6 +7638,20 @@ impl HwRtManager {
 
     /// The bytes a full build of BLAS request `b` with `base_flags` needs at
     /// most ([`HwRtManager::tap_geometry`]).
+    #[cfg(test)]
+    fn blas_prebuild_info(&self, flags: i32, geoms: &[D3D12_RAYTRACING_GEOMETRY_DESC]) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO {
+        let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+            Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(flags),
+            NumDescs: geoms.len() as u32,
+            DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+            Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { pGeometryDescs: geoms.as_ptr() },
+        };
+        let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+        unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
+        info
+    }
+
     fn tap_size(&self, b: &OwnedBuild, base_flags: i32) -> u64 {
         let procedural = b.geometries.iter().any(|g| matches!(g, OwnedGeometry::Aabbs { .. }));
         let geoms: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> =
