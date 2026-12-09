@@ -1,0 +1,27 @@
+name: Menu confirmation qualification
+on:
+  push:
+    branches: [ci-windows/crash-889-menu-20261209]
+permissions:
+  contents: read
+jobs:
+  keyboard:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6e179e3a7e3b10275efe29cad726144feb9a4cad
+      - name: Verify source and toolchain
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne '6e179e3a7e3b10275efe29cad726144feb9a4cad') { throw 'source mismatch' }
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: crash-keyboard-msvc-1.98.1
+      - name: Keyboard regression tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-loader --lib keyboard_events::tests:: -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
