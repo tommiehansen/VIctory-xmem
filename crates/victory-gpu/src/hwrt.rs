@@ -91,6 +91,8 @@ pub(crate) mod lean_real;
 mod decoded_cache;
 use decoded_cache::DecodedCache;
 mod quant24_cpu;
+#[cfg(test)]
+mod duplicate_blas_bench;
 mod prebuild_cache;
 
 /// `VICTORY_HW_RT=1` (off by default): hardware ray tracing. The title's
