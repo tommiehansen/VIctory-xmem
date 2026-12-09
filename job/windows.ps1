@@ -3,14 +3,14 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
-git init -q "$RUNNER_TEMP/current-abi-screen"
-cd "$RUNNER_TEMP/current-abi-screen"
-git fetch --depth=2 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 9f4b8d32743805d0eeb98973035b663b5fb17ef1
+git init -q "$RUNNER_TEMP/current-abi-screen-002"
+cd "$RUNNER_TEMP/current-abi-screen-002"
+git fetch --depth=2 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 69984f3351d07c4b334f9be950391b71e5ade8cb
 git -c core.autocrlf=false checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "9f4b8d32743805d0eeb98973035b663b5fb17ef1"
+test "$(git rev-parse HEAD)" = "69984f3351d07c4b334f9be950391b71e5ade8cb"
 git rev-parse HEAD > "$out/candidate.source.txt"
 test "$(git hash-object crates/victory-shader/src/emit/lower.rs)" = "7e9d2f30c561fa46da933f3feff6b05ce2299ddb"
-test "$(git hash-object validation/dev2-current-abi-screen.patch)" = "2917fb669900836414397c05dc42c86f7edfc117"
+test "$(git hash-object validation/dev2-current-abi-screen.patch)" = "292a51cc09296fd1d94a8e07be0b0d0341d09e87"
 sha256sum validation/dev2-current-abi-screen.patch > "$out/abi.patch.sha256"
 git apply --check --unidiff-zero validation/dev2-current-abi-screen.patch
 git apply --unidiff-zero validation/dev2-current-abi-screen.patch
