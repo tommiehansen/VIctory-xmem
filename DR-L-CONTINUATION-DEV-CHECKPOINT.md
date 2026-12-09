@@ -1,5 +1,7 @@
 # Dev — current active checkpoint
 
+**New:** [RAGE Batch50B](DEV-BATCH50-RAGE-HANDOFF.md) — +279% proxy, layer/host ownership; eligibility first.
+
 Authority: [P0](DR-LI-UPSTREAM-CUTOVER-P0.md), [Lead register](PHASES-8-10.md), [Batch12](DEV-BATCH12.md), [active Batch12 evidence](DEV-BATCH12-STATUS.md), [Batch11](DEV-BATCH11.md), [Batch11 coordination](DEV-BATCH11-COORDINATION.md), [correctness handoff](DEV-BATCH11-CORRECTNESS-HANDOFF.md). Previous detailed checkpoint preserved at [68a283bf](https://github.com/tommiehansen/VIctory-xmem/blob/68a283bffc93c947ce7c703f8581754d76df20ae/DR-L-CONTINUATION-DEV-CHECKPOINT.md). Do not reload historical detail unless needed. Active context <=16 KiB.
 
 Current upstream main f31bd1a5dbca386a3a3bb755f040b56abc4d49ac verified identical. Fresh independent branches, strict exact correctness, actual RX9060 XT GPU timing >=10% meaningful gain and zero positive regression gates, no FPS extrapolation. No HWRT or SGM duplication, no upstream writes; correctness/audits to Lead, performance to sole PR #1. Latest Bazzite policy: zero private hosted compute, cache-first, exact verified public Windows producer handoff, self-hosted-only physical import; no duplicate jobs, no unverified persistent-Wine timing protocols.
