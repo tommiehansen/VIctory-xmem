@@ -15,8 +15,8 @@ import time
 
 ORDER = ("baseline","semantic","semantic","baseline",
          "semantic","baseline","baseline","semantic")
-BASE = "34eab43e7e3d1da599a9542e719b20b663ccf287"
-CANDIDATE = "adc555e3aef79fca687e40f9c1b3f24aa7c1904a"
+BASE = "5dc1d7dc2b649f7b6bfaf490f551afb4c4bd14dd"
+CANDIDATE = "073a47a0b791cd6268601b480c9d7cfebf4fe60e"
 
 
 def digest(path):
@@ -77,10 +77,10 @@ def validate_precision(path, mode):
 		target[frame] = f
 	assert set(samples) == set(observations) == set(range(16,1040))
 	for frame,row in observations.items():
-		n,c,r,b = (int(row[k]) for k in ("pack_ns","calls","encoded_runs","encoded_bytes"))
+		n,c,r,b,inline,inline_bytes = (int(row[k]) for k in ("pack_ns","calls","encoded_runs","encoded_bytes","inline_runs","inline_bytes"))
 		want = 16 if mode=="semantic" and frame%4==3 else 0
 		assert 0 <= c <= 1 and n >= 0 and n//1000 == int(samples[frame]["pack_us"])
-		assert (r,b)==(want,want*68)
+		assert (r,b)==(0,0) and (inline,inline_bytes)==(want,want*128)
 		assert c or n==0
 	return observations
 
@@ -117,11 +117,11 @@ def screen(payload,out):
 	for i, mode in enumerate(ORDER[:4]):
 		log = out/f"small-burst-{i}.log"
 		replay(payload,mode,mode,log)
-		txt = log.read_text(encoding="utf-8",errors="replace")
-		values = []
-		for line in txt.splitlines():
-			if f"DR15_SAMPLE mode={mode} scenario=burst " in line:
-				values.append(int(dict(re.findall(r"(\w+)=([\w.]+)",line))["wall_ns"]))
+		# Use the canonical parser: sample scenarios are numeric, summaries named.
+		spec = importlib.util.spec_from_file_location("assessor",payload/"dr15-replay-assess.py")
+		assessor = importlib.util.module_from_spec(spec)
+		spec.loader.exec_module(assessor)
+		values = [row["wall_ns"] for row in assessor.load_block(log,mode)["burst"]]
 		assert len(values) == 256
 		burst.append((mode, values))
 	def p95(values):
@@ -130,7 +130,33 @@ def screen(payload,out):
 	c = [p95(v) for m,v in burst if m=="semantic"]
 	pb = p95([x for m,v in burst if m=="baseline" for x in v])
 	pc = p95([x for m,v in burst if m=="semantic" for x in v])
-	print(f"DR15_SMALL_BURST_SCREEN p95_baseline={b} p95_candidate={c} pooled_delta_pct={(pc/pb-1)*100:.6f} paired_delta_pct={statistics.mean([c[0]/b[0]-1,c[1]/b[1]-1])*100:.6f} diagnostic=1",flush=True)
+	print(f"DR15_SMALL_BURST_SCREEN p95_baseline={b} p95_candidate={c} pooled_delta_pct={(pc/pb-1)*100:.6f} paired_delta_pct={(statistics.mean(c)/statistics.mean(b)-1)*100:.6f} diagnostic=1",flush=True)
+
+	# Independent diagnostic pass; not scored by the release gate.
+	# Read existing submission counters, not a purported GPU timestamp.
+	for i, mode in enumerate(ORDER[:4]):
+		log=out/f"phase-{i}.log"
+		execute(payload,mode,mode,"host::dr15_precision_phase_exact",log)
+		validate_precision(log,mode)
+		groups=assessor.load_block(log,mode)
+		phase={}
+		for line in log.read_text(encoding="utf-8",errors="replace").splitlines():
+			if "DR15_PHASE mode=" not in line:
+				continue
+			row=dict(re.findall(r"(\w+)=([\w.]+)",line))
+			assert row.pop("mode")==mode
+			frame=int(row.pop("frame"))
+			assert frame not in phase
+			phase[frame]={k:int(v) for k,v in row.items()}
+		assert set(phase)==set(range(16,1040))
+		burst_phases=[phase[f] for f in range(19,1040,4)]
+		rows=groups["burst"]
+		assert len(rows)==len(burst_phases)==256
+		assert all(p["pre_submit_ns"]<=r["wall_ns"] for r,p in zip(rows,burst_phases))
+		threshold=p95([r["wall_ns"] for r in rows])
+		tails=[p for r,p in zip(rows,burst_phases) if r["wall_ns"]>=threshold]
+		# Nested counters are reported independently, never summed.
+		print("DR15_BURST_PHASE "+json.dumps({"mode":mode,"process":i,"exact_frames":1024,"p95_wall_ns":threshold,"tail_count":len(tails),"tail_mean_ns":{k:statistics.mean(p[k] for p in tails) for k in tails[0]},"diagnostic":True},sort_keys=True),flush=True)
 
 
 def block(payload,out,index):
