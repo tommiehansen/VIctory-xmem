@@ -33,6 +33,13 @@ jobs:
         if: steps.compiler_cache.outputs.enabled == 'true'
         continue-on-error: true
         run: python scripts/windows-compiler-cache.py start
+      - name: Restore exact qualified baseline export
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-input
+          path: prior-windows-input
+          run-id: 48197477808
+          github-token: ${{ github.token }}
       - name: Execute Windows export
         shell: pwsh
         run: |

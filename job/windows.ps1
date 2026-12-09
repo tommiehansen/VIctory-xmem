@@ -7,11 +7,25 @@ New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
 git -C $root config core.autocrlf false
 rustup toolchain install stable --profile minimal
+# reuse the previously qualified baseline binary, not a second compilation
+$old = Join-Path $PWD 'prior-windows-input'
+$m = Get-Content (Join-Path $old 'manifest.json') -Raw | ConvertFrom-Json
+if ($m.queue_sha -ne '1632fd80effa853b374168a41eda1528f9d138f9' -or [string]$m.run_id -ne '48197477808' -or $m.producer_attempt -ne 1 -or $m.producer_repository -ne 'tommiehansen/VIctory-xmem' -or $m.source_manifest_sha256 -ne '084164cb92bae264c7d5c5b4e8e18d98b3e9c54e99ea83b311affc3b97fad062') { throw 'prior producer mismatch' }
+$old_payload = Join-Path $old 'payload'
+$old_source = Get-Content (Join-Path $old_payload 'source.txt')
+if ($old_source -notcontains 'baseline=57a0f847e6267152027b6819a4ac9f15fb154c64' -or $old_source -notcontains 'fixture=899a316062f9376d611f2c9eb30de71a4def1866') { throw 'prior source mismatch' }
+foreach ($name in @('source.txt','baseline.exe','baseline-tests.txt','dxc.exe','dxcompiler.dll','dxil.dll')) {
+    $entry = $m.files.PSObject.Properties[$name].Value
+    $file = Join-Path $old_payload $name
+    if (-not $entry -or (Get-Item $file).Length -ne $entry.size -or (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.sha256) { throw "prior file mismatch: $name" }
+    if ($name -ne 'source.txt') { Copy-Item $file (Join-Path $payload $name) }
+}
+$hashes = @{ baseline = (Get-FileHash (Join-Path $payload 'baseline.exe') -Algorithm SHA256).Hash.ToLowerInvariant() }
+if ($old_source -notcontains "baseline_sha256=$($hashes['baseline'])") { throw 'prior baseline hash mismatch' }
+Write-Host "HWRT_REUSED_BASELINE sha256=$($hashes['baseline'])"
 $arms = @(
-    @{ name='baseline'; source='57a0f847e6267152027b6819a4ac9f15fb154c64'; hwrt='ad27ab6de027aa39b40ad495a15f6ea815e65b8f' },
-    @{ name='candidate'; source='3339e1e39733b649200682e278af4d49d334f338'; hwrt='8c636082a62030b235ed003ab62eabe68d58524d' }
+    @{ name='candidate'; source='5afb247a6dbd46bfd875b0d92e7c38cf96a054c5'; hwrt='d0530e068adb74ae1a78fdd7f7f0634d24eda896' }
 )
-$hashes = @{}
 foreach ($arm in $arms) {
     git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git $arm.source
     git -C $root checkout --detach FETCH_HEAD
@@ -35,8 +49,4 @@ foreach ($arm in $arms) {
         $hashes[$arm.name] = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
     } finally { Pop-Location }
 }
-$dxc = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Directory | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'x64\dxc.exe' } | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $dxc) { throw 'SDK DXC missing' }
-$sdk = Split-Path $dxc
-foreach ($name in @('dxc.exe','dxcompiler.dll','dxil.dll')) { Copy-Item (Join-Path $sdk $name) (Join-Path $payload $name) }
-@("baseline=57a0f847e6267152027b6819a4ac9f15fb154c64","source=3339e1e39733b649200682e278af4d49d334f338","production=f4721c584f9f250b67cb11d9629e5888c8aaf88a","fixture=899a316062f9376d611f2c9eb30de71a4def1866","baseline_sha256=$($hashes['baseline'])","candidate_sha256=$($hashes['candidate'])") | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
+@("baseline=57a0f847e6267152027b6819a4ac9f15fb154c64","source=5afb247a6dbd46bfd875b0d92e7c38cf96a054c5","production=a4c03c713afb6815bf419d1df9701c4000d159c6","fixture=899a316062f9376d611f2c9eb30de71a4def1866","baseline_sha256=$($hashes['baseline'])","candidate_sha256=$($hashes['candidate'])") | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
