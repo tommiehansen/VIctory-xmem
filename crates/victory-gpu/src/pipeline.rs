@@ -965,6 +965,7 @@ fn hand_out(
         quad: OnceLock::new(),
         #[cfg(windows)]
         sample_family: OnceLock::new(),
+        #[cfg(windows)]
         coverage_pipeline: OnceLock::new(),
         builder,
         #[cfg(windows)]
