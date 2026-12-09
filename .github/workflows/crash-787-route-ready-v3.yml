@@ -1,0 +1,36 @@
+name: Benchmark readiness qualification
+on:
+  push:
+    branches: [ci-windows/crash-787-route-ready-v3-20261209]
+permissions:
+  contents: read
+jobs:
+  readiness:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d882864b1e06e9eaa568e96b8bd6ee4ecf798611
+      - name: Verify source and toolchain
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -ne 'd882864b1e06e9eaa568e96b8bd6ee4ecf798611') { throw 'source mismatch' }
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: crash-keyboard-msvc-1.98.1
+      - name: Route and keyboard unit tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-loader --lib bench_route::tests:: -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p victory-loader --lib keyboard_events::tests:: -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p victory-core --lib bench::tests:: -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Diagnostics feature check
+        shell: pwsh
+        run: |
+          cargo check --locked -p victory-loader --features diagnostics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
