@@ -757,6 +757,10 @@ fn stood(since: crate::clock::Instant) {
     CARD_CLOCK_US[2].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
 }
 
+#[cfg(all(test, feature = "diagnostics"))]
+static DR15_INLINE_CLOCK: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// What [`CARD_CLOCK_US`] is measured with.
 struct CardClock {
     fence: ID3D12Fence,
@@ -766,6 +770,7 @@ struct CardClock {
         u64,
         Option<(crate::clock::Instant, u64)>,
         Option<(ID3D12Fence, u64)>,
+        bool, // synchronous submission owns completion observation
     )>,
     sent: std::sync::Condvar,
 }
@@ -786,7 +791,7 @@ fn card_clock_watch(clock: &'static CardClock) {
     loop {
         let (target, fence, value) = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.0 == seen {
+            while state.0 == seen || state.3 {
                 state = clock.sent.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             let (fence, value) = state
@@ -4778,7 +4783,7 @@ impl Host {
                 .ok()?;
                 Some(CardClock {
                     fence,
-                    state: Mutex::new((0, None, None)),
+                    state: Mutex::new((0, None, None, false)),
                     sent: std::sync::Condvar::new(),
                 })
             })
@@ -4800,6 +4805,7 @@ impl Host {
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.0 += 1;
+        state.3 = false;
         {
             let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
         }
@@ -4809,6 +4815,31 @@ impl Host {
         }
         drop(state);
         clock.sent.notify_one();
+    }
+
+    // synchronous submissions already wait for the real submission fence;
+    // keep the clock generation local to that waiter, without another signal.
+    fn card_sent_inline(&self) -> Option<(&'static CardClock, u64)> {
+        let clock = self.card_clock()?;
+        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 += 1;
+        state.3 = true;
+        if let Some((since, worked_then)) = state.1.take() {
+            CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
+        }
+        #[cfg(all(test, feature = "diagnostics"))]
+        DR15_INLINE_CLOCK[0].fetch_add(1, Ordering::Relaxed);
+        Some((clock, state.0))
+    }
+
+    fn card_inline_done(clock: &CardClock, generation: u64) {
+        let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.0 == generation && state.3 && state.1.is_none() {
+            state.1 = Some((crate::clock::Instant::now(), worked()));
+            #[cfg(all(test, feature = "diagnostics"))]
+            DR15_INLINE_CLOCK[1].fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Before a submission's lists run, for copies in the card's memory
@@ -5562,7 +5593,12 @@ impl Host {
             image_fence::sending(*submitted);
             self.queue.ExecuteCommandLists(&lists);
             EXECUTES[0].fetch_add(1, Ordering::Relaxed);
-            self.card_sent();
+            let inline_clock = if send::encoded_enabled() {
+                self.card_sent_inline()
+            } else {
+                self.card_sent();
+                None
+            };
             let signalled = self.queue.Signal(&self.fence, *submitted);
             if signalled.is_ok() {
                 FENCE_SENT.fetch_max(*submitted, Ordering::Release);
@@ -5582,8 +5618,13 @@ impl Host {
                     working(false);
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
-                    WaitForSingleObject(self.event, INFINITE);
+                    let result = WaitForSingleObject(self.event, INFINITE);
                     stood(sent_at);
+                    if result == windows::Win32::Foundation::WAIT_OBJECT_0
+                        && let Some((clock, generation)) = inline_clock
+                    {
+                        Self::card_inline_done(clock, generation);
+                    }
                     working(true);
                 }
                 Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
@@ -11929,6 +11970,7 @@ fn dr15_precision_replay_exact(){
         for v in &send::DR15_PACK{v.store(0,Ordering::Relaxed);}
         SUBMISSION_US[0].store(0,Ordering::Relaxed);
         SUBMISSION_US[1].store(0,Ordering::Relaxed);
+        for v in &DR15_INLINE_CLOCK {v.store(0,Ordering::Relaxed);}
         let begin=std::time::Instant::now();
         let mut announce_calls=0u64;
         for (at,len) in ranges{
@@ -11952,6 +11994,9 @@ fn dr15_precision_replay_exact(){
         list.close();
         host.execute(&[&list]);
         let wall_ns=begin.elapsed().as_nanos() as u64;
+        let [clock_started,clock_done]=DR15_INLINE_CLOCK.each_ref().map(|v|v.swap(0,Ordering::Relaxed));
+        if enabled {assert!(clock_started>=1);assert_eq!(clock_started,clock_done,"inline clock completion frame={frame}");}
+        else {assert_eq!((clock_started,clock_done),(0,0));}
         let prep_us=SUBMISSION_US[0].swap(0,Ordering::Relaxed);
         let gpu_interval_us=SUBMISSION_US[1].swap(0,Ordering::Relaxed);
         let [raw_bytes,raw_runs,scatter_words,pack_us]=send::STATS.each_ref().map(|v|v.swap(0,Ordering::Relaxed));

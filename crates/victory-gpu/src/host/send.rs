@@ -432,7 +432,7 @@ fn encoded_layout(ranges: &[(usize, usize)]) -> Option<(u32, u32)> {
     Some(((ranges.len() as u32 * 4).next_multiple_of(16), ranges.len() as u32 * 16))
 }
 
-fn encoded_enabled() -> bool {
+pub(super) fn encoded_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("VICTORY_SGM_RUN_STAGING").as_deref() == Ok("1"))
 }
