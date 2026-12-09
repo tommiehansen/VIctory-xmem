@@ -1942,6 +1942,123 @@ void remap(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
 }
 "#;
 
+// The dense plain remap combines diagnostic atomics within a group.
+const REMAP_GROUP_STATS_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+
+cbuffer Params : register(b0) {
+    uint num_instances;
+    uint table_mask;    // from the indirect arguments
+    uint src_bias;
+    uint row;       // groups in a row of the dispatch
+};
+ByteAddressBuffer g_src : register(t0);
+ByteAddressBuffer g_table : register(t1);
+RWByteAddressBuffer g_dst : register(u0);
+// 0: found, 4: missing, 8: the first missing (2 words)
+RWByteAddressBuffer g_stats : register(u1);
+
+groupshared uint votes[8];
+
+uint hash_u64(uint lo, uint hi) {
+    uint h = lo ^ (hi * 0x9e3779b9u);
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    return h;
+}
+
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void remap(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
+    uint idx = (gid.y * row + gid.x) * 64 + gi;
+    if (gi < 8) votes[gi] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    if (idx < num_instances) {
+    uint src_off = src_bias + idx * 64;
+    uint dst_off = idx * 64;
+
+    uint4 d0 = g_src.Load4(src_off + 0);
+    uint4 d1 = g_src.Load4(src_off + 16);
+    uint4 d2 = g_src.Load4(src_off + 32);
+    uint4 d3 = g_src.Load4(src_off + 48);
+
+    uint c_lo = d3.z;
+    uint c_hi = d3.w;
+    if ((c_lo | c_hi) != 0) {
+        uint h_lo = 0;
+        uint h_hi = 0;
+        uint slot = hash_u64(c_lo, c_hi) & table_mask;
+        [loop]
+        for (uint step = 0; step < 64; ++step) {
+            uint at = (slot + step) & table_mask;
+            uint4 entry = g_table.Load4(at * 16);
+            if ((entry.x | entry.y) == 0) {
+                break;
+            }
+            if (entry.x == c_lo && entry.y == c_hi) {
+                h_lo = entry.z;
+                h_hi = entry.w;
+                break;
+            }
+        }
+        if ((h_lo | h_hi) != 0) {
+            d3.z = h_lo;
+            d3.w = h_hi;
+            uint was;
+            InterlockedOr(votes[gi >> 4], 1u << (gi & 15u), was);
+        } else {
+            d3.x &= 0x00FFFFFFu;
+            d3.z = 0;
+            d3.w = 0;
+            uint was;
+            InterlockedOr(votes[4 + (gi >> 4)], 1u << (gi & 15u), was);
+        }
+    }
+    g_dst.Store4(dst_off + 0, d0);
+    g_dst.Store4(dst_off + 16, d1);
+    g_dst.Store4(dst_off + 32, d2);
+    g_dst.Store4(dst_off + 48, d3);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0) {
+        uint found = 0;
+        uint missing = 0;
+        uint first = 64;
+        [unroll]
+        for (uint shard = 0; shard < 4; ++shard) {
+            found += countbits(votes[shard]);
+            uint mask = votes[shard + 4];
+            missing += countbits(mask);
+            if (mask != 0 && first == 64) first = shard * 16 + firstbitlow(mask);
+        }
+        uint prev;
+        if (found != 0) g_stats.InterlockedAdd(0, found, prev);
+        if (missing != 0) {
+            g_stats.InterlockedAdd(4, missing, prev);
+            if (prev == 0) {
+                uint first_idx = (gid.y * row + gid.x) * 64 + first;
+                g_stats.Store2(8, g_src.Load2(src_bias + first_idx * 64 + 56));
+            }
+        }
+    }
+}
+"#;
+
+const REMAP_GROUP_STATS_MIN: u32 = 4096;
+
+fn remap_group_stats_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_REMAP_GROUP_STATS").is_some_and(|v| v == "1"))
+}
+
+#[inline]
+fn use_group_remap(n: u32, marks: bool) -> bool {
+    n >= REMAP_GROUP_STATS_MIN && !marks && remap_group_stats_on()
+}
+
 /// [`REMAP_HLSL`] in its second form (`VICTORY_HW_RT_NAMED=1`): the same
 /// source with `MARKS` defined, which adds the marks and nothing else.
 fn remap_marks_hlsl() -> String {
@@ -5935,6 +6052,7 @@ struct HwRtManager {
     /// of its second form (`MARKS`).
     remap_root: ID3D12RootSignature,
     remap_pso: ID3D12PipelineState,
+    remap_group_pso: Option<ID3D12PipelineState>,
     /// `VICTORY_HW_RT_NAMED=1`: the marks the remap sets ([`Marks`]).
     /// Without the switch none, and the remap is the plain one.
     marks: Option<Marks>,
@@ -7029,6 +7147,12 @@ impl HwRtManager {
         // SAFETY: the compiled code carries its root signature.
         let remap_root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code)? };
         let remap_pso = root_pipeline(device, &code, &remap_root)?;
+        let remap_group_pso = if marks.is_none() && remap_group_stats_on() {
+            crate::host::compile(REMAP_GROUP_STATS_HLSL, s!("remap"), s!("cs_5_1"))
+                .and_then(|code| root_pipeline(device, &code, &remap_root))
+                .inspect_err(|e| tracing::warn!(error = %e, "hwrt: group remap unavailable; using original"))
+                .ok()
+        } else { None };
         let clamp_code = crate::host::compile(SANITIZE_HLSL, s!("clamp_ib"), s!("cs_5_1"))?;
         let copy_code = crate::host::compile(SANITIZE_HLSL, s!("copy_vb"), s!("cs_5_1"))?;
         // SAFETY: as above; both carry the same one.
@@ -7127,6 +7251,7 @@ impl HwRtManager {
             device5,
             remap_root,
             remap_pso,
+            remap_group_pso,
             marks,
             sanitize_root,
             clamp_ib_pso,
@@ -10034,7 +10159,10 @@ impl HwRtManager {
             unsafe {
                 l.ResourceBarrier(&[uav_barrier()]);
                 l.SetComputeRootSignature(&self.remap_root);
-                l.SetPipelineState(&self.remap_pso);
+                let pso = if use_group_remap(n, self.marks.is_some()) {
+                    self.remap_group_pso.as_ref().unwrap_or(&self.remap_pso)
+                } else { &self.remap_pso };
+                l.SetPipelineState(pso);
                 l.SetComputeRoot32BitConstants(0, 4, params.as_ptr().cast(), 0);
                 l.SetComputeRootShaderResourceView(1, src_aligned);
                 l.SetComputeRootUnorderedAccessView(3, dst_inst_buf.GetGPUVirtualAddress());
