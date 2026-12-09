@@ -1,14 +1,14 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "cff629c394fb151ca5b1a271a659ae77323bcaa9",
-  "baseline": "99b6d0b83fbf9be5a29b0f8a893633fbeed133a9",
-  "test_family": "Fresh current-main ordered CardPlan physical diagnosis; independent 16384 frame replay and strict A/A",
+  "candidate": "4861a909799d7c876f4c53d453208610df59ebaa",
+  "baseline": "78748ab60cd6f178f9fa7e7b4ad07cfb8a13affd",
+  "test_family": "Recovered high-throughput explicit native replica current-main diagnostic; exact CardPlan, fixed paired replay, observed 3% cap; no automatic title admission",
   "fixture_blobs": {
     "crates/victory-gpu/src/host/send/native_event.rs": "e850fb42010e4e9de6064c9046e17502e66b3539",
-    "crates/victory-gpu/src/host.rs": "db385f599380ab79aff6e92209b8914b3ccaee13",
+    "crates/victory-gpu/src/host.rs": "f6c831f624479191df7761be29eb8054b2f8b6c9",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec"
   },
   "inputs": {
-    "job/windows.ps1": "8c439ba69b31e0d371a157ac24fe836e4e32ca74"
+    "job/windows.ps1": "c19d3bfb25597ce8bac90dba7eba17e2ce862613"
   }
 }
