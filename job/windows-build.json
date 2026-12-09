@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "candidate": "adc555e3aef79fca687e40f9c1b3f24aa7c1904a",
-  "baseline": "34eab43e7e3d1da599a9542e719b20b663ccf287",
-  "test_family": "Compact small-burst vector group distribution; full exact replay diagnostic ABBA and unchanged large burst screen",
+  "candidate": "073a47a0b791cd6268601b480c9d7cfebf4fe60e",
+  "baseline": "5dc1d7dc2b649f7b6bfaf490f551afb4c4bd14dd",
+  "test_family": "Inline bounded burst legacy scatter pairs; exact activation and diagnostic host phases; unchanged compact larger burst",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "872325a3d9ec8f49e0934df6a89553ddece48910",
+    "crates/victory-gpu/src/host.rs": "84dad01f314f82a22da09028665d6380d9b65347",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",
     "validation/dr15-replay-assess.py": "eb38af9e453fefd7ad858c21ff74edd5d39f15ec",
-    "crates/victory-gpu/src/host/send.rs": "b2955c05e316d1c221cdd5c2021b661be7e52eb8"
+    "crates/victory-gpu/src/host/send.rs": "5b4ee887d0e55b960cbf608f5da9a312066ec892"
   },
   "inputs": {
-    "job/windows.ps1": "2ed749d7868743e166318a1c3bced867cc4d5b3f"
+    "job/windows.ps1": "2516496d2b8520387db97af77437700e12f72e68"
   }
 }

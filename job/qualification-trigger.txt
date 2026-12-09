@@ -1,3 +1,1 @@
-Prepared only; activate after producer 48326746607 completed success; 16 paired ABBA/BAAB and matched AA, no recompilation.
-
-Activate with verified successful recovered export. No new compilation.
+Prepared only; activate after producer 48328729152 success; no new compilation. Full unchanged 16-block WARP release gate.

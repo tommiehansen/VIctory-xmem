@@ -17,8 +17,8 @@ import time
 
 ORDER = ("baseline","semantic","semantic","baseline",
          "semantic","baseline","baseline","semantic")
-BASE = "34eab43e7e3d1da599a9542e719b20b663ccf287"
-CANDIDATE = "adc555e3aef79fca687e40f9c1b3f24aa7c1904a"
+BASE = "5dc1d7dc2b649f7b6bfaf490f551afb4c4bd14dd"
+CANDIDATE = "073a47a0b791cd6268601b480c9d7cfebf4fe60e"
 
 
 def digest(path):
@@ -129,10 +129,10 @@ def validate_precision(path, mode):
 		target[frame] = f
 	assert set(samples) == set(observations) == set(range(16,1040))
 	for frame,row in observations.items():
-		n,c,r,b = (int(row[k]) for k in ("pack_ns","calls","encoded_runs","encoded_bytes"))
+		n,c,r,b,inline,inline_bytes = (int(row[k]) for k in ("pack_ns","calls","encoded_runs","encoded_bytes","inline_runs","inline_bytes"))
 		want = 16 if mode=="semantic" and frame%4==3 else 0
 		assert 0 <= c <= 1 and n >= 0 and n//1000 == int(samples[frame]["pack_us"])
-		assert (r,b)==(want,want*68)
+		assert (r,b)==(0,0) and (inline,inline_bytes)==(want,want*128)
 		assert c or n==0
 	return observations
 

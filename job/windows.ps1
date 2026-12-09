@@ -4,8 +4,8 @@ $env:CARGO_INCREMENTAL = '0'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $payload | Out-Null
 $specs = @(
-    @{ name='baseline'; source='34eab43e7e3d1da599a9542e719b20b663ccf287'; path='crates/victory-gpu/src/host.rs'; blob='03298e1123b2d16acdaea04ccbc104df79fa8ac2'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' },
-    @{ name='semantic'; source='adc555e3aef79fca687e40f9c1b3f24aa7c1904a'; path='crates/victory-gpu/src/host.rs'; blob='872325a3d9ec8f49e0934df6a89553ddece48910'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' }
+    @{ name='baseline'; source='5dc1d7dc2b649f7b6bfaf490f551afb4c4bd14dd'; path='crates/victory-gpu/src/host.rs'; blob='b859a8a499169e26d7965635dce1a40dc5c09570'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' },
+    @{ name='semantic'; source='073a47a0b791cd6268601b480c9d7cfebf4fe60e'; path='crates/victory-gpu/src/host.rs'; blob='84dad01f314f82a22da09028665d6380d9b65347'; fn='dr15_precision_replay_exact'; end='let host=host()'; test='host::dr15_precision_replay_exact' }
 )
 foreach ($spec in $specs) {
     $root = Join-Path $env:RUNNER_TEMP "dr15-$($spec.name)"
@@ -16,7 +16,7 @@ foreach ($spec in $specs) {
     git -C $root checkout --detach FETCH_HEAD
     if ((git -C $root rev-parse HEAD).Trim() -ne $spec.source) { throw 'source mismatch' }
     if ((git -C $root hash-object $spec.path).Trim() -ne $spec.blob) { throw 'fixture mismatch' }
-    $send = if ($spec.name -eq 'semantic') {'b2955c05e316d1c221cdd5c2021b661be7e52eb8'} else {'3a4f6c49bde93615095c0a96726cf0cf35ec5741'}
+    $send = if ($spec.name -eq 'semantic') {'5b4ee887d0e55b960cbf608f5da9a312066ec892'} else {'3ab73d637a0a35bbe493851241d1476c959dc819'}
     if ((git -C $root hash-object crates/victory-gpu/src/host/send.rs).Trim() -ne $send) { throw 'staging source mismatch' }
     if ((git -C $root hash-object crates/victory-gpu/src/shadow.rs).Trim() -ne '035505b7ec7109538b230521a461c49cd2be9e42') { throw 'shadow mismatch' }
     if (@(git -C $root diff --name-only).Count -ne 0) { throw 'unexpected source edit' }
@@ -39,6 +39,7 @@ foreach ($spec in $specs) {
         Copy-Item $targets[0] $exe
         $listed = @(& $exe --list)
         if (-not ($listed -contains "$($spec.test): test")) { throw 'test missing' }
+        if (-not ($listed -contains 'host::dr15_precision_phase_exact: test')) { throw 'phase fixture missing' }
         if (-not ($listed -contains 'host::dr15_precision_large_screen_exact: test')) { throw 'large screen fixture missing' }
         if ($spec.name -eq 'semantic') {
             if (-not ($listed -contains 'host::send::dr15_encoded_layout_exact: test')) { throw 'layout missing' }
