@@ -107,4 +107,4 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 
 **#899 integrated; #900 superseded by #913 Ready.** Historical proof in Git. SGM48168530652 and 48171620396 failed.
 
-**P0 #937 PASS — PR #1 finalization:** [Dev handoff](DEV-937-FD3FB8F-HANDOFF.md), exact published2f256cc6 on fd3fb8f3, Windows48284534199 and physical48286987539 PASS3/3 each, 64+64 exact texels and 4 refusals/backend. Update/promote existing Draft, no duplicate test or PR.
+**P0 #937 COMPLETE — [Ready upstream](https://github.com/lobomfz/VIctory-xmem/pull/937):** [Dev handoff](DEV-937-FD3FB8F-HANDOFF.md) finalized in 00b3c614; live head2f256cc6 verified open/non-draft/mergeable. No outstanding delivery; publication queue empty at review.
