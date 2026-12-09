@@ -2104,6 +2104,40 @@ fn size_key(kind: u32, flags: u32, num_descs: u32, geometries: &[OwnedGeometry])
     key.into_boxed_slice()
 }
 
+// Borrow only short keys; larger shapes retain their original allocation path.
+fn with_size_key<R>(
+    kind: u32, flags: u32, num_descs: u32, geometries: &[OwnedGeometry], lookup: impl FnOnce(&[u64]) -> R,
+) -> R {
+    let header = [u64::from(kind) << 32 | u64::from(flags & !0x20), u64::from(num_descs)];
+    match geometries {
+        [] => lookup(&header),
+        [g] => {
+            let mut words = [header[0], header[1], 0, 0, 0, 0];
+            let len = match *g {
+                OwnedGeometry::Triangles { flags, index_format, vertex_format, index_count, vertex_count, vertex_stride, .. } => {
+                    words[2] = 1 << 32 | u64::from(flags);
+                    words[3] = u64::from(index_format) << 32 | u64::from(vertex_format);
+                    words[4] = u64::from(index_count) << 32 | u64::from(vertex_count);
+                    words[5] = vertex_stride;
+                    6
+                }
+                OwnedGeometry::Aabbs { flags, count, stride, .. } => {
+                    words[2] = 2 << 32 | u64::from(flags);
+                    words[3] = count;
+                    words[4] = stride;
+                    5
+                }
+                OwnedGeometry::Null => {
+                    words[2] = 3 << 32;
+                    3
+                }
+            };
+            lookup(&words[..len])
+        }
+        _ => lookup(&size_key(kind, flags, num_descs, geometries)),
+    }
+}
+
 /// `XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo`, after
 /// the title's builder answered: `info`'s first word is the most bytes the
 /// structure of `inputs` takes, kept for the builds of the same shape
@@ -8544,8 +8578,14 @@ impl HwRtManager {
             builds
                 .iter()
                 .map(|b| {
-                    let key = size_key(u32::from(!b.is_tlas), b.flags, b.num_descs, &b.geometries);
-                    sizes.as_ref().filter(|_| !b.is_rehydrate).and_then(|m| m.get(&key).copied())
+                    let map = sizes.as_ref().filter(|_| !b.is_rehydrate)?;
+                    let kind = u32::from(!b.is_tlas);
+                    if b.geometries.len() > 1 {
+                        let key = size_key(kind, b.flags, b.num_descs, &b.geometries);
+                        map.get(&key).copied()
+                    } else {
+                        with_size_key(kind, b.flags, b.num_descs, &b.geometries, |key| map.get(key).copied())
+                    }
                 })
                 .collect()
         };
@@ -12217,6 +12257,30 @@ mod tests {
         assert_ne!(asked, size_key(0, 0x4, 2, &[]));
         let boxes = |count: u64| OwnedGeometry::Aabbs { flags: 0, count, start_address: 0x5000, stride: 24 };
         assert_ne!(size_key(1, 0, 1, &[boxes(4)]), size_key(1, 0, 1, &[boxes(5)]));
+        // Every borrowed representation and the long-key fallback must match the owned key.
+        for kind in [0, 1, u32::MAX] {
+            for flags in [0, 4, 0x20, u32::MAX] {
+                for n in [0, 1, 2, u32::MAX] {
+                    let shapes = [
+                        vec![],
+                        vec![tri(300, 120, 0x1000)],
+                        vec![boxes(4)],
+                        vec![OwnedGeometry::Null],
+                        vec![tri(300, 120, 0x9000), OwnedGeometry::Null],
+                        vec![boxes(5), boxes(6)],
+                    ];
+                    for shape in &shapes {
+                        let owned = size_key(kind, flags, n, shape);
+                        let mut map = std::collections::HashMap::new();
+                        map.insert(owned.clone(), 42u64);
+                        with_size_key(kind, flags, n, shape, |borrowed| {
+                            assert_eq!(borrowed, owned.as_ref());
+                            assert_eq!(map.get(borrowed), Some(&42));
+                        });
+                    }
+                }
+            }
+        }
     }
 
     #[test]
