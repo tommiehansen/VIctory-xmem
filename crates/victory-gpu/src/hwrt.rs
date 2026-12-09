@@ -1159,6 +1159,38 @@ void copy_vb(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex) {
 }
 "#;
 
+// The same sanitizer, with contiguous components fetched together.
+fn sanitize_vector_hlsl() -> String {
+    SANITIZE_HLSL.replace(
+        "uint3 tri = uint3(index_at(t * 3), index_at(t * 3 + 1), index_at(t * 3 + 2));",
+        r#"uint3 tri;
+    if (mode == 1) {
+        tri = g_src.Load3(src_bias + t * 12);
+    } else {
+        uint at = src_bias + t * 6;
+        uint2 words = g_src.Load2(at & ~3u);
+        if ((at & 2u) == 0) {
+            tri = uint3(words.x & 0xFFFFu, words.x >> 16, words.y & 0xFFFFu);
+        } else {
+            tri = uint3(words.x >> 16, words.y & 0xFFFFu, words.y >> 16);
+        }
+    }"#,
+    ).replace(
+        "uint3 p = uint3(g_src.Load(at), g_src.Load(at + 4), mode >= 3 ? g_src.Load(at + 8) : 0u);",
+        r#"uint3 p;
+    if (mode >= 3) {
+        p = g_src.Load3(at);
+    } else {
+        p = uint3(g_src.Load2(at), 0u);
+    }"#,
+    )
+}
+
+fn sanitize_vector_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_SANITIZE_VECTOR_LOADS").is_some_and(|v| v == "1"))
+}
+
 /// The groups of a dispatch of `threads` 64-thread groups' worth: one row
 /// while it fits, else rows of the most a row takes. (Before, one row only:
 /// more than 4,194,240 threads left the geometry out.)
@@ -7029,8 +7061,18 @@ impl HwRtManager {
         // SAFETY: the compiled code carries its root signature.
         let remap_root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &code)? };
         let remap_pso = root_pipeline(device, &code, &remap_root)?;
-        let clamp_code = crate::host::compile(SANITIZE_HLSL, s!("clamp_ib"), s!("cs_5_1"))?;
-        let copy_code = crate::host::compile(SANITIZE_HLSL, s!("copy_vb"), s!("cs_5_1"))?;
+        let vector_source = sanitize_vector_on().then(sanitize_vector_hlsl);
+        let compile_sanitize = |entry| {
+            if let Some(ref source) = vector_source {
+                match crate::host::compile(source, entry, s!("cs_5_1")) {
+                    Ok(code) => return Ok(code),
+                    Err(e) => tracing::warn!(error = %e, "hwrt: vector sanitizer unavailable; using original"),
+                }
+            }
+            crate::host::compile(SANITIZE_HLSL, entry, s!("cs_5_1"))
+        };
+        let clamp_code = compile_sanitize(s!("clamp_ib"))?;
+        let copy_code = compile_sanitize(s!("copy_vb"))?;
         // SAFETY: as above; both carry the same one.
         let sanitize_root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &clamp_code)? };
         let clamp_ib_pso = root_pipeline(device, &clamp_code, &sanitize_root)?;
@@ -13705,6 +13747,34 @@ mod tests {
         assert!(!book.tlas_step(TLAS_A + 0x800, 5_000, 1));
         assert!(book.tlas_step(TLAS_B, 5_000, 1));
         assert_eq!(book.tlas.len(), NAMED_TLAS);
+    }
+
+    #[test]
+    fn vector_sanitizer_loads_preserve_exact_words() {
+        let source = sanitize_vector_hlsl();
+        assert_ne!(source, SANITIZE_HLSL);
+        assert!(source.contains("g_src.Load2(at & ~3u)"));
+        assert!(source.contains("g_src.Load3(src_bias + t * 12)"));
+        assert!(source.contains("uint3(g_src.Load2(at), 0u)"));
+        for entry in [s!("clamp_ib"), s!("copy_vb")] {
+            assert!(!crate::host::compile(&source, entry, s!("cs_5_1")).unwrap().is_empty());
+        }
+        let words = [0x1234_abcd_u32, 0x8001_ffff, 0x0000_7654, 0x1357_2468];
+        for start in 0..=5usize {
+            let at = start * 2;
+            let a = words[at / 4];
+            let b = words[at / 4 + 1];
+            let packed = if at & 2 == 0 {
+                [a & 0xffff, a >> 16, b & 0xffff]
+            } else {
+                [a >> 16, b & 0xffff, b >> 16]
+            };
+            let scalar = std::array::from_fn::<_, 3, _>(|i| {
+                let j = start + i;
+                (words[j / 2] >> ((j & 1) * 16)) & 0xffff
+            });
+            assert_eq!(packed, scalar);
+        }
     }
 
     /// The remap's second form is the same source with the marks added:
