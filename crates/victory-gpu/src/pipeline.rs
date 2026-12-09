@@ -595,9 +595,7 @@ struct Pipeline {
     #[cfg(windows)]
     quad: OnceLock<Arc<make::Pending>>,
     #[cfg(windows)]
-    sample_masks: OnceLock<Box<[OnceLock<Arc<make::Pending>>; 256]>>,
-    #[cfg(windows)]
-    coverage_pipeline: OnceLock<Option<Arc<make::Pending>>>,
+    sample_family: OnceLock<Arc<make::SampleFamily>>,
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
@@ -669,17 +667,27 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready_nonblocking(p.quad.get_or_init(|| make::shared_quad(base)))
 }
 
+/// A family is resolved only on first partial coverage, never on ordinary draws.
+#[cfg(windows)]
+fn sample_family(p: &Pipeline) -> Option<&make::SampleFamily> {
+    if let Some(family) = p.sample_family.get() {
+        return Some(family);
+    }
+    let base = if let Some(n) = &p.native {
+        n.made.get()?.1.as_ref().ok()?
+    } else {
+        &p.host
+    };
+    Some(p.sample_family.get_or_init(|| make::sample_family(base)))
+}
+
 /// A single pixel-frequency coverage variant per ordinary graphics pipeline.
 #[cfg(windows)]
 pub(crate) fn sample_coverage_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
-    if this.is_null() { return None; }
-    let p = pipeline(this);
-    let base = if let Some(n) = &p.native {
-        n.made.get()?.1.as_ref().ok()?
-    } else { &p.host };
-    make::ready_nonblocking(p.coverage_pipeline.get_or_init(|| {
-        make::Pending::coverage_of(base).map(Arc::new)
-    }).as_ref()?)
+    if this.is_null() {
+        return None;
+    }
+    make::ready_nonblocking(sample_family(pipeline(this))?.coverage()?)
 }
 
 /// Static per-sample PSO variants for uniform effective MSAA masks.
@@ -688,18 +696,7 @@ pub(crate) fn static_sample_pipeline<'a>(this: This, mask: u32) -> Option<&'a ho
     if this.is_null() || mask > 255 {
         return None;
     }
-    let p = pipeline(this);
-    let base = if let Some(n) = &p.native {
-        n.made.get()?.1.as_ref().ok()?
-    } else {
-        &p.host
-    };
-    let slot = &p.sample_masks.get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())))[mask as usize];
-    if slot.get().is_none() {
-        let candidate = Arc::new(make::Pending::static_mask_of(base, mask)?);
-        let _ = slot.set(candidate);
-    }
-    make::ready_nonblocking(slot.get()?)
+    make::ready_nonblocking(sample_family(pipeline(this))?.static_mask(mask)?)
 }
 
 #[cfg(windows)]
@@ -732,8 +729,7 @@ pub(crate) fn create_native_graphics(
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         quad: OnceLock::new(),
-        sample_masks: OnceLock::new(),
-        coverage_pipeline: OnceLock::new(),
+        sample_family: OnceLock::new(),
         builder: false,
         native: Some(Box::new(NativeGraphics {
             key,
@@ -961,9 +957,7 @@ fn hand_out(
         #[cfg(windows)]
         quad: OnceLock::new(),
         #[cfg(windows)]
-        sample_masks: OnceLock::new(),
-        #[cfg(windows)]
-        coverage_pipeline: OnceLock::new(),
+        sample_family: OnceLock::new(),
         builder,
         #[cfg(windows)]
         native: None,
@@ -1032,8 +1026,7 @@ pub(crate) fn create_probe(key: u64, iid: *const Iid, out: *mut This) -> HRESULT
         packet: [0; 8],
         host: Arc::new(make::Pending::without_host()),
         quad: OnceLock::new(),
-        sample_masks: OnceLock::new(),
-        coverage_pipeline: OnceLock::new(),
+        sample_family: OnceLock::new(),
         builder: false,
         native: None,
         shaders: Vec::new(),
@@ -1391,7 +1384,7 @@ pub(crate) fn b9_with_sample_pipeline(
     let p = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS), packet: [0; 8],
         host: Arc::new(make::Pending::new(shaders.clone(), Some(Box::new(g)))),
-        quad: OnceLock::new(), sample_masks: OnceLock::new(), coverage_pipeline: OnceLock::new(), builder: false,
+        quad: OnceLock::new(), sample_family: OnceLock::new(), builder: false,
         native: None, shaders, bound: std::sync::atomic::AtomicBool::new(false),
     });
     let this = std::ptr::from_ref(p.as_ref()).cast_mut().cast();
@@ -1404,12 +1397,12 @@ pub(crate) fn b9_with_sample_pipeline(
 pub(crate) fn b9_prewarm_static_sample(this: This, mask: u32) {
     let _ = static_sample_pipeline(this, mask);
     let p = pipeline(this);
-    assert!(make::now(p.sample_masks.get().unwrap()[mask as usize].get().unwrap()));
+    assert!(make::now(sample_family(p).unwrap().static_mask(mask).unwrap()));
 }
 
 #[cfg(all(test, windows))]
 pub(crate) fn b9_prewarm_sample_coverage(this: This) {
     let _ = sample_coverage_pipeline(this);
     let p = pipeline(this);
-    assert!(make::now(p.coverage_pipeline.get().unwrap().as_ref().unwrap()));
+    assert!(make::now(sample_family(p).unwrap().coverage().unwrap()));
 }
