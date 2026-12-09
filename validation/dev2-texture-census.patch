@@ -1,0 +1,14 @@
+diff --git a/crates/victory-shader/src/emit/lower.rs b/crates/victory-shader/src/emit/lower.rs
+--- a/crates/victory-shader/src/emit/lower.rs
++++ b/crates/victory-shader/src/emit/lower.rs
+@@ -37,1 +37,4 @@
+-type Why = &'static str;
++type Why = &'static str;
++#[cfg(test)]
++#[path = "dev2_texture_census.rs"]
++mod dev2_texture_census;
+@@ -559,1 +562,3 @@
+-    let idx = LowerIndex::build(parts);
++    #[cfg(test)]
++    dev2_texture_census::note(parts);
++    let idx = LowerIndex::build(parts);
