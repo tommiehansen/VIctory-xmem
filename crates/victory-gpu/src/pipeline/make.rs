@@ -573,7 +573,10 @@ impl SampleFamily {
             matches!(g.samples.Count, 2 | 4 | 8)
                 && g.topology == windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
                 && !base.shaders.iter().any(|s| s.stage == "mesh")
-        }).map_or((0, 0), |g| (1usize << g.samples.Count, g.sample_mask));
+        }).map_or((0, 0), |g| {
+            let allowed = g.sample_mask & ((1u32 << g.samples.Count) - 1);
+            (allowed as usize + 1, allowed)
+        });
         Self {
             base: base.clone(), state, slots: OnceLock::new(),
             coverage: OnceLock::new(), static_count, allowed,
@@ -1107,7 +1110,7 @@ mod tests {
             g.depth.DepthEnable = false.into();
             Arc::new(Pending::new(Vec::new(), Some(Box::new(g))))
         };
-        for (samples, count) in [(2, 4), (4, 16), (8, 256)] {
+        for (samples, count) in [(2, 2), (4, 6), (8, 86)] {
             let a = base(samples, 0x55, 0.0);
             let b = base(samples, 0x55, 0.0);
             let fa = sample_family(&a);
@@ -1130,6 +1133,12 @@ mod tests {
             drop(fb);
             assert!(weak.upgrade().is_none());
             assert!(variant.upgrade().is_none());
+        }
+        for (samples, count) in [(2, 4), (4, 16), (8, 256)] {
+            let full = base(samples, u32::MAX, 0.0);
+            let family = sample_family(&full);
+            assert_eq!(family.static_count, count);
+            assert!(family.static_mask(count as u32).is_none());
         }
         let a = base(4, 15, f32::from_bits(0x7fc00001));
         let b = base(4, 15, f32::from_bits(0x7fc00002));
