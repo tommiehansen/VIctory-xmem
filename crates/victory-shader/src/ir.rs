@@ -131,6 +131,20 @@ impl Inst {
 /// ([`ShaderError::Unsupported`]).
 #[doc(hidden)]
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
+    #[cfg(test)]
+    if let Some(root) = std::env::var_os("DEV2_SKIP_COLLECT") {
+        assert!(code.len() <= 4 * 1024 * 1024);
+        let mut data = Vec::with_capacity(code.len() + 3);
+        data.push(u8::from(wave64));
+        data.extend(vgprs.to_le_bytes());
+        data.extend(code);
+        let id = blake3::hash(&data).to_hex();
+        let path = std::path::Path::new(&root).join(format!("{id}.bin"));
+        if !path.exists() {
+            std::fs::write(path, &data).expect("write synthetic corpus");
+        }
+    }
+
     let mut list = gfx10::decode(code)?;
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
@@ -2507,5 +2521,225 @@ mod tests {
         assert_eq!(header.insts[0].read(Reg::S(2)), Some(lp_s2));
         assert_eq!(exit.insts[0].read(Reg::S(1)), Some(next_s1));
         assert_eq!(exit.insts[0].read(Reg::S(2)), Some(lp_s2));
+    }
+}
+
+
+#[cfg(test)]
+mod dev2_skip_audit {
+    use super::*;
+    use std::{fs, hint::black_box, time::Instant};
+
+fn without_skips_original(p: &Program, deep: bool) -> Option<Program> {
+    let n = p.blocks.len();
+    // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
+    // comes back by such a move, `unspill`) are the value they copy.
+    let mut copy: std::collections::HashMap<Value, Value> = Default::default();
+    // Values something reads, directly or through joins. A scalar operation none of whose
+    // results is read reads nothing either (the compiler restores EXEC from a saved mask
+    // and overwrites it at once where two branches end together).
+    let mut live: std::collections::HashSet<Value> = Default::default();
+    let idle = |inst: &Inst, live: &std::collections::HashSet<Value>| {
+        let name = inst.name();
+        matches!(inst.fields, crate::gfx10::Fields::Sop { .. })
+            && !(name.starts_with("s_setpc")
+                || name.starts_with("s_swappc")
+                || name.starts_with("s_call")
+                || name.starts_with("s_rfe")
+                || name.starts_with("s_movrel")
+                || name.starts_with("s_subvector"))
+            && inst.writes.iter().all(|w| !live.contains(&w.1))
+    };
+    for block in &p.blocks {
+        for inst in &block.insts {
+            if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
+                && inst.reads.len() == inst.writes.len()
+                && inst
+                    .reads
+                    .iter()
+                    .chain(&inst.writes)
+                    .all(|r| matches!(r.0, Reg::S(_)))
+            {
+                copy.extend(inst.writes.iter().zip(&inst.reads).map(|(w, r)| (w.1, r.1)));
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in &p.blocks {
+            for inst in &block.insts {
+                if !idle(inst, &live) {
+                    for r in &inst.reads {
+                        changed |= live.insert(r.1);
+                    }
+                }
+            }
+            for phi in &block.phis {
+                if live.contains(&phi.value) {
+                    for &a in &phi.args {
+                        changed |= live.insert(a);
+                    }
+                }
+            }
+        }
+    }
+    if deep {
+        copy_through_phis(p, &mut copy);
+    }
+    let root = |v: Value| if deep { follow(&copy, v) } else { v };
+    // The region a skip of `b` to `target` leaves out, if it is a pure skip
+    // whose scalar changes are invisible at the join and whose EXEC stays empty.
+    let scalars_unchanged = |b: usize, target: usize, inside: &[bool]| -> bool {
+        // the join sees no scalar the region changed
+        let join = &p.blocks[target];
+        for phi in &join.phis {
+            let scalar = match phi.reg {
+                Reg::S(c) => c != 126 && c != 127,
+                Reg::Scc => true,
+                Reg::V(_) => false,
+            };
+            // (a join nothing reads shows no one the difference)
+            if !scalar || deep && !live.contains(&phi.value) {
+                continue;
+            }
+            let before: Vec<Value> = join
+                .preds
+                .iter()
+                .zip(&phi.args)
+                .filter(|(q, _)| **q == b)
+                .map(|(_, a)| root(*a))
+                .collect();
+            let within = join
+                .preds
+                .iter()
+                .zip(&phi.args)
+                .filter(|(q, _)| inside[**q])
+                .map(|(_, a)| root(*a));
+            if within.into_iter().any(|a| !before.contains(&a)) {
+                return false;
+            }
+        }
+        // Other ways into the join than the branch and the region (an inner branch that ends
+        // together with an outer one) change nothing in that: the lanes that would have
+        // skipped arrive from the region instead, with the same scalars.
+        deep || join.preds.iter().all(|&q| q == b || inside[q])
+    };
+    let mut blocks = p.blocks.clone();
+    let mut any = false;
+    for b in 0..n {
+        let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
+            continue;
+        };
+        let next = early_out_continuation(p, b)
+            .filter(|&(stay, skip_target)| {
+                skipped_region(p, b, stay, skip_target)
+                    .is_some_and(|(region, _)| walks_with_empty_exec(p, &region))
+            })
+            .map(|(stay, _)| stay)
+            .or_else(|| {
+                let skip = p.blocks[b]
+                    .insts
+                    .last()
+                    .is_some_and(|i| i.name() == "s_cbranch_execz");
+                if !skip {
+                    return None;
+                }
+                let (region, inside) = skipped_region(p, b, not_taken, taken)?;
+                let pure = region
+                    .iter()
+                    .all(|&x| !matches!(p.blocks[x].exit, Exit::End | Exit::Indirect));
+                (pure && scalars_unchanged(b, taken, &inside) && walks_with_empty_exec(p, &region))
+                    .then_some(not_taken)
+            });
+        if let Some(next) = next {
+            blocks[b].insts.pop();
+            blocks[b].exit = Exit::Jump(next);
+            any = true;
+        }
+    }
+    if !any {
+        return None;
+    }
+    for block in &mut blocks {
+        block.phis.clear();
+    }
+    link(&mut blocks);
+    split_irreducible(&mut blocks).ok()?;
+    Some(rename(blocks, p.wave64, p.vgprs))
+}
+
+    fn eligible(b: &Block) -> bool {
+        matches!(b.exit, Exit::Branch { .. }) &&
+            b.insts.last().is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz"))
+    }
+
+    fn elapsed(programs: &[&Program], deep: bool, candidate: bool) -> u128 {
+        let start = Instant::now();
+        for p in programs {
+            let result = if candidate {
+                without_skips(black_box(*p), black_box(deep))
+            } else {
+                without_skips_original(black_box(*p), black_box(deep))
+            };
+            drop(black_box(result));
+        }
+        start.elapsed().as_nanos()
+    }
+
+    #[test]
+    #[ignore = "explicit synthetic replay"]
+    fn replay() {
+        let root = std::env::var_os("DEV2_SKIP_CORPUS").expect("corpus");
+        let mut paths: Vec<_> = fs::read_dir(root).unwrap()
+            .map(|x| x.unwrap().path()).collect();
+        paths.sort();
+        assert!(paths.len() > 100 && paths.len() <= 20000);
+        let mut programs = Vec::new();
+        let mut refused = 0;
+        for path in &paths {
+            let data = fs::read(path).unwrap();
+            assert!(data.len() > 3 && data[0] <= 1);
+            let vgprs = u16::from_le_bytes([data[1], data[2]]);
+            match build(&data[3..], data[0] == 1, vgprs) {
+                Ok(p) => programs.push(p),
+                Err(_) => refused += 1,
+            }
+        }
+        let mut groups = [Vec::new(), Vec::new(), Vec::new()];
+        let mut rewrites = 0;
+        for p in &programs {
+            for deep in [false, true] {
+                let base = without_skips_original(p, deep);
+                let candidate = without_skips(p, deep);
+                assert!(base == candidate, "full Program mismatch, deep={deep}");
+                rewrites += usize::from(base.is_some());
+            }
+            let group = match p.blocks.iter().position(eligible) {
+                None => 0,
+                Some(i) if i < p.blocks.len().div_ceil(2) => 1,
+                Some(_) => 2,
+            };
+            groups[group].push(p);
+        }
+        assert!(!groups[0].is_empty() && !groups[1].is_empty());
+        assert!(rewrites > 0);
+        println!("DEV2_SKIP_EXACT inputs={} decoded={} refused={} comparisons={} rewrites={} groups={:?}",
+            paths.len(), programs.len(), refused, programs.len()*2, rewrites,
+            groups.each_ref().map(|g| g.len()));
+        // group-level timings; warm both arms, then mirror AB and AA order
+        for (group, ps) in groups.iter().enumerate() {
+            if ps.is_empty() { continue; }
+            for deep in [false, true] {
+                let _ = elapsed(ps, deep, false);
+                let _ = elapsed(ps, deep, true);
+                for round in 0..8 {
+                    let order = if round % 2 == 0 { [false,true,true,false,false,false] }
+                        else { [false,false,true,false,false,true] };
+                    let values = order.map(|candidate| elapsed(ps, deep, candidate));
+                    println!("DEV2_SKIP_TIMING group={group} deep={deep} round={round} order={order:?} ns={values:?}");
+                }
+            }
+        }
     }
 }
