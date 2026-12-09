@@ -77,7 +77,7 @@ Earlier evidence: [immutable checkpoint](https://github.com/tommiehansen/VIctory
 **#858 → #893 → #898 → [#914](https://github.com/lobomfz/VIctory-xmem/pull/914) READY:** exact b8d508a1 on main10e2c16d; 8 qualified production blobs identical to68397458. Windows48184006025 and native48190686776 PASS1084 exact +3 refusals, RayQuery both forms and SQC clamp; 5 fixtures/9 imports verified. CPU48184069676 PASS72/72 pairs, 576 raw rows, -34.25..-49.62%, max absolute median AA3.80%. No additional benchmarks. #898 closed after #914 confirmed clean/non-draft. Historical evidence in Git.
 
 
-**#747 → #864:** published; exact 3/3 tests each WARP/RX9060XT, 64+64 texels, 4 refusals. [Handoff](DEV-BATCH12-747-HANDOFF.md).
+**#747 → #864 → [#937](https://github.com/lobomfz/VIctory-xmem/pull/937) READY:** exact2f256cc6 on fd3fb8f3, five scoped files. Windows48284534199 and native48286987539 PASS each 3/3 tests, 4 dispatches, 64 target+64 sentinel texels and 4 refusals. Normal/diagnostics builds passed. RX9060XT/RADV Mesa26.3.1. Existing PR promoted, clean; no duplicate tests. Old #864 closed.
 
 **#663:** external #870 integration WARP/native 8/8 PASS CI48141481718, disabled timing CI48148428681 REJECT (+5.8265% record/+4.0457% total). No handoff.
 
