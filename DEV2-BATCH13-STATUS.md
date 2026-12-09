@@ -29,3 +29,6 @@ Latest observed upstream main77f4035c9c88732f59b1b4155935d2ff9ba06691; recheck e
 ## S5 production decision (2026-12-09)
 - Closed LDS add fork #16 REJECTED after exact physical128/128 and 256 paired timing samples (4 cases, 8 AA/AB blocks each). All four median ratios 1.00x, net saving 0ms, AA max0.4–4.76%; baseline/candidate GPU medians 840/840, 800/800, 4960/4980, 5000/5000 ns. Native RX9060 XT / Ryzen7500F /32GB DDR5-6400 Bazzite RADV Mesa26.3.1. No upstream or PR promotion, no identical retry. Earlier 233.83x diagnostic cannot be attributed to this path. New algorithmic scope must be genuinely distinct and prove eligibility.
 - S6 timing source0ea03a15, Windows48195125249 PASS validation16 variants; physical timing submitted with exact artifact provenance. S4 correctness pass; timing pending.
+
+## S6 production decision (2026-12-09)
+- Fork #17 REJECTED and closed: physical exact256/256; 256 paired timing samples, paired median throughput +0.79%, +2.44%, +0.98%, +1.58%; savings10–80ns, AA max4.65%. Wall regressed in all four workloads (+2.3–5.7%); one p99 regression. RX9060 XT/RADV Mesa26.3.1, Ryzen7500F, 32GB DDR5-6400. No upstream or unchanged retry. S4 timing remains.
