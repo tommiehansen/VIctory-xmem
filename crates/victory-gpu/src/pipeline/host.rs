@@ -2349,3 +2349,135 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
 
 
 }
+
+// Independent original formatter, retained only for byte/key equivalence tests.
+#[cfg(test)]
+impl GraphicsState {
+    fn legacy_description(&self) -> String {
+        let inputs: Vec<String> = self
+            .inputs
+            .iter()
+            .zip(&self.names)
+            .map(|(e, name)| {
+                format!(
+                    "{name:?} {} {} {} {} {} {}",
+                    e.SemanticIndex,
+                    e.Format.0,
+                    e.InputSlot,
+                    e.AlignedByteOffset,
+                    e.InputSlotClass.0,
+                    e.InstanceDataStepRate
+                )
+            })
+            .collect();
+        let bounds = if self.depth_bounds {
+            " depth-bounds"
+        } else {
+            ""
+        };
+        format!(
+            "{:?} {} {:?} {:?}{bounds} {inputs:?} {} {} {:?} {} {:?}",
+            self.blend,
+            self.sample_mask,
+            self.rasterizer,
+            self.depth,
+            self.strip_cut.0,
+            self.topology.0,
+            self.targets,
+            self.depth_format.0,
+            self.samples
+        )
+    }
+
+}
+
+#[cfg(test)]
+mod pending_key_stream_tests {
+    use super::*;
+    use std::hint::black_box;
+
+    fn state(seed: u32, count: usize) -> GraphicsState {
+        let mut g = GraphicsState::default();
+        g.sample_mask = seed.wrapping_mul(2654435761);
+        g.depth_bounds = seed % 2 == 0;
+        g.samples.Count = [1, 2, 4, 8][seed as usize % 4];
+        g.rasterizer.DepthBias = seed as i32 - 40;
+        g.rasterizer.DepthBiasClamp = f32::from_bits(0x3f800000 | (seed & 0x7fffff));
+        g.rasterizer.SlopeScaledDepthBias = -(seed as f32) / 7.0;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R32_FLOAT;
+        for i in 0..count {
+            let name = CString::new(format!("SEMANTIC_{seed}_{i}_\\quoted")).unwrap();
+            let input = D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: PCSTR(name.as_ptr().cast()),
+                SemanticIndex: i as u32,
+                Format: DXGI_FORMAT_R32_FLOAT,
+                InputSlot: (i % 16) as u32,
+                AlignedByteOffset: (i * 4) as u32,
+                InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+                InstanceDataStepRate: 0,
+            };
+            g.names.push(name);
+            g.inputs.push(input);
+        }
+        g
+    }
+
+    fn legacy(g: &GraphicsState, seed: &[u8]) -> blake3::Hash {
+        let mut h = blake3::Hasher::new();
+        h.update(seed);
+        h.update(g.legacy_description().as_bytes());
+        h.finalize()
+    }
+
+    fn candidate(g: &GraphicsState, seed: &[u8]) -> blake3::Hash {
+        let mut h = blake3::Hasher::new();
+        h.update(seed);
+        g.hash_description(&mut h);
+        h.finalize()
+    }
+
+    #[test]
+    fn exact_key_bytes() {
+        for seed in 0..64 {
+            for n in [0, 1, 8, 32, 96, 512] {
+                let g = state(seed, n);
+                assert_eq!(g.describe(), g.legacy_description());
+                assert_eq!(legacy(&g, b"pixel0123456789abcdef"), candidate(&g, b"pixel0123456789abcdef"));
+            }
+        }
+        println!("PENDING_KEY_EXACT count=384");
+    }
+
+    #[test]
+    #[ignore = "physical paired benchmark"]
+    fn paired_key_creation() {
+        use std::time::Instant;
+        for seed in [17u32, 91] {
+            for n in [0usize, 8, 32, 96] {
+                let states: Vec<_> = (0..16).map(|i| state(seed + i, n)).collect();
+                let expected: Vec<_> = states.iter().map(|g| legacy(g, b"vertex0123456789abcdefpixelabcdef0123456789")).collect();
+                let mut sample = |arm: u8| {
+                    let before = Instant::now();
+                    let mut count = 0usize;
+                    for _ in 0..16 {
+                        for (g, key) in states.iter().zip(&expected) {
+                            let got = if arm == b'A' { legacy(black_box(g), b"vertex0123456789abcdefpixelabcdef0123456789") }
+                                      else { candidate(black_box(g), b"vertex0123456789abcdefpixelabcdef0123456789") };
+                            assert_eq!(black_box(got), *key);
+                            count += 1;
+                        }
+                    }
+                    (before.elapsed().as_nanos(), count)
+                };
+                for (block, order) in ["ABBA","BAAB","AAAA","BAAB","ABBA","AAAA","ABBA","BAAB","AAAA","BAAB","ABBA","AAAA"].iter().enumerate() {
+                    for (i, arm) in order.bytes().enumerate() {
+                        let (ns, count) = sample(arm);
+                        println!("PENDING_KEY_TIME seed={seed} inputs={n} block={block} arm={} sample={i} count={count} ns={ns}", char::from(arm));
+                    }
+                }
+            }
+        }
+        println!("PENDING_KEY_PAIRED_COMPLETE");
+    }
+}
