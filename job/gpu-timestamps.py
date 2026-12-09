@@ -42,7 +42,7 @@ pub(crate) fn ci_gpu_begin() {
 }
 
 #[cfg(test)]
-pub(crate) fn ci_gpu_finish() -> (u64, u64, usize) {
+pub(crate) fn ci_gpu_finish() -> (u64, u64, Vec<(u64, u64)>) {
     crate::queue::before_sync();
     crate::host::settle_for_fence();
     assert!(CI_ACTIVE.swap(false, Ordering::AcqRel), "no timestamp sample");
@@ -54,16 +54,18 @@ pub(crate) fn ci_gpu_finish() -> (u64, u64, usize) {
     assert!(frequency > 0);
     let mut ticks = 0u128;
     let mut previous = 0u64;
+    let mut raw = Vec::with_capacity(count);
     for i in 0..count {
         let start = unsafe { std::ptr::read_volatile((stamps.back as *const u64).add(i)) };
         let end = unsafe { std::ptr::read_volatile((stamps.back as *const u64).add(MOST + i)) };
         assert!(start != 0 && end > start && start >= previous, "invalid GPU timestamp pair");
         ticks += u128::from(end - start);
         previous = end;
+        raw.push((start, end));
     }
     let ns = u64::try_from(ticks * 1_000_000_000 / u128::from(frequency)).unwrap();
     assert!(ns > 0);
-    (ns, frequency, count)
+    (ns, frequency, raw)
 }
 '''
 h = host.read_text(encoding="utf-8")

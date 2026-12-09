@@ -28,8 +28,9 @@ cp "$exe" "$out/diagnostic.exe"
 test "$(grep -c 'ARRAY_SAME_EXACT pair=' "$out/diagnostic.warp.log")" -eq 256
 test "$(grep -c 'ARRAY_SAME_PRIOR pair=' "$out/diagnostic.warp.log")" -eq 64
 grep -q 'ARRAY_ADAPTER .*physical=false' "$out/diagnostic.warp.log"
+python "$PWD/job/verify-raw.py" "$out/diagnostic.warp.log" | tee "$out/diagnostic.identity.log"
 rustc -Vv > "$out/toolchain.txt"
-sha256sum "$draft" "$adapter" "$timestamp_patch" > "$out/fixture.sha256"
+sha256sum "$draft" "$adapter" "$timestamp_patch" "$PWD/job/verify-raw.py" > "$out/fixture.sha256"
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
 if ($LASTEXITCODE -ne 0) { throw "Windows export failed: $LASTEXITCODE" }
