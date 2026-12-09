@@ -947,6 +947,8 @@ struct Driver {
     route: Route,
     phase: Phase,
     ready: PlayerReady,
+    /// Readiness-only mode for validating the start heuristic without changing the world.
+    probe_only: bool,
     /// The elected game script thread, and the frame it was last seen.
     chosen: Option<(i64, i64)>,
     election: Option<(i64, Vec<(i64, i64, i64)>)>,
@@ -962,6 +964,7 @@ impl Driver {
             route,
             phase: Phase::WaitPlayer,
             ready: PlayerReady::default(),
+            probe_only: std::env::var("VICTORY_BENCH_CONTROL_PROBE").as_deref() == Ok("1"),
             chosen: None,
             election: None,
             started: false,
@@ -1050,7 +1053,7 @@ impl Driver {
                     let admitted = self.ready.observe(now, observed);
                     if self.ready.last_log.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5)) {
                         tracing::info!(
-                            route = self.route.name(), ?status, ?gap,
+                            route = self.route.name(), ?status, ?gap, admitted, probe_only = self.probe_only,
                             sustained_ms = self.ready.since.map_or(0, |(_, since)| now.duration_since(since).as_millis() as u64),
                             "bench route: player-control probe"
                         );
@@ -1060,9 +1063,9 @@ impl Driver {
                         tracing::debug!(route = self.route.name(), ?status, "bench route: control status changed");
                         self.ready.last_status = Some(status);
                     }
-                    if admitted {
+                    if admitted && !self.probe_only {
                         tracing::info!(route = self.route.name(), "bench route: sustained player control; beginning setup");
-                        self.setup()?
+                        self.setup(me)?
                     } else {
                         if self.ready.since != prior {
                             tracing::info!(
@@ -1223,7 +1226,7 @@ impl Driver {
         Ok(())
     }
 
-    fn setup(&mut self) -> Step<Phase> {
+    fn setup(&mut self, me: Entity) -> Step<Phase> {
         if bench::route_state() != RouteState::Pending {
             return Err(RouteError::Failed(
                 "the benchmark route state changed before setup".into(),
@@ -1231,7 +1234,6 @@ impl Driver {
         }
         SETUP_BEGAN.store(true, Ordering::Relaxed);
         fix_time_and_weather()?;
-        let me = player()?;
         set_invincible(me)?;
         Ok(match self.route {
             Route::Downtown => {
