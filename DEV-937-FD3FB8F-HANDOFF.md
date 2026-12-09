@@ -9,3 +9,6 @@ Correctness-only qualification on exact published source. Windows [48284534199](
 
 ## Why this should be merged
 Correct target selection avoids unrelated UAV writes on tested checkerboard dispatch. PR #1 owns final review, existing PR body update and Ready promotion. No duplicate test or replacement; recheck current head/base and mergeability. Keep private CI infrastructure out of public description. No Lead final review required.
+
+## Main advance audit — 6f309b27
+Live #937 is Ready/open/mergeable, exact tested head 2f256cc6 unchanged. All five upstream source blobs and Mesa/vkd3d/DXIL patch blobs are byte-identical across fd3fb8f3 -> 6f309b27. host.rs change is presenter window message callback and lib.rs corresponding export; shader/build.rs change is corrected source-hash path resolution and nonempty guard, not translator source. Preserve existing qualification of exact published head; this is source equivalence evidence, not a fresh integrated current-main test or new runtime performance claim. No redundant requalification or replacement requested merely for unrelated upstream commits. PR #1 retains ownership.
