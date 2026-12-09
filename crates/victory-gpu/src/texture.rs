@@ -3241,6 +3241,98 @@ fn staging(
 mod title_memory_tests {
     use super::with_title;
 
+    #[test]
+    #[ignore = "synthetic copy and digest measurement"]
+    fn fingerprint_scratch_preclear_diagnostic() {
+        use std::{hint::black_box, time::Instant};
+        use windows_sys::Win32::System::Memory::*;
+        const PAGE: usize = 4096;
+        const SIZE: usize = 32 * PAGE;
+        const MAX: usize = 48 << 10;
+        struct Reservation(*mut u8);
+        impl Drop for Reservation {
+            fn drop(&mut self) {
+                unsafe { VirtualFree(self.0.cast(), 0, MEM_RELEASE); }
+            }
+        }
+        let mut exact = 0usize;
+        assert!(crate::safecopy::on());
+        for seed in [17u8, 131] {
+            for case in 0..3 {
+                let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>() };
+                assert!(!base.is_null());
+                let _reservation = Reservation(base);
+                let mut expected = vec![0u8; SIZE];
+                for page in 0..32 {
+                    if case == 0 || page % 3 != 1 {
+                        let at = unsafe { base.add(page * PAGE) };
+                        let value = seed.wrapping_add(page as u8).max(1);
+                        unsafe {
+                            assert_eq!(VirtualAlloc(at.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), at.cast());
+                            at.write_bytes(value, PAGE);
+                        }
+                        expected[page * PAGE..(page + 1) * PAGE].fill(value);
+                    }
+                }
+                if case == 2 {
+                    unsafe {
+                        assert_ne!(VirtualFree(base.cast(), PAGE, MEM_DECOMMIT), 0);
+                        let at = base.add(PAGE);
+                        assert_eq!(VirtualAlloc(at.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), at.cast());
+                        at.write_bytes(0xb7, PAGE);
+                    }
+                    expected[..PAGE].fill(0);
+                    expected[PAGE..2 * PAGE].fill(0xb7);
+                }
+                let mut scratch = vec![0xee; MAX + 2];
+                for offset in [0, 27, PAGE - 3, 65527] {
+                    for len in [0, 1, 15, 16, 17, 4095, 4096, 4097, 16384, MAX] {
+                        let target = &expected[offset..offset + len];
+                        let wanted = super::digest_and_zero(target);
+                        for preclear in [true, false] {
+                            scratch.fill(0xee);
+                            let span = &mut scratch[1..len + 1];
+                            if preclear { span.fill(0); }
+                            crate::host::copy_mapped(span.as_mut_ptr(), unsafe { base.add(offset) }, len, false);
+                            assert_eq!(span, target);
+                            assert_eq!(super::digest_and_zero(span), wanted);
+                            assert_eq!(scratch[0], 0xee);
+                            assert_eq!(scratch[len + 1], 0xee);
+                            exact += 1;
+                        }
+                    }
+                }
+                for len in [1024, 16384, MAX] {
+                    let offset = 27usize;
+                    let want = super::digest_and_zero(&expected[offset..offset + len]);
+                    let oracle = (0..128).fold(0u128, |sum, _| sum.rotate_left(7) ^ want.0.0 ^ u128::from(want.1));
+                    for block in 0..4 {
+                        let arms = match block { 0 => [true,false,false,true], 1 => [false,true,true,false], _ => [true,true,true,true] };
+                        for (arm, preclear) in arms.into_iter().enumerate() {
+                            scratch.fill(0xee);
+                            let span = &mut scratch[1..len+1];
+                            let start = Instant::now();
+                            let mut sum = 0u128;
+                            for _ in 0..128 {
+                                let span = black_box(&mut *span);
+                                if preclear { span.fill(0); }
+                                crate::host::copy_mapped(span.as_mut_ptr(), unsafe { base.add(offset) }, len, false);
+                                let d = black_box(super::digest_and_zero(span));
+                                sum = sum.rotate_left(7) ^ d.0.0 ^ u128::from(d.1);
+                            }
+                            let ns = start.elapsed().as_nanos();
+                            assert_eq!(black_box(sum), oracle);
+                            assert_eq!(span, &expected[offset..offset + len]);
+                            println!("FINGERPRINT_TIMING seed={seed} case={case} len={len} block={block} arm={arm} candidate={} ns={ns} operations=128", !preclear);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(exact, 480);
+        println!("FINGERPRINT_EXACT {exact} backend=safecopy");
+    }
+
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does
     /// memory a page of which is taken away between two reads, and the
