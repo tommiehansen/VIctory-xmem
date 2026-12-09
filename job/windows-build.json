@@ -1,14 +1,19 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "candidate": "141fdf56c3092953dd1537f573b1960f7fe6b77a",
-  "baseline": "4642b0028e8e519aa407f69984f9315472faecd0",
-  "test_family": "838-full-array-depth-twin-clear",
+  "test_family": "838-full-array-same-binary-diagnostic",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "f2677cbec61c95538ac644e14c18b5f2583624b7"
+    "crates/victory-gpu/src/host.rs": "f2677cbec61c95538ac644e14c18b5f2583624b7",
+    "crates/victory-gpu/src/resource.rs": "49a6257c15013f36d8c82080a0d5036fd059fd3c",
+    "crates/victory-gpu/src/host/stamps.rs": "81b378b23493e31bb6ec384f82373d7dc02ec3b3"
   },
   "inputs": {
-    "job/fixture.rs": "6ca7cfb44ce20f7f865f60a9905fbc8d2296dc51",
     "job/gpu-timestamps.py": "a73c9f56d9955b703715eecb361fe1be78362352",
-    "job/windows.ps1": "009a420b45bfcabaa6c7ac2235a831087dc91c0a"
-  }
+    "job/same-binary.json": "b8ec3d3c9ce850428cd4c07030d880f839ea00e2",
+    "job/inject-same-binary.py": "f994e8ea713457fd64a11d98dda8f0db794b5d89",
+    "job/windows.ps1": "d90c626e54942dcd846b8878ed4ada738ca3fe00"
+  },
+  "diagnostic_only": true,
+  "expected_warp_records": 256,
+  "expected_prior_records": 64
 }
