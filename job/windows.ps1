@@ -3,15 +3,15 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
-git init -q "$RUNNER_TEMP/lds-s4-affine-proof"
-cd "$RUNNER_TEMP/lds-s4-affine-proof"
-git fetch --depth=2 --no-tags https://github.com/tommiehansen/VIctory-xmem.git abe480347a08b86958dd6cb4cca76620d2630604
+git init -q "$RUNNER_TEMP/lds-s4-affine-timing"
+cd "$RUNNER_TEMP/lds-s4-affine-timing"
+git fetch --depth=2 --no-tags https://github.com/tommiehansen/VIctory-xmem.git 4f88c31621fabed18fc95e0f3ea1434bfdfda969
 git -c core.autocrlf=false checkout --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "abe480347a08b86958dd6cb4cca76620d2630604"
+test "$(git rev-parse HEAD)" = "4f88c31621fabed18fc95e0f3ea1434bfdfda969"
 git rev-parse HEAD > "$out/candidate.source.txt"
 test "$(git hash-object crates/victory-shader/src/emit/lower.rs)" = "659f5dd69a657a1bb46cb7851b2e4ea53388ad06"
 test "$(git hash-object crates/victory-shader/src/emit/wave64_tests.rs)" = "125f9a581ab6b8c7e6b91e9caf687c4695096c1d"
-test "$(git hash-object validation/dev2-s4-affine-proof.patch)" = "c49c11fcc75984f2c1935a136ad0b3e223255908"
+test "$(git hash-object validation/dev2-s4-affine-proof.patch)" = "57d815db0b236a27a07f731d85c9d0b4655e49ba"
 sha256sum validation/dev2-s4-affine-proof.patch > "$out/affine.patch.sha256"
 git apply --check --unidiff-zero validation/dev2-s4-affine-proof.patch
 git apply --unidiff-zero validation/dev2-s4-affine-proof.patch
@@ -29,6 +29,7 @@ cp "$exe" "$out/candidate.exe"
 "$exe" --list | tr -d '\r' > "$out/test-list.txt"
 name=emit::wave64_tests::dev2_s4_affine_exact
 grep -Fx "$name: test" "$out/test-list.txt"
+grep -Fx "emit::wave64_tests::dev2_s4_affine_timing: test" "$out/test-list.txt"
 export VICTORY_WARP=1 VICTORY_D3D12_WARP=1
 "$exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/lds.warp.log"
 grep -F '1 passed; 0 failed' "$out/lds.warp.log"
