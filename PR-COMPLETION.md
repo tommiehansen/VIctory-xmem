@@ -1,9 +1,9 @@
 # PR #1 — publication queue (2026-12-09)
 
 ## Live intake
-Upstream main `6f309b2761b6603a7fbc8410b156d0bf646fc958`. 186 open upstream PRs (100+86); 24 owned Ready, zero Draft. All 24 individually verified mergeable=true/clean on this main in preceding review; current inventory confirms identical heads and main: #937 #866 #857 #855 #851 #849 #838 #831 #830 #821 #819 #815 #813 #812 #811 #809 #808 #804 #803 #802 #801 #800 #799 #798.
+Upstream main `2f9ebc5de77c9499e0b852e67ba61fd866a7bd89`. 180 open upstream PRs (100+80); 22 owned Ready, zero Draft. Individually verified 21 clean, one conflict #808. #855 and #857 merged. 
 
-**Publication queue: empty.** No new qualified handoff. #937 already Ready. No new PR, duplicate CI or upstream mutation.
+**Publication queue: no qualified new handoff.** P0 #808 routed to [Dev checkpoint](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-L-CONTINUATION-DEV-CHECKPOINT.md) at 66ff9b64: #855 guards FFX_SCALE; #808 guards distinct RENDER_SCALE, still present upstream. Shared helper/test anchors conflict. Preserve #855, require current-base scoped correctness evidence before replacement or closure. No new PR or duplicate CI.
 
 ## Mandatory gates
 Read [P0](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/DR-LI-UPSTREAM-CUTOVER-P0.md), [Lead](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PHASES-8-10.md), [PR format](https://github.com/tommiehansen/VIctory-xmem/blob/tracking/phases-8-10/PR-FORMAT.md), and current linux-ci AGENT-CI-REQUIREMENTS before reviews. PR #1 is sole sequential publication owner; PR #2 stopped. Review existing owner evidence only; no duplicate tests or CI submissions. Check current base/head, exact source scope, new synthetic benchmark, correctness, activation, fallback, no regression, appropriate physical GPU qualification, and external ownership across all pages. No old PR reopening, force pushes, upstream merges, game benchmarks or private infrastructure disclosures. Verify actual mergeability. Conventional title and four required headings. HWRT uppercase title and dependency tree; strict sequential dependencies. HWRT/SGM remain exclusive owners; SGM conditional bounded Draft only after applicable gates pass. Keep active context <=16 KiB.
