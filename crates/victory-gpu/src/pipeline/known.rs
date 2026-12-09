@@ -810,6 +810,73 @@ macro_rules! numbers {
 }
 
 impl GraphicsState {
+    /// Compare all state used by a host PSO without allocating, formatting or
+    /// inspecting pointer values/padding. Float fields compare their exact bits.
+    pub(super) fn same_sample_state(&self, other: &Self) -> bool {
+        let (a,b) = (&self.blend,&other.blend);
+        if !(a.AlphaToCoverageEnable.0 == b.AlphaToCoverageEnable.0
+            && a.IndependentBlendEnable.0 == b.IndependentBlendEnable.0
+            && a.RenderTarget.iter().zip(&b.RenderTarget).all(|(a,b)| {
+                a.BlendEnable.0 == b.BlendEnable.0
+            && a.LogicOpEnable.0 == b.LogicOpEnable.0
+            && a.SrcBlend.0 == b.SrcBlend.0
+            && a.DestBlend.0 == b.DestBlend.0
+            && a.BlendOp.0 == b.BlendOp.0
+            && a.SrcBlendAlpha.0 == b.SrcBlendAlpha.0
+            && a.DestBlendAlpha.0 == b.DestBlendAlpha.0
+            && a.BlendOpAlpha.0 == b.BlendOpAlpha.0
+            && a.LogicOp.0 == b.LogicOp.0
+            && a.RenderTargetWriteMask == b.RenderTargetWriteMask
+            })) { return false; }
+        let (a,b) = (&self.rasterizer,&other.rasterizer);
+        if !(a.FillMode.0 == b.FillMode.0
+            && a.CullMode.0 == b.CullMode.0
+            && a.FrontCounterClockwise.0 == b.FrontCounterClockwise.0
+            && a.DepthBias == b.DepthBias
+            && a.DepthClipEnable.0 == b.DepthClipEnable.0
+            && a.MultisampleEnable.0 == b.MultisampleEnable.0
+            && a.AntialiasedLineEnable.0 == b.AntialiasedLineEnable.0
+            && a.ForcedSampleCount == b.ForcedSampleCount
+            && a.ConservativeRaster.0 == b.ConservativeRaster.0
+            && a.DepthBiasClamp.to_bits() == b.DepthBiasClamp.to_bits()
+            && a.SlopeScaledDepthBias.to_bits() == b.SlopeScaledDepthBias.to_bits()) { return false; }
+        let (a,b) = (&self.depth,&other.depth);
+        let same_face = |a: &D3D12_DEPTH_STENCILOP_DESC, b: &D3D12_DEPTH_STENCILOP_DESC| {
+            a.StencilFailOp.0 == b.StencilFailOp.0
+            && a.StencilDepthFailOp.0 == b.StencilDepthFailOp.0
+            && a.StencilPassOp.0 == b.StencilPassOp.0
+            && a.StencilFunc.0 == b.StencilFunc.0
+        };
+        if !(a.DepthEnable.0 == b.DepthEnable.0
+            && a.DepthWriteMask.0 == b.DepthWriteMask.0
+            && a.DepthFunc.0 == b.DepthFunc.0
+            && a.StencilEnable.0 == b.StencilEnable.0
+            && a.StencilReadMask == b.StencilReadMask
+            && a.StencilWriteMask == b.StencilWriteMask
+            && same_face(&a.FrontFace,&b.FrontFace) && same_face(&a.BackFace,&b.BackFace)) { return false; }
+        self.depth_bounds == other.depth_bounds
+            && self.sample_mask == other.sample_mask
+            && self.strip_cut.0 == other.strip_cut.0
+            && self.topology.0 == other.topology.0
+            && self.targets.NumRenderTargets == other.targets.NumRenderTargets
+            && self.targets.RTFormats == other.targets.RTFormats
+            && self.depth_format.0 == other.depth_format.0
+            && self.samples.Count == other.samples.Count
+            && self.samples.Quality == other.samples.Quality
+            && self.inputs.len() == self.names.len()
+            && other.inputs.len() == other.names.len()
+            && self.inputs.len() == other.inputs.len()
+            && self.names == other.names
+            && self.inputs.iter().zip(&other.inputs).all(|(a,b)| {
+                a.SemanticIndex == b.SemanticIndex
+            && a.Format.0 == b.Format.0
+            && a.InputSlot == b.InputSlot
+            && a.AlignedByteOffset == b.AlignedByteOffset
+            && a.InputSlotClass.0 == b.InputSlotClass.0
+            && a.InstanceDataStepRate == b.InstanceDataStepRate
+            })
+    }
+
     /// The state as bytes.
     fn put(&self, out: &mut Vec<u8>) {
         out.push(u8::from(self.depth_bounds));

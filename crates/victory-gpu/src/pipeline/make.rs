@@ -104,24 +104,24 @@ impl Pending {
         }
     }
 
-    pub(super) fn static_mask_of(base: &Arc<Pending>, mask: u32) -> Option<Pending> {
-        let g = base.graphics.as_ref()?;
-        if !matches!(g.samples.Count, 2 | 4 | 8)
-            || g.topology != windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-            || base.shaders.iter().any(|s| s.stage == "mesh")
-            || mask & !g.sample_mask != 0
-            || mask >= (1 << g.samples.Count)
-        {
-            return None;
-        }
-        let mut p = Self::quad_of(base);
+    fn admitted_static_mask(base: &Arc<Pending>, mask: u32) -> Pending {
         let mut key = blake3::Hasher::new();
         key.update(b"victory static sample mask ");
         key.update(base.key.as_bytes());
         key.update(&mask.to_le_bytes());
-        p.key = key.finalize().to_hex()[..32].to_owned();
-        p.static_mask = Some(mask);
-        Some(p)
+        Pending {
+            screen: base.screen,
+            shaders: base.shaders.clone(),
+            graphics: None,
+            queue_state: AtomicU8::new(NOT_QUEUED),
+            was_slow: AtomicBool::new(false),
+            made: OnceLock::new(),
+            key: key.finalize().to_hex()[..32].to_owned(),
+            used: AtomicBool::new(false),
+            base: Some(base.clone()),
+            static_mask: Some(mask),
+            coverage: false,
+        }
     }
 
     pub(super) fn coverage_of(base: &Arc<Pending>) -> Option<Pending> {
@@ -556,6 +556,92 @@ pub(crate) fn shared_quad(base: &Arc<Pending>) -> Arc<Pending> {
         super::known::note_quad(&entry.key, &base.shaders, g);
     }
     entry
+}
+
+/// One owner per live, identical base pipeline. A family owns the variant slots,
+/// never the other way round. The registry retains only weak references.
+pub(super) struct SampleFamily {
+    base: Arc<Pending>,
+    slots: OnceLock<Box<[OnceLock<Arc<Pending>>]>>,
+    static_count: usize,
+    allowed: u32,
+}
+
+impl SampleFamily {
+    fn new(base: &Arc<Pending>) -> Self {
+        let (static_count, allowed) = base.graphics.as_ref().filter(|g| {
+            matches!(g.samples.Count, 2 | 4 | 8)
+                && g.topology == windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+                && !base.shaders.iter().any(|s| s.stage == "mesh")
+        }).map_or((0, 0), |g| {
+            let allowed = g.sample_mask & ((1u32 << g.samples.Count) - 1);
+            (allowed as usize + 1, allowed)
+        });
+        Self {
+            base: base.clone(), slots: OnceLock::new(),
+            static_count, allowed,
+        }
+    }
+
+    pub(super) fn static_mask(&self, mask: u32) -> Option<&Arc<Pending>> {
+        if mask as usize >= self.static_count || mask & !self.allowed != 0 {
+            return None;
+        }
+        let slots = self.slots.get_or_init(|| {
+            (0..self.static_count).map(|_| OnceLock::new()).collect()
+        });
+        Some(slots[mask as usize].get_or_init(|| {
+            Arc::new(Pending::admitted_static_mask(&self.base, mask))
+        }))
+    }
+
+
+}
+
+pub(super) fn sample_family(base: &Arc<Pending>) -> Arc<SampleFamily> {
+    use std::sync::Weak;
+    #[derive(Default)]
+    struct Registry {
+        entries: BTreeMap<String, Weak<SampleFamily>>,
+        next_prune: usize,
+    }
+    static REGISTRY: OnceLock<[Mutex<Registry>; 16]> = OnceLock::new();
+    if base.graphics.is_none() {
+        return Arc::new(SampleFamily::new(base));
+    }
+    let shard = base.key.as_bytes().first().and_then(|b| char::from(*b).to_digit(16)).unwrap_or(0) as usize;
+    let mut registry = REGISTRY.get_or_init(|| std::array::from_fn(|_| Mutex::new(Registry::default())))[shard]
+        .lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(prior) = registry.entries.get(&base.key).and_then(Weak::upgrade) {
+        if Arc::ptr_eq(&prior.base, base) || (prior.base.shaders.len() == base.shaders.len()
+            && prior.base.shaders.iter().zip(&base.shaders).all(|(a, b)| Arc::ptr_eq(a, b))
+            && prior.base.graphics.as_deref().zip(base.graphics.as_deref())
+                .is_some_and(|(a, b)| a.same_sample_state(b))) {
+            return prior;
+        }
+        // Never merge different live pipeline descriptions on a short-key collision.
+        drop(registry);
+        return Arc::new(SampleFamily::new(base));
+    }
+    let family = Arc::new(SampleFamily::new(base));
+    registry.entries.insert(base.key.clone(), Arc::downgrade(&family));
+    if registry.entries.len() >= registry.next_prune.max(128) {
+        registry.entries.retain(|_, entry| entry.strong_count() != 0);
+        registry.next_prune = registry.entries.len().saturating_mul(2).max(128);
+    }
+    family
+}
+
+/// Nonblocking static-mask lookup; leave other pipeline callers unchanged.
+pub(super) fn ready_static_nonblocking(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
+        super::library::note_used(&p.key);
+    }
+    if let Some(made) = p.made.get() {
+        return made.as_ref();
+    }
+    start(p, REQUESTED);
+    None
 }
 
 /// Like [`ready`], without blocking the calling thread: queues `p` on a worker
@@ -1019,6 +1105,79 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_family_shares_exact_state_and_releases_last_owner() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let base = |samples, mask, bias: f32| {
+            let mut g = GraphicsState::default();
+            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            g.samples.Count = samples;
+            g.sample_mask = mask;
+            g.rasterizer.DepthBiasClamp = bias;
+            g.depth.DepthEnable = false.into();
+            Arc::new(Pending::new(Vec::new(), Some(Box::new(g))))
+        };
+        for (samples, count) in [(2, 2), (4, 6), (8, 86)] {
+            let a = base(samples, 0x55, 0.0);
+            let b = base(samples, 0x55, 0.0);
+            let fa = sample_family(&a);
+            let fb = sample_family(&b);
+            assert!(Arc::ptr_eq(&fa, &fb));
+            assert_eq!(fa.static_count, count);
+            assert!(fa.slots.get().is_none());
+            assert!(fa.static_mask(2).is_none());
+            assert!(fa.slots.get().is_none());
+            let av = fa.static_mask(1).unwrap();
+            let bv = fb.static_mask(1).unwrap();
+            assert!(Arc::ptr_eq(av, bv));
+            assert_eq!(fa.slots.get().unwrap().len(), count);
+            let weak = Arc::downgrade(&fa);
+            let variant = Arc::downgrade(av);
+            drop(fa);
+            assert!(weak.upgrade().is_some());
+            drop(fb);
+            assert!(weak.upgrade().is_none());
+            assert!(variant.upgrade().is_none());
+        }
+        for (samples, count) in [(2, 4), (4, 16), (8, 256)] {
+            let full = base(samples, u32::MAX, 0.0);
+            let family = sample_family(&full);
+            assert_eq!(family.static_count, count);
+            assert!(family.static_mask(count as u32).is_none());
+        }
+        let a = base(4, 15, f32::from_bits(0x7fc00001));
+        let b = base(4, 15, f32::from_bits(0x7fc00002));
+        // Debug formatting can canonicalize NaNs. Exact bytes must not alias.
+        assert!(!Arc::ptr_eq(&sample_family(&a), &sample_family(&b)));
+        let a = base(4, 15, 0.0);
+        let b = base(4, 7, 0.0);
+        assert!(!Arc::ptr_eq(&sample_family(&a), &sample_family(&b)));
+    }
+
+    #[test]
+    fn sample_family_concurrent_first_use_creates_one_slot() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        let bases: Vec<_> = (0..16).map(|_| {
+            let mut g = GraphicsState::default();
+            g.samples.Count = 4;
+            g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            g.sample_mask = 15;
+            Arc::new(Pending::new(Vec::new(), Some(Box::new(g))))
+        }).collect();
+        let families = std::thread::scope(|scope| {
+            let handles: Vec<_> = bases.iter().map(|base| scope.spawn(move || {
+                let family = sample_family(base);
+                let _ = family.static_mask(3).unwrap();
+                family
+            })).collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect::<Vec<_>>()
+        });
+        let first = &families[0];
+        let first_variant = first.static_mask(3).unwrap();
+        assert!(families.iter().all(|f| Arc::ptr_eq(first, f)
+            && Arc::ptr_eq(first_variant, f.static_mask(3).unwrap())));
+    }
 
     #[test]
     fn worker_count_follows_the_processors() {
