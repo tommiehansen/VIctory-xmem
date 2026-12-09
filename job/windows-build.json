@@ -1,0 +1,9 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "candidate": "eb01064237d8f7a41bf5049d6619f27ebf54f9d9",
+  "test_family": "948-eviction-order-full-build",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/resource.rs": "8e5e38e48210962a6eabeb182fb2735bf0a76153"
+  },
+  "scope": "exact compiled resource helper test; no game"
+}
