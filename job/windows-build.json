@@ -2,7 +2,7 @@
   "repository": "tommiehansen/VIctory-xmem",
   "candidate": "7767df2c8428ba0705ab5c7b7ec57ee1bf1afab3",
   "baseline": "9a35cea47d2a99a052de46bb61a2489fb7200456",
-  "test_family": "Inline original sparse scatter pairs and encoded burst staging; dense legacy; exact export and correctness screen",
+  "test_family": "Inline original sparse scatter pairs and encoded burst staging; dense legacy; exact export and correctness screen; exact current-main screen verifier pins",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "872325a3d9ec8f49e0934df6a89553ddece48910",
     "crates/victory-gpu/src/shadow.rs": "035505b7ec7109538b230521a461c49cd2be9e42",
