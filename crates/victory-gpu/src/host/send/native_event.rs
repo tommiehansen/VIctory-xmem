@@ -204,7 +204,11 @@ impl Replica {
             || cut.revision == 0 || cut.revision < self.consumed || cut.revision > self.revision {
             return Err(());
         }
-        let count = self.pending.partition_point(|(revision, _)| *revision <= cut.revision);
+        let count = if cut.revision == self.revision {
+            self.pending.len()
+        } else {
+            self.pending.partition_point(|(revision, _)| *revision <= cut.revision)
+        };
         if count == 0 {
             self.consumed = cut.revision;
             return Ok(None);
@@ -229,6 +233,27 @@ impl Replica {
             });
             if ordered {
                 let bytes = self.pending_bytes as u64;
+                // Only a full cut can collapse events. Source padding, arena
+                // changes and destination holes must keep separate copies.
+                let first = &self.pending.front().expect("nonempty batch").1;
+                let last = &self.pending.back().expect("nonempty batch").1;
+                let linear = last.at + last.capture.len - first.at == self.pending_bytes
+                    && last.capture.offset.checked_add(last.capture.len)
+                        == first.capture.offset.checked_add(self.pending_bytes)
+                    && self.pending.iter().all(|(_, write)| {
+                        Arc::ptr_eq(&first.capture.memory, &write.capture.memory)
+                            && write.capture.offset.checked_sub(first.capture.offset)
+                                == write.at.checked_sub(first.at)
+                    });
+                if linear {
+                    let (_, mut write) = self.pending.pop_front().expect("nonempty batch");
+                    write.capture.len = self.pending_bytes;
+                    self.pending.clear();
+                    self.pending_bytes = 0;
+                    self.consumed = cut.revision;
+                    STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    return Ok(Some(Batch(BatchData::One(write))));
+                }
                 let writes = std::mem::take(&mut self.pending);
                 self.pending_bytes = 0;
                 self.consumed = cut.revision;
@@ -499,6 +524,40 @@ fn dr15_native_cardplan_exact() {
     assert!(matches!(&batch.0, BatchData::Many(..)));
     assert_eq!(batch.counts(), (192,2));
     drop(batch);
+    // Actual CardPlan submission: 32 adjacent captures become one copy.
+    let mut linear = Replica::new(host, &[0; 8192]).unwrap();
+    let mut expected = vec![0u8; 8192];
+    let seed = linear.cut();
+    consumer(host, &mut linear, seed, &back);
+    for i in 0..32 {
+        let at = 256 + i * 64;
+        let value = (i + 1) as u8;
+        assert!(linear.announce(host, at, &[value; 64]));
+        expected[at..at + 64].fill(value);
+    }
+    let cut = linear.cut();
+    let _ = crate::shadow::card_stats();
+    for v in &STATS { v.store(0, Ordering::Relaxed); }
+    consumer(host, &mut linear, cut, &back);
+    read_exact_back(host, &back, &expected);
+    let [bytes, runs, _, _] = crate::shadow::card_stats();
+    assert_eq!((bytes, runs), (2048, 1));
+    // Alignment gaps and partial cuts remain separate.
+    for i in 0..3 {
+        assert!(linear.announce(host, 4096 + i * 7, &[i as u8; 7]));
+    }
+    let batch = linear.prepare(linear.cut()).unwrap().unwrap();
+    assert_eq!(batch.counts(), (21, 3));
+    drop(batch);
+    assert!(linear.announce(host, 4096, &[1; 64]));
+    assert!(linear.announce(host, 4160, &[2; 64]));
+    let middle = linear.cut();
+    assert!(linear.announce(host, 4224, &[3; 64]));
+    let batch = linear.prepare(middle).unwrap().unwrap();
+    assert_eq!(batch.counts(), (128, 2));
+    assert_eq!(linear.pending.len(), 1);
+    drop(batch);
+    println!("DR15_NATIVE_LINEAR_EXACT runs_before=32 runs_after=1 bytes=2048 padding=1 partial=1");
     println!("DR15_NATIVE_ORDERED_EXACT runs=32 bytes=2048 overlay=1");
     println!("DR15_NATIVE_CARDPLAN_EXACT historical=1 overlap=1 foreign_cut=1 future_cut=1 stale_cut=1 poison=1 clean=1");
 }
