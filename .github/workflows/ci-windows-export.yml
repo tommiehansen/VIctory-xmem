@@ -1,8 +1,8 @@
-name: SGM full paired WARP qualification (exact existing source export)
+name: SGM diagnostic - activation versus binary layout
 on:
   push:
-    branches: ['ci-windows/sgm-release-warp-burst-2f9ebc5-*']
-    paths: ['job/**']
+    branches: ['ci-windows/sgm-activation-diagnostic-2f9ebc5-20261209']
+    paths: ['validation/sgm-activation-diagnostic.py', '.github/workflows/ci-windows-export.yml']
 permissions:
   contents: read
   actions: read
@@ -30,25 +30,14 @@ jobs:
           python validation/sgm-release-receipt.py verify-payload
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/windows-export-manifest.py
-      - name: Fixed 16 paired blocks on one Windows host with matched AA
+      - name: Isolate activation versus independently compiled binary
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          python validation/sgm-precision.py screen --out screen
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($i in 0..3) {
-            python validation/sgm-3pct.py block --job $i --out "block-$i"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          python validation/sgm-3pct.py assess --inputs block-0 block-1 block-2 block-3
-          exit $LASTEXITCODE
+        run: python validation/sgm-activation-diagnostic.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sgm-full-warp-qualification
+          name: sgm-activation-diagnostic
           path: |
             producer-receipt.json
             windows-output/original-manifest.json
-            screen/
-            block-*/
-            evidence/
+            activation-diagnostic/
