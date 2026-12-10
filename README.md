@@ -189,6 +189,13 @@ This downloads and builds the graphics driver (Mesa), the Direct3D 12 layer (vkd
 VIctory itself. The `install first:` loop and the distrobox advice above apply here too: on Bazzite, Silverblue and
 SteamOS, run `./setup.sh` inside the container and play outside it.
 
+On Debian/Ubuntu and Mint, some executable names differ from package names: `ninja` is `ninja-build`,
+`glslangValidator` is `glslang-tools`, `widl` is supplied by `wine64-tools` or `mingw-w64-tools`,
+and the MinGW compiler tools are supplied by `gcc-mingw-w64-x86-64`, `g++-mingw-w64-x86-64`, and
+`binutils-mingw-w64-x86-64`. Setup accepts `widl`, `widl-stable`, or `x86_64-w64-mingw32-widl`.
+If the required Mesa dependency version is newer than your distro provides, use a newer build environment
+such as a Fedora Distrobox rather than replacing host libraries or repeatedly installing the same package.
+
 Tell it where the game is:
 
 ```sh
