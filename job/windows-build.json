@@ -1,0 +1,12 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "d8fd79b6899f5fee0eb528cd29cb4f4d0b35b532",
+  "candidate": "d26643d2f71dc3b8ca3c39c5571208dba6bc4aaf",
+  "test_family": "632-direct-present-fence-pacing",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/host.rs": "f62e9fbdf2afa69023267b9d82b518cec38b5808",
+    "crates/victory-gpu/src/framegen.rs": "9f922dae669659df3a06c0a2a64682546cc3ddb0",
+    "crates/victory-gpu/src/framegen/slot.rs": "27f035a73b72587c34a9c593bed611ebc290f691"
+  },
+  "scope": "native Windows slot tests and application cargo check; no title execution"
+}
