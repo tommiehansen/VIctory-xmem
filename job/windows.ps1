@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = '895398089106916df7e9de8e8ab2653ceb5cf067'
-$root = Join-Path $env:RUNNER_TEMP 'readback-epoch-activation'
+$source_sha = 'd10cb6c9ebc88c04555ead80c0970e33d0c825f6'
+$root = Join-Path $env:RUNNER_TEMP 'descriptor-lock-activation'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -13,8 +13,8 @@ if ($LASTEXITCODE -ne 0) { throw 'source fetch failed' }
 git -C $root checkout --detach FETCH_HEAD
 if ($LASTEXITCODE -ne 0 -or (git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source SHA mismatch' }
 $check = @{
-  'crates/victory-gpu/src/host.rs' = 'ad52629b52b837228ec1ba131a376e93a3d1a499'
-  'crates/victory-gpu/src/list.rs' = 'eb313c9be176b75d39a8fdae687d65e90a95d1f6'
+  'crates/victory-gpu/src/descriptor.rs' = '956d3a08c72f674b2d5b592c19e75c2f67cd4828'
+  'crates/victory-gpu/src/descriptor/host.rs' = '77a815fb0a6dc99037a9eec382d4ebd4e2e735c4'
 }
 foreach ($item in $check.GetEnumerator()) {
   if ((git -C $root hash-object $item.Key).Trim() -ne $item.Value) { throw ('source blob mismatch: ' + $item.Key) }
@@ -33,11 +33,11 @@ try {
   }
   if ($exes.Count -ne 1 -or -not (Test-Path $exes[0])) { throw 'expected one verified victory-gpu test executable' }
   Copy-Item $exes[0] (Join-Path $payload 'victory-gpu.exe')
-  & (Join-Path $payload 'victory-gpu.exe') readback_epoch_real_activation --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath (Join-Path $payload 'windows-exact.log')
+  & (Join-Path $payload 'victory-gpu.exe') descriptor_lock_real_activation --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath (Join-Path $payload 'windows-exact.log')
   if ($LASTEXITCODE -ne 0) { throw 'hosted Windows/WARP exact source check failed' }
   $results = Get-Content (Join-Path $payload 'windows-exact.log') -Raw
-  if ($results -notmatch 'test result: ok\. 1 passed; 0 failed') { throw 'expected one real readback test' }
-  if ($results -notmatch 'READBACK_EPOCH_REAL_EXACT_PASS rows=72 regions=984 bytes=64487424') { throw 'missing full exact readback marker' }
-  if ([regex]::Matches($results, 'READBACK_EPOCH_RAW mode=').Count -ne 72) { throw 'expected 72 raw readback rows' }
+  if ($results -notmatch 'test result: ok\. 1 passed; 0 failed') { throw 'expected one real descriptor test' }
+  if ($results -notmatch 'DESCRIPTOR_LOCK_REAL_EXACT_PASS rows=16') { throw 'missing exact descriptor marker' }
+  if ([regex]::Matches($results, 'DESCRIPTOR_LOCK_RAW heaps=').Count -ne 16) { throw 'expected 16 raw descriptor rows' }
 } finally { Pop-Location }
-@('source=895398089106916df7e9de8e8ab2653ceb5cf067', 'base=6d35379e9622b490ffcd1ff6b77da212c4554aa5', 'host=ad52629b52b837228ec1ba131a376e93a3d1a499', 'list=eb313c9be176b75d39a8fdae687d65e90a95d1f6', 'family=readback-real-epochs-v1') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=d10cb6c9ebc88c04555ead80c0970e33d0c825f6', 'base=6d35379e9622b490ffcd1ff6b77da212c4554aa5', 'descriptor=956d3a08c72f674b2d5b592c19e75c2f67cd4828', 'host=77a815fb0a6dc99037a9eec382d4ebd4e2e735c4', 'family=descriptor-real-mirror-activation-v1') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
