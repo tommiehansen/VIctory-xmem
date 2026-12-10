@@ -4575,6 +4575,8 @@ mod traffic;
 mod write_pages;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) use stamps::{ci_gpu_begin, ci_gpu_finish};
 
 #[cfg(test)]
 mod late_tests {
@@ -6496,7 +6498,7 @@ impl HostList {
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
-    fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+    pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_for(copy.flags(), wanted);
         self.changed_something();
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -6660,6 +6662,12 @@ impl HostList {
             self.settle(plane, UNORDERED_ACCESS);
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_twin_clear_state(&self) -> Vec<([bool; 2], [Option<bool>; 2])> {
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).values()
+            .map(|u| (u.needs, u.behind)).collect()
     }
 
     /// The depth planes used before their pass since the last call.
