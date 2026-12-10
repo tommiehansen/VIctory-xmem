@@ -105,6 +105,10 @@ pub(super) fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    build_cs_with_vgprs(body, threads, lds_bytes, 8)
+}
+
+fn build_cs_with_vgprs(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -122,7 +126,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
-        vgprs: 8,
+        vgprs,
         layout: vec![
             RootParam {
                 root: RootType::Constants,
@@ -3250,5 +3254,69 @@ fn rdna_nan_guard_color16_and_color32_match_integer_path() {
         let a = draw_pixel(&ps32_int, c);
         let b = draw_pixel(&ps32_rdna, c);
         assert_eq!(a, b, "Color32 mismatch for {c:#010x?}: int={a:#010x?}, rdna={b:#010x?}");
+    }
+}
+
+#[test]
+fn uniform_m0_relative_destination_exact() {
+    // Exercise decoded v_movreld_b32, not a source-level proxy shader.
+    let warp = crate::envs::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+    let backend = if warp { "warp" } else { "hardware" };
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(warp).expect("explicit backend");
+    for count in [1u16, 7, 8, 9, 32, 33, 64, 128, 129, 252] {
+        let n = u32::from(count);
+        let literal = |k: u32| 0x9e37_79b9u32.wrapping_mul(k + 1);
+        let mut body = vec![
+            vop1(0x001, 1, sgpr(1)),
+            vop1(0x001, 2, sgpr(3)),
+        ];
+        for k in 0..count {
+            body.extend([vop1(0x001, (k + 4) as u8, 255), literal(u32::from(k))]);
+        }
+        body.extend([
+            s_mov_b32(124, 0), vop1(0x042, 4, vgpr(1)),
+            s_mov_b32(124, 2), vop1(0x042, 4, vgpr(2)),
+        ]);
+        for k in 0..count {
+            body.extend_from_slice(&buffer_store_dword((k + 4) as u8, 8, (k + 1) * 4));
+        }
+        body.push(vop1(0x001, 0, 0x80));
+        let shader = build_cs_with_vgprs(&body, 1, 0, count + 4);
+        let (root, pso) = host.compute_pipeline(&shader).expect("destination fixture PSO");
+        let pairs = [(0, 0), (0, n - 1), (n - 1, 0), (n / 2, n / 2),
+                     (n, n - 1), (n - 1, n), (u32::MAX, 0), (0x8000_0000, u32::MAX)];
+        let mut cases = 0usize;
+        let mut words = 0usize;
+        for (first, second) in pairs {
+            for (a, b) in [(0x1234_5678u32, 0xdead_beef), (0xffff_ffff, 0x0102_0304)] {
+                let inputs = [first, a, second, b];
+                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    ud[u.index as usize] = match (u.root, u.slot) {
+                        (RootType::Constants, 0) => inputs[u.dword as usize],
+                        (RootType::Table, 1) => 0,
+                        other => panic!("unexpected user data {other:?}"),
+                    };
+                }
+                let out = host.dispatch(&root, &pso, &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))],
+                    views: &[View::RawUav(n + 1)],
+                    samplers: &[],
+                    groups: [1, 1, 1],
+                }).expect("destination fixture dispatch");
+                let mut expected = vec![0u32];
+                expected.extend((0..n).map(literal));
+                if first < n { expected[(first + 1) as usize] = a; }
+                if second < n { expected[(second + 1) as usize] = b; }
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0], expected, "{backend}: count={count} first={first} second={second}");
+                cases += 1;
+                words += expected.len();
+            }
+        }
+        assert_eq!(cases, 16);
+        assert_eq!(words, 16 * (usize::from(count) + 1));
+        println!("M0_DEST_EXACT backend={backend} count={count} cases={cases} words={words}");
     }
 }
