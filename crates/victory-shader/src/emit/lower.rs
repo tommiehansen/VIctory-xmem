@@ -9516,24 +9516,10 @@ impl<'a> Lower<'a> {
     /// Every use of `v`: the instructions that read it and the joins that take it, as
     /// (block, index).
     fn uses_of(&self, v: Value) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
-        let (mut insts, mut phis) = (Vec::new(), Vec::new());
-        for (bi, b) in self.x.p.blocks.iter().enumerate() {
-            phis.extend(
-                b.phis
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, ph)| ph.args.contains(&v))
-                    .map(|(pi, _)| (bi, pi)),
-            );
-            insts.extend(
-                b.insts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, i)| i.reads.iter().any(|r| r.1 == v))
-                    .map(|(ii, _)| (bi, ii)),
-            );
-        }
-        (insts, phis)
+        (
+            self.idx.inst_uses.get(&v).cloned().unwrap_or_default(),
+            self.idx.phi_uses.get(&v).cloned().unwrap_or_default(),
+        )
     }
 
     /// The instruction that writes `v`, as (block, index).
