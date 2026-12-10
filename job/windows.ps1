@@ -2,11 +2,11 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = 'd3c654ecd4f69e095059dd92d1a6a2f606d099ea'
-$host_blob = '5fc7db4955e90cf72c24b8571d235f522718d5c3'
-$list_blob = '9fcfb54aaab9b6ba7f4572c856a1a78c47eee9a0'
-$behind_blob = 'f71df6731eb397c46295402b03b1d3a53edce55d'
-$root = Join-Path $env:RUNNER_TEMP 'dev-joinable-real-job'
+$source_sha = 'bbb36d7dba1e27a02e772bc2bc250fd6d85deeb7'
+$host_blob = '00eca2f2ad9b21975d6dd17cf1101f27fccccac1'
+$list_blob = '897e8662b8d40752cba04d36d2bb2269778356fa'
+$behind_blob = '4ac6306ac2eb821ab781f4b233f4c79b467db238'
+$root = Join-Path $env:RUNNER_TEMP 'dev-joinable-production-ab'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -24,7 +24,8 @@ try {
 	& cargo +stable test --locked --release -p victory-gpu --lib --features diagnostics joinable_real_jobs -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
 	if ($LASTEXITCODE -ne 0) { throw 'real queue Job WARP exact tests failed' }
 	$results = Get-Content $log -Raw
-	if ($results -notmatch 'test result: ok\. 2 passed; 0 failed') { throw 'expected two real Job tests missing' }
+	if ($results -notmatch 'test result: ok\. 3 passed; 0 failed') { throw 'expected two real Job tests missing' }
 	if ($results -notmatch 'JOINABLE_REAL_JOB_CROSS_QUEUE_EXACT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_DEPENDENT_FILL_REJECT_PASS') { throw 'test markers missing' }
+	if ($results -notmatch 'JOINABLE_REAL_JOB_AB_COMPLETE') { throw 'actual Job A/B benchmark missing' }
 } finally { Pop-Location }
-@('source=' + $source_sha,'host_blob=' + $host_blob,'list_blob=' + $list_blob,'behind_blob=' + $behind_blob,'test_family=joinable-real-job-activation-d3d12-warp-v1','correctness=passed','performance=not_requested') | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
+@('source=' + $source_sha,'host_blob=' + $host_blob,'list_blob=' + $list_blob,'behind_blob=' + $behind_blob,'test_family=joinable-real-job-ab-d3d12-warp-v1','correctness=passed','performance=not_requested') | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
