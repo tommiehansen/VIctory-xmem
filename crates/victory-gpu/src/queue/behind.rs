@@ -782,12 +782,17 @@ impl Work for Job {
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
-                let runs: Vec<&crate::host::HostList> =
-                    order.iter().map(|&i| more[i].host()).collect();
-                if count >= most
-                    || lists.1.len() + runs.len() > most_lists
-                    || !crate::host::joinable(hosts(), &runs)
-                {
+                if count >= most || lists.1.len() + order.len() > most_lists {
+                    return Err(next);
+                }
+                let can_join = if order.len() == 1 {
+                    crate::host::joinable(hosts(), &[more[order[0]].host()])
+                } else {
+                    let runs: Vec<&crate::host::HostList> =
+                        order.iter().map(|&i| more[i].host()).collect();
+                    crate::host::joinable(hosts(), &runs)
+                };
+                if !can_join {
                     return Err(next);
                 }
             }
