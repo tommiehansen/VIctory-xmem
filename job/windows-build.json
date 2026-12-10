@@ -1,18 +1,17 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "2f9ebc5de77c9499e0b852e67ba61fd866a7bd89",
-  "candidate": "9230254a5a833d10e7a88326f6e3f527301fb281",
-  "test_family": "fingerprint-scratch-preclear-diagnostic-v1",
-  "diagnostic_only": true,
-  "expected_exact": 480,
-  "expected_timing_arms": 288,
-  "scope": "Windows safecopy synthetic host pages, no production or physical performance qualification",
+  "baseline": "652f83c75d1e0aff7b4cfbce47e85fdaf8bbd62c",
+  "candidate": "c10124ea3ab43816dc69a83fad04db7f5f568d68",
+  "test_family": "transfer-waw-mixed-oracles-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/texture.rs": "0fc06cdf6ed56814284201dd7b18efe188bcdc85",
-    "crates/victory-gpu/src/host.rs": "d3d825a0597c595ddce01c9b93cac62cf950b49e",
-    "crates/victory-gpu/src/safecopy.rs": "09a016d1d557033795de04da0c184d306e3cd31b"
+    "crates/victory-gpu/src/host.rs": "a7b23443efbf2e3b267c0799ed25218c0b3a5bc8",
+    "patches/vkd3d.patch": "62e93f069ede1bd3907995016e7835cebf25e259"
   },
   "inputs": {
-    "job/windows.ps1": "56ae5b2077c52029f35d2a6db60dfc376cb80c75"
-  }
+    "job/windows.ps1": "de088a1be9e3c43b56a4de6be61d48a95b7a1d3e"
+  },
+  "diagnostic_only": true,
+  "expected_exact_bytes": 114688,
+  "scope": "Exact D3D12 direct overlap and mixed renderable readback diagnostics. WARP does not exercise patched Vulkan backend.",
+  "expected_mixed_exact_words": 1984
 }
