@@ -1,0 +1,24 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312",
+  "candidate": "e510c8e85f507cf496cccf2a3c12ef6932123593",
+  "test_family": "xor-decoded-paired-v2",
+  "fixture_blobs": {
+    "crates/victory-shader/src/emit/valu_tests.rs": "4b351a8a2e5574d3c97f2af00abe0fc8bc789215",
+    "crates/victory-shader/src/emit/bitcode/opt.rs": "5113995fdf85948880a3061d98d03283a3aefac4",
+    "crates/victory-shader/src/emit/bitcode.rs": "36bf3a495b42ad803e1888f745fd3d7e5a4e7389",
+    "crates/victory-shader/src/emit/host.rs": "73a91265e8aa97a62a526304dec2b5dc82ca1735",
+    "patches/vkd3d.patch": "55dabd3b27f7d476a128cb4bb44b6b576a60d4c8",
+    "patches/vkd3d.dxil-spirv.patch": "a7c9753167af577a984585e9850362fb28fbc2db"
+  },
+  "inputs": {
+    "job/windows.ps1": "ee0fb7e8afb476f412892f640aaf58458c4f0aa5"
+  },
+  "diagnostic_only": false,
+  "scope": "Nine decoded shapes, two seeds; mask/min targets; narrow mask/min, high-bit, full-range, branch, cross-lane and OOB-min controls. Eight native paired ABBA/BAAB blocks; 10% target gain, <=3% regression/noise; exact output.",
+  "expected_cases": 2,
+  "expected_timed_warp_samples": 72,
+  "expected_timed_warp_words": 36864,
+  "expected_native_samples": 576,
+  "expected_native_words": 150994944
+}
