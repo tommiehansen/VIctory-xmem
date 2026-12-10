@@ -4054,7 +4054,9 @@ fn single_joinable_write_range(
     if *bytes == 0 {
         return None;
     }
-    Some((*at, *at + *bytes))
+    let end = *at + *bytes;
+    // match join_ranges' empty/overflow-wrapped interval exclusion
+    (end > *at).then_some((*at, end))
 }
 
 #[cfg(test)]
