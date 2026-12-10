@@ -1202,8 +1202,8 @@ pub enum View<'a> {
     Buffer { data: &'a [u32], stride: Stride },
     /// A null 2D texture SRV (RGBA32F): no resource, its sizes 0 (D3D12 null descriptor).
     NullTexture,
-    /// A null raw buffer SRV for direct-record ABI tests.
-    NullRaw,
+    /// A null buffer matching the shader's raw or structured view.
+    NullBuffer { raw: bool },
 }
 
 /// How [`View::Buffer`] is viewed.
@@ -1398,15 +1398,16 @@ impl Host {
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
                 at.ptr += slots.map_or(i, |s| s[i] as usize) * view_size;
                 match *v {
-                    View::NullRaw => {
+                    View::NullBuffer { raw } => {
                         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            Format: if raw { DXGI_FORMAT_R32_TYPELESS } else { DXGI_FORMAT_UNKNOWN },
                             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                             Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                             Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                                 Buffer: D3D12_BUFFER_SRV {
-                                    NumElements: 0,
-                                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                    NumElements: if raw { 0 } else { 1 },
+                                    StructureByteStride: if raw { 0 } else { 4 },
+                                    Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
                                     ..Default::default()
                                 },
                             },

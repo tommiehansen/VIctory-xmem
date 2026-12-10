@@ -540,12 +540,12 @@ fn direct_record_runtime(warp: bool, direct: bool) {
             // Invalid locators carry poison entries when possible, while the
             // actual null slot is bound explicitly. The output is independent.
             let a = if buffers {
-                if case == "null_a" { View::NullRaw }
+                if case == "null_a" { View::NullBuffer { raw: direct } }
                 else { View::Buffer { data: if case == "partial" { &data_a[..8] } else { &data_a }, stride } }
             } else if case == "null_a" { View::NullTexture }
             else { View::Texture(1, 1, &tex_a) };
             let b = if buffers {
-                if case == "null_b" { View::NullRaw }
+                if case == "null_b" { View::NullBuffer { raw: direct } }
                 else { View::Buffer { data: if case == "partial" { &data_b[..20] } else { &data_b }, stride } }
             } else if case == "null_b" { View::NullTexture }
             else { View::Texture(1, 1, &tex_b) };
@@ -557,7 +557,7 @@ fn direct_record_runtime(warp: bool, direct: bool) {
                 // allocation or zero-size descriptor heap shortcuts.
                 let null = if buffers { VSHARP_NULL } else { TSHARP_NULL };
                 slots.push(null);
-                views.push(if buffers { View::NullRaw } else { View::NullTexture });
+                views.push(if buffers { View::NullBuffer { raw: direct } } else { View::NullTexture });
             }
             let dispatch = Dispatch { roots: vec![(0, Root::Constants(ud))], views: &views, samplers: &sampler, groups: [1, 1, 1] };
             let got = if direct {
