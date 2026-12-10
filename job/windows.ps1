@@ -7,14 +7,14 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export VICTORY_WARP=1 VICTORY_D3D12_WARP=1
-pin=b9ca652c788c21a0b50b9f4af3ec8e8fd4aa260a
+pin=93b74225203b751538cf16732958d87af167307f
 dir="$(cygpath -u "$RUNNER_TEMP")/uniform-m0-read"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-shader/src/emit/valu_tests.rs)" = e50f952a490ad3be1e68a457ceca5e8c860c509f
+test "$(git -C "$dir" hash-object crates/victory-shader/src/emit/valu_tests.rs)" = 107267459dc4a1dc3ae4b72a3aae7e7e41e83e54
 test "$(git -C "$dir" hash-object crates/victory-shader/src/emit/lower.rs)" = fb6516292f3624b32f8b58f8be9f1f42a8abaedd
 test "$(git -C "$dir" hash-object patches/vkd3d.patch)" = 55dabd3b27f7d476a128cb4bb44b6b576a60d4c8
 test "$(git -C "$dir" hash-object patches/vkd3d.dxil-spirv.patch)" = a7c9753167af577a984585e9850362fb28fbc2db
