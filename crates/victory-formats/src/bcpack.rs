@@ -3053,6 +3053,7 @@ fn bc6<'a>(
 
 #[cfg(test)]
 mod tests {
+    include!("bcpack_dev_gather_tests.rs");
     #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
