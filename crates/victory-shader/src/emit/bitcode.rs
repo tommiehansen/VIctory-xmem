@@ -1346,7 +1346,11 @@ impl Writer {
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        let mut bytes = Vec::with_capacity(self.words.len() * 4);
+        for word in self.words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes
     }
 }
 
@@ -1865,6 +1869,20 @@ mod tests {
 
     /// The written bytes are pinned to what the writer produced before the
     /// worklist and the reused record buffers.
+    #[test]
+    fn writer_finish_preserves_word_and_nested_block_bytes() {
+        let mut writer = Writer::default();
+        writer.emit(0x5, 3);
+        writer.enter(8, 3);
+        writer.record(3, &[0, 1, 7, 31, 255, 0xffff]);
+        writer.enter(5, 2);
+        writer.record(2, &[2, 4, 8, 16]);
+        writer.exit();
+        writer.exit();
+        let expected: Vec<u8> = writer.words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        assert_eq!(writer.finish(), expected);
+    }
+
     #[test]
     fn written_bytes_unchanged() {
         for ((regs, stages, read), len, hash) in [
