@@ -3142,6 +3142,82 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    // Diagnostic only: this is not a production lock-elision or GPU timing test.
+    #[cfg(windows)]
+    #[test]
+    fn title_list_state_bind_lock_cost_diagnostic() {
+        let _host = crate::host::host().expect("native title host required");
+        let mut allocator = std::ptr::null();
+        assert_eq!(
+            create_allocator(std::ptr::null(), 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK,
+        );
+        let mut title = std::ptr::null();
+        assert_eq!(
+            create_list(
+                std::ptr::null(), 0, 0, allocator, std::ptr::null(), &LIST_IIDS[1], &mut title
+            ),
+            S_OK,
+        );
+        assert!(host_list_held(title).is_some(), "real title recording required");
+        let mut report = Vec::new();
+        for seed in [0x5eed_1234u32, 0x8765_4321] {
+            for calls in [1u32, 16, 256, 1024] {
+                let mut title_ns = 0u128;
+                let mut direct_ns = 0u128;
+                let mut locked_ns = 0u128;
+                for block in 0..30u32 {
+                    // alternate call order to limit first-measurement bias
+                    let mut direct = crate::draw::State::default();
+                    let locked = std::sync::Mutex::new(crate::draw::State::default());
+                    let sample_title = || {
+                        let started = std::time::Instant::now();
+                        for i in 0..calls {
+                            state::compute_constant(title, 0, seed.wrapping_add(i ^ block), 0);
+                        }
+                        started.elapsed().as_nanos()
+                    };
+                    let sample_direct = |s: &mut crate::draw::State| {
+                        let started = std::time::Instant::now();
+                        for i in 0..calls {
+                            s.set_constants(true, 0, &[seed.wrapping_add(i ^ block)], 0);
+                        }
+                        started.elapsed().as_nanos()
+                    };
+                    let sample_locked = || {
+                        let started = std::time::Instant::now();
+                        for i in 0..calls {
+                            let mut s = locked.lock().unwrap_or_else(|e| e.into_inner());
+                            s.set_constants(true, 0, &[seed.wrapping_add(i ^ block)], 0);
+                        }
+                        started.elapsed().as_nanos()
+                    };
+                    if block % 2 == 0 {
+                        title_ns += sample_title();
+                        locked_ns += sample_locked();
+                        direct_ns += sample_direct(&mut direct);
+                    } else {
+                        direct_ns += sample_direct(&mut direct);
+                        locked_ns += sample_locked();
+                        title_ns += sample_title();
+                    }
+                }
+                // exact counters, no noisy threshold or speedup assertion
+                assert!(title_ns > 0 && direct_ns > 0 && locked_ns > 0);
+                report.push((seed, calls, title_ns, locked_ns, direct_ns));
+            }
+        }
+        assert_eq!(report.len(), 8);
+        for (seed, calls, title_ns, locked_ns, direct_ns) in report {
+            println!(
+                "TITLE_STATE_LOCK_PROFILE: seed={seed:#x} calls={calls} blocks=30 title_ns={title_ns} mutex_state_ns={locked_ns} direct_state_ns={direct_ns} qualification=diagnostic_only"
+            );
+        }
+        assert_eq!(close(title), S_OK);
+        assert_eq!(list_release(title), 0);
+        assert_eq!(allocator_release(allocator), 0);
+    }
+
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
