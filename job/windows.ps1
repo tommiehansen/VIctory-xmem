@@ -1,4 +1,7 @@
 $ErrorActionPreference = 'Stop'
+foreach ($path in @('scripts/windows-compiler-cache.py', 'scripts/windows-export-manifest.py')) {
+	if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "missing export helper: $path" }
+}
 $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
