@@ -1,9 +1,10 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$source_sha = 'ff4f0b30e2270015c8f9876ebea8b88982043529'
-$host_blob = '65babcacd746e3f340928bf8342806e9b2c91e40'
-$root = Join-Path $env:RUNNER_TEMP 'dev-host-joinable-source'
+$env:VICTORY_D3D12_WARP = '1'
+$source_sha = '4861b8a5199471185960728731d2758a07131e80'
+$host_blob = '5fc7db4955e90cf72c24b8571d235f522718d5c3'
+$root = Join-Path $env:RUNNER_TEMP 'dev-joinable-real-hostlist'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -15,11 +16,11 @@ if ($LASTEXITCODE -ne 0 -or (git -C $root rev-parse HEAD).Trim() -ne $source_sha
 if ((git -C $root hash-object crates/victory-gpu/src/host.rs).Trim() -ne $host_blob) { throw 'host source blob mismatch' }
 Push-Location $root
 try {
-	$log = Join-Path $payload 'host-joinable-windows.log'
-	& cargo +stable test --locked --release -p victory-gpu --lib single_joinable_write_tests -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
-	if ($LASTEXITCODE -ne 0) { throw 'Windows host exact test failed' }
+	$log = Join-Path $payload 'joinable-real-hostlist-windows.log'
+	& cargo +stable test --locked --release -p victory-gpu --lib --features diagnostics joinable_real_lists -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+	if ($LASTEXITCODE -ne 0) { throw 'real HostList WARP exact tests failed' }
 	$results = Get-Content $log -Raw
-	if ($results -notmatch 'test result: ok\. 2 passed; 0 failed') { throw 'expected two exact host tests missing' }
-	if ($results -notmatch 'one_write_matches_merged_oracle' -or $results -notmatch 'backs_and_multiwrites_remain_on_original_path') { throw 'test names missing' }
+	if ($results -notmatch 'test result: ok\. 2 passed; 0 failed') { throw 'expected two real HostList tests missing' }
+	if ($results -notmatch 'joinable_real_lists_block_copy_after_write' -or $results -notmatch 'joinable_real_lists_keep_readback_and_fill') { throw 'test names missing' }
 } finally { Pop-Location }
-@('source=' + $source_sha,'host_blob=' + $host_blob,'test_family=host-single-joinable-exact-windows-v1','correctness=passed','performance=not_requested') | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
+@('source=' + $source_sha,'host_blob=' + $host_blob,'test_family=joinable-real-hostlist-d3d12-warp-v1','correctness=passed','performance=not_requested') | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
