@@ -1,1 +1,1 @@
-Native FidelityFX module tests and diagnostics compile; exact source revision.
+ambient-volume-cap 65c3590ceca7d6a93ffa045ddbeded9166a24ad4
