@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = '4d823b8f98dc7c14ff585bcb573faf9b8a57be17'
-$root = Join-Path $env:RUNNER_TEMP 'joinable-v6-diagnostic'
+$source_sha = 'e7e3350755b911b1d6a9fb68bda6dee3802960ca'
+$root = Join-Path $env:RUNNER_TEMP 'joinable-v7-two-write'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -13,9 +13,9 @@ if ($LASTEXITCODE -ne 0) { throw 'source fetch failed' }
 git -C $root checkout --detach FETCH_HEAD
 if ($LASTEXITCODE -ne 0 -or (git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source SHA mismatch' }
 $check = @{
-  'crates/victory-gpu/src/host.rs' = 'cfd5bbdc51a268f655a23c70beee4b5db482cf9b'
+  'crates/victory-gpu/src/host.rs' = 'f2a8bd3a41a86e42756b5267a66ededef5bb1a83'
   'crates/victory-gpu/src/list.rs' = '897e8662b8d40752cba04d36d2bb2269778356fa'
-  'crates/victory-gpu/src/queue/behind.rs' = 'cde102251f5dfe4501fd20b113ae1d09c34d7c3f'
+  'crates/victory-gpu/src/queue/behind.rs' = '907bd7c999abfb123c6318c287a9cc12d8cad612'
 }
 foreach ($item in $check.GetEnumerator()) {
   if ((git -C $root hash-object $item.Key).Trim() -ne $item.Value) { throw ('source blob mismatch: ' + $item.Key) }
@@ -37,7 +37,7 @@ try {
   & (Join-Path $payload 'victory-gpu.exe') joinable_real_jobs --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath (Join-Path $payload 'windows-exact.log')
   if ($LASTEXITCODE -ne 0) { throw 'hosted Windows/WARP exact source check failed' }
   $results = Get-Content (Join-Path $payload 'windows-exact.log') -Raw
-  if ($results -notmatch 'test result: ok\. 4 passed; 0 failed') { throw 'expected three real job tests' }
-  if ($results -notmatch 'JOINABLE_REAL_JOB_AB_COMPLETE' -or $results -notmatch 'JOINABLE_REAL_JOB_CROSS_QUEUE_EXACT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_DEPENDENT_FILL_REJECT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_THREE_QUEUE_EXACT_PASS') { throw 'missing exact test marker' }
+  if ($results -notmatch 'test result: ok\. 5 passed; 0 failed') { throw 'expected five real job tests' }
+  if ($results -notmatch 'JOINABLE_REAL_JOB_TWO_WRITES_HAZARD_EXACT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_AB_COMPLETE' -or $results -notmatch 'JOINABLE_REAL_JOB_CROSS_QUEUE_EXACT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_DEPENDENT_FILL_REJECT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_THREE_QUEUE_EXACT_PASS') { throw 'missing exact test marker' }
 } finally { Pop-Location }
-@('source=4d823b8f98dc7c14ff585bcb573faf9b8a57be17', 'base=7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312', 'host=cfd5bbdc51a268f655a23c70beee4b5db482cf9b', 'list=897e8662b8d40752cba04d36d2bb2269778356fa', 'behind=cde102251f5dfe4501fd20b113ae1d09c34d7c3f', 'family=joinable-real-job-balanced-warmup-v6') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=e7e3350755b911b1d6a9fb68bda6dee3802960ca', 'base=7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312', 'host=f2a8bd3a41a86e42756b5267a66ededef5bb1a83', 'list=897e8662b8d40752cba04d36d2bb2269778356fa', 'behind=907bd7c999abfb123c6318c287a9cc12d8cad612', 'family=joinable-real-job-two-write-v7') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
