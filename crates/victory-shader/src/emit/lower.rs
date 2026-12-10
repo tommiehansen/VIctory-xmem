@@ -19990,11 +19990,13 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
-        let (culled, indices) = if let Some(n) = written.filter(|&n| n.is_power_of_two() && n <= 512) {
+        let indices = if let Some(n) = written.filter(|&n| n.is_power_of_two() && n <= 512) {
             let hi_bits = 0x1FF & !(n - 1);
             let bad_mask = self.s.m.i32(0x8000_0000 | hi_bits | (hi_bits << 10) | (hi_bits << 20));
             let bad = self.s.m.bin(c, Bin::And, x, bad_mask);
             let culled = self.s.m.cmp(c, pred::NE, bad, z);
+            // Zero the packed indices once before extracting the three corners.
+            let x = self.s.m.select(c, culled, z, x);
             let mask = self.s.m.i32(n - 1);
             let mut indices = [z; 3];
             for (k, slot) in indices.iter_mut().enumerate() {
@@ -20006,7 +20008,7 @@ impl<'a> Lower<'a> {
                 };
                 *slot = self.s.m.bin(c, Bin::And, i, mask);
             }
-            (culled, indices)
+            indices
         } else {
             let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
             let mask = self.s.m.i32(0x1FF);
@@ -20032,12 +20034,10 @@ impl<'a> Lower<'a> {
                 let past = self.s.m.cmp(c, pred::IUGE, max_i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);
             }
-            (culled, indices)
+            indices.map(|i| self.s.m.select(c, culled, z, i))
         };
         let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
-        }
+        args.extend(indices);
         let void = self.s.t.void;
         self.s
             .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
