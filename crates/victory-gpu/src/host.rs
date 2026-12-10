@@ -2164,6 +2164,56 @@ fn one_execute() -> bool {
 static EXECUTES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+#[cfg(feature = "diagnostics")]
+mod submit_grouping_stats {
+    use std::sync::{OnceLock, atomic::{AtomicU64, Ordering}};
+
+    pub(super) const CARD_UPLOAD: usize = 0;
+    pub(super) const SYNC: usize = 1;
+    pub(super) const LATE_SINGLE: usize = 2;
+    pub(super) const MERGED_EARLY: usize = 3;
+    pub(super) const MERGED_FALLBACK: usize = 4;
+    pub(super) const SPLIT_DISABLED: usize = 5;
+    pub(super) const SPLIT_INVALID: usize = 6;
+    pub(super) const SPLIT_JOINT_FAILED: usize = 7;
+
+    const NAMES: [&str; 8] = [
+        "card-upload", "sync", "late-single", "merged-early",
+        "merged-fallback", "split-disabled", "split-invalid", "split-joint-failed",
+    ];
+    // counts only: do not infer GPU idle or elapsed time from these values.
+    static COUNTS: [[AtomicU64; 4]; 8] =
+        [const { [const { AtomicU64::new(0) }; 4] }; 8];
+
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_GROUPING_STATS").is_some_and(|v| v == "1"))
+    }
+
+    pub(super) fn note(kind: usize, calls: usize, entries: usize, boundaries: usize) {
+        if enabled() {
+            for (counter, value) in COUNTS[kind].iter().zip([1, calls, entries, boundaries]) {
+                counter.fetch_add(value as u64, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn report() {
+        if !enabled() {
+            return;
+        }
+        for (name, counts) in NAMES.iter().zip(COUNTS.iter()) {
+            let [groups, calls, entries, boundaries] =
+                std::array::from_fn(|i| counts[i].swap(0, Ordering::Relaxed));
+            if groups != 0 {
+                tracing::info!(
+                    "submit-grouping: {name} groups={groups} calls={calls} list_entries={entries} boundaries={boundaries}"
+                );
+            }
+        }
+    }
+}
+
 /// Since the last frame-rate line, barriers of the host's own: full waits
 /// (`place::wait_for_all`, joints among them), transitions of the buffers
 /// alias copies go through (`crate::texture::alias`), transitions in
@@ -4407,6 +4457,8 @@ fn late_line(frames: f64) {
          prelude transitions {prelude:.1}",
         if one_execute() { "on" } else { "off" },
     );
+    #[cfg(feature = "diagnostics")]
+    submit_grouping_stats::report();
     let compute_joints = JOINTS_COMPUTE.swap(0, Ordering::Relaxed) as f64 / frames;
     let skipped_joints = JOINTS_SKIPPED.swap(0, Ordering::Relaxed) as f64 / frames;
     crate::waits::opt_line(frames, compute_joints, skipped_joints);
@@ -4952,6 +5004,8 @@ impl Host {
                 list.Close()?;
                 self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                 EXECUTES[0].fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                submit_grouping_stats::note(submit_grouping_stats::CARD_UPLOAD, 1, 1, 0);
                 Ok(())
             })()
         };
@@ -5542,6 +5596,8 @@ impl Host {
                     EXECUTES[0].fetch_add(1, Ordering::Relaxed);
                     EXECUTES[1].fetch_add(merged_joints as u64, Ordering::Relaxed);
                     self.queue.ExecuteCommandLists(&lists);
+                    #[cfg(feature = "diagnostics")]
+                    submit_grouping_stats::note(submit_grouping_stats::MERGED_EARLY, 1, lists.len(), merged_joints);
                 } else {
                     let cuts: Vec<usize> = parts
                         .iter()
@@ -5572,9 +5628,25 @@ impl Host {
                             EXECUTES[1].fetch_add(joints.len() as u64, Ordering::Relaxed);
                             let lists = joined(std::mem::take(&mut lists), &cuts, joints);
                             self.queue.ExecuteCommandLists(&lists);
+                            #[cfg(feature = "diagnostics")]
+                            submit_grouping_stats::note(submit_grouping_stats::MERGED_FALLBACK, 1, lists.len(), cuts.len());
                         }
                         None => {
                             EXECUTES[0].fetch_add(cuts.len() as u64 + 1, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                use submit_grouping_stats as stats;
+                                let kind = if cuts.is_empty() {
+                                    stats::LATE_SINGLE
+                                } else if !one_execute() {
+                                    stats::SPLIT_DISABLED
+                                } else if !ordered {
+                                    stats::SPLIT_INVALID
+                                } else {
+                                    stats::SPLIT_JOINT_FAILED
+                                };
+                                stats::note(kind, cuts.len() + 1, lists.len(), cuts.len());
+                            }
                             let mut from = 0;
                             for to in cuts.into_iter().chain([lists.len()]) {
                                 self.queue.ExecuteCommandLists(&lists[from..to]);
@@ -5645,6 +5717,8 @@ impl Host {
             image_fence::sending(*submitted);
             self.queue.ExecuteCommandLists(&lists);
             EXECUTES[0].fetch_add(1, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            submit_grouping_stats::note(submit_grouping_stats::SYNC, 1, lists.len(), 0);
             self.card_sent();
             let signalled = self.queue.Signal(&self.fence, *submitted);
             if signalled.is_ok() {
