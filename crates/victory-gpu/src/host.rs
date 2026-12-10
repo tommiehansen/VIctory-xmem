@@ -4100,7 +4100,7 @@ pub(crate) const JOINS: (usize, usize) = (24, 128);
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
     if next.iter().any(|l| {
         l.deferred()
             .copies
@@ -4108,6 +4108,36 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
             .any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))
     }) {
         return false;
+    }
+    // exact singleton hint keeps the general iterator path unchanged.
+    if ahead.size_hint() == (1, Some(1)) {
+        let list = ahead.next().unwrap();
+        let deferred = list.deferred();
+        if deferred.backs.is_empty() {
+            match deferred.writes.as_slice() {
+                [] => return true,
+                [(at, _, bytes)] => {
+                    let end = *at + *bytes;
+                    if end <= *at {
+                        return true;
+                    }
+                    return blocked_by(&[(*at, end)], next, false).is_none();
+                }
+                _ => {}
+            }
+        }
+        let ahead = [list];
+        let mut written: Vec<(usize, usize)> = Vec::new();
+        for list in ahead {
+            let deferred = list.deferred();
+            written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+            written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+                (at, at + rows.saturating_sub(1) * pitch + row)
+            }));
+        }
+        let mut joined = Vec::new();
+        join_ranges(&mut joined, written);
+        return blocked_by(&joined, next, false).is_none();
     }
     let ahead: Vec<&HostList> = ahead.collect();
     let mut written: Vec<(usize, usize)> = Vec::new();
