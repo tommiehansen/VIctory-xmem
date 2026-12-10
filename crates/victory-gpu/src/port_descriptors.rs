@@ -504,6 +504,52 @@ mod tests {
         32
     }
 
+
+    /// A safe, forced two-thread schedule of the separate MARKS atomics.
+    /// This demonstrates a possible stale snapshot, not an actual #983 repro.
+    #[test]
+    fn stale_marks_length_can_select_smaller_new_slot_map() {
+        const START: u64 = 0x2000_0000;
+        let old_slots: Vec<AtomicU8> = (0..1024).map(|_| AtomicU8::new(0)).collect();
+        let new_slots: Vec<AtomicU8> = (0..CHUNK).map(|_| AtomicU8::new(0)).collect();
+        let old_chunks: Vec<AtomicU8> = (0..8).map(|_| AtomicU8::new(0)).collect();
+        let new_chunks: Vec<AtomicU8> = (0..8).map(|_| AtomicU8::new(0)).collect();
+        let marks = Marks {
+            start: AtomicU64::new(START),
+            len: AtomicU64::new(1024 * 32),
+            slots: AtomicPtr::new(old_slots.as_ptr().cast_mut()),
+            chunks: AtomicPtr::new(old_chunks.as_ptr().cast_mut()),
+        };
+        let (loaded_tx, loaded_rx) = std::sync::mpsc::channel::<u64>();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel::<()>();
+        let new_slots_at = new_slots.as_ptr() as usize;
+        let new_slots_len = new_slots.len();
+        std::thread::scope(|scope| {
+            let writer_marks = &marks;
+            scope.spawn(move || {
+                // Writer reads the old generation's length and pauses.
+                let old_len = writer_marks.len.load(Acquire);
+                loaded_tx.send(old_len).unwrap();
+                resume_rx.recv().unwrap();
+                // This mirrors the subsequent relaxed reads in mark_range.
+                let start = writer_marks.start.load(Relaxed);
+                let slot = (START + 512 * 32 - start) as usize / 32;
+                assert_eq!(writer_marks.slots.load(Relaxed) as usize, new_slots_at);
+                assert!(slot < (old_len / 32) as usize);
+                assert!(slot >= new_slots_len, "old length indexes beyond new slot map");
+            });
+            assert_eq!(loaded_rx.recv().unwrap(), 1024 * 32);
+            // The heap owner retires the old map and publishes a smaller heap.
+            marks.len.store(0, Release);
+            marks.slots.store(new_slots.as_ptr().cast_mut(), Release);
+            marks.chunks.store(new_chunks.as_ptr().cast_mut(), Release);
+            marks.start.store(START, Release);
+            marks.len.store(32, Release);
+            resume_tx.send(()).unwrap();
+        });
+        // The real mark_range/mark raw pointers are deliberately never dereferenced.
+    }
+
     /// A copy marks the slots it wrote a byte of in the marked heap, and
     /// nothing outside it.
     #[test]
