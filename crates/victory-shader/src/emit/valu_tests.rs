@@ -3287,7 +3287,9 @@ fn uniform_m0_relative_read_exact_activation() {
             [idx, 0xffff_ffff, 0x8000_0000, 0x0102_0304],
         ]).collect();
         let mut checked = 0usize;
-        run_cases(&shader, &cases, |backend, _, inputs, result| {
+        let warp = crate::envs::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        let backend_name = if warp { "warp" } else { "hardware" };
+        run_cases_on(&shader, &cases, &[(backend_name, warp)], |backend, _, inputs, result| {
             let k = inputs[0];
             let expected = if k >= n { 0 }
                 else if k == 0 { inputs[1] }
@@ -3297,7 +3299,7 @@ fn uniform_m0_relative_read_exact_activation() {
             assert_eq!(result, expected, "{backend}: count={count} m0={k}");
             checked += 1;
         });
-        assert!(checked >= cases.len(), "no complete backend for count={count}");
-        println!("UNIFORM_M0_READ_EXACT count={count} cases={checked} per_backend={}", cases.len());
+        assert_eq!(checked, cases.len(), "incomplete backend for count={count}");
+        println!("UNIFORM_M0_READ_EXACT backend={backend_name} count={count} cases={checked}");
     }
 }
