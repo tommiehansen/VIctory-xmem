@@ -4109,28 +4109,28 @@ pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: 
     }) {
         return false;
     }
-    let mut written: Vec<(usize, usize)> = Vec::new();
-    if ahead.size_hint() == (1, Some(1)) {
-        let list = ahead.next().unwrap();
-        let deferred = list.deferred();
-        if deferred.backs.is_empty() {
-            match deferred.writes.as_slice() {
-                [] => return true,
-                [(at, _, bytes)] => {
-                    let end = *at + *bytes;
-                    if end <= *at {
-                        return true;
-                    }
-                    return blocked_by(&[(*at, end)], next, false).is_none();
+    let Some(first) = ahead.next() else {
+        return true;
+    };
+    let deferred = first.deferred();
+    if ahead.size_hint() == (0, Some(0)) && deferred.backs.is_empty() {
+        match deferred.writes.as_slice() {
+            [] => return true,
+            [(at, _, bytes)] => {
+                let end = *at + *bytes;
+                if end <= *at {
+                    return true;
                 }
-                _ => {}
+                return blocked_by(&[(*at, end)], next, false).is_none();
             }
+            _ => {}
         }
-        written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
-            (at, at + rows.saturating_sub(1) * pitch + row)
-        }));
     }
+    let mut written: Vec<(usize, usize)> = Vec::new();
+    written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+    written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+        (at, at + rows.saturating_sub(1) * pitch + row)
+    }));
     for list in ahead {
         let deferred = list.deferred();
         written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
