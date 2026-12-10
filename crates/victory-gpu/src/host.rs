@@ -1253,6 +1253,145 @@ pub(crate) fn run_joined(host: &Host, lists: Vec<Option<ID3D12CommandList>>, cut
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[ignore = "synthetic native D3D12 WAW timing and exact readback"]
+    fn transfer_multibuffer_waw_timed_readback() {
+        use super::*;
+        use windows::core::Interface;
+        const BYTES: usize = 4096;
+        const ROUNDS: usize = 32;
+        const SAMPLES: usize = 8;
+        const ALLOCATION: u64 = 64 * 1024 * 1024;
+        let host = super::host().expect("required D3D12 device");
+        let device = &host.device;
+        let mut exact = 0usize;
+        let mut samples = 0usize;
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
+            }).unwrap();
+            let frequency = queue.GetTimestampFrequency().unwrap();
+            assert!(frequency > 0);
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let mut done = 0u64;
+            let mut stamps: Option<ID3D12QueryHeap> = None;
+            device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
+            }, &mut stamps).unwrap();
+            let stamps = stamps.unwrap();
+            let stamp_back = host.read_back_buffer(16).unwrap();
+            for seed in [17u8, 131] {
+                for n in [1usize, 2, 3] {
+                    for overlap in [false, true] {
+                        let span = ROUNDS * BYTES;
+                        let source_size = (n + 1) * span;
+                        let (upload, ptr) = host.upload_buffer(source_size as u64).unwrap();
+                        let source = std::slice::from_raw_parts_mut(ptr, source_size);
+                        let heap = D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default()
+                        };
+                        let desc = D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: ALLOCATION,
+                            Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+                        };
+                        let buffers: Vec<ID3D12Resource> = (0..n).map(|_| {
+                            let mut resource = None;
+                            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut resource).unwrap();
+                            resource.unwrap()
+                        }).collect();
+                        let readback = host.read_back_buffer((n * span) as u64).unwrap();
+                        for block in 0..=SAMPLES {
+                            // New payload every submission prevents stale results passing replay.
+                            for (i, byte) in source.iter_mut().enumerate() {
+                                *byte = seed.wrapping_add((block as u8).wrapping_mul(31))
+                                    .wrapping_add(((i / BYTES) as u8).wrapping_mul(19))
+                                    .wrapping_add((i % BYTES) as u8);
+                            }
+                            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(
+                                D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                            let list: ID3D12GraphicsCommandList = device.CreateCommandList(
+                                0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                            let to_dest = || buffers.iter().map(|b| super::transition(b,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST))
+                                .collect::<Vec<_>>();
+                            let to_source = || buffers.iter().map(|b| super::transition(b,
+                                D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE))
+                                .collect::<Vec<_>>();
+                            if block != 0 { list.ResourceBarrier(&to_dest()); }
+                            list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                            for round in 0..ROUNDS {
+                                let offset = round * BYTES;
+                                let base = round * (n + 1) * BYTES;
+                                for (i, buffer) in buffers.iter().enumerate() {
+                                    list.CopyBufferRegion(buffer, offset as u64, &upload,
+                                        (base + i * BYTES) as u64, BYTES as u64);
+                                }
+                                if overlap {
+                                    list.CopyBufferRegion(&buffers[0], offset as u64, &upload,
+                                        (base + n * BYTES) as u64, (BYTES / 2) as u64);
+                                }
+                                list.ResourceBarrier(&to_source());
+                                if round + 1 != ROUNDS { list.ResourceBarrier(&to_dest()); }
+                            }
+                            list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                            list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2,
+                                &stamp_back, 0);
+                            for (i, buffer) in buffers.iter().enumerate() {
+                                list.CopyBufferRegion(&readback, (i * span) as u64, buffer, 0, span as u64);
+                            }
+                            list.Close().unwrap();
+                            let wall = std::time::Instant::now();
+                            queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                            done += 1;
+                            queue.Signal(&fence, done).unwrap();
+                            fence.SetEventOnCompletion(done, event).unwrap();
+                            assert_eq!(WaitForSingleObject(event, 30_000),
+                                windows::Win32::Foundation::WAIT_OBJECT_0);
+                            let wall_s = wall.elapsed().as_secs_f64();
+                            let mut p = std::ptr::null_mut();
+                            stamp_back.Map(0, None, Some(&mut p)).unwrap();
+                            let t = std::slice::from_raw_parts(p.cast::<u64>(), 2);
+                            let (start, end) = (t[0], t[1]);
+                            stamp_back.Unmap(0, None);
+                            assert!(end > start, "invalid GPU timestamps: {start}..{end}");
+                            let ticks = end - start;
+                            assert!(ticks as f64 / frequency as f64 <= wall_s * 1.05 + 0.001,
+                                "GPU interval exceeds synchronized wall bound");
+                            readback.Map(0, None, Some(&mut p)).unwrap();
+                            let bytes = std::slice::from_raw_parts(p.cast::<u8>(), n * span);
+                            for (i, byte) in bytes.iter().enumerate() {
+                                let buffer = i / span;
+                                let offset = i % span;
+                                let round = offset / BYTES;
+                                let j = offset % BYTES;
+                                let slot = if overlap && buffer == 0 && j < BYTES / 2 { n } else { buffer };
+                                let expected = source[(round * (n + 1) + slot) * BYTES + j];
+                                assert_eq!(*byte, expected,
+                                    "seed={seed} n={n} overlap={overlap} block={block} byte={i}");
+                            }
+                            readback.Unmap(0, None);
+                            if block != 0 {
+                                exact += n * span;
+                                samples += 1;
+                                println!("WAW_TIMED_SAMPLE seed={seed} n={n} overlap={overlap} block={block} start={start} end={end} ticks={ticks} frequency={frequency} exact_bytes={}",
+                                    n * span);
+                            }
+                        }
+                    }
+                }
+            }
+            windows::Win32::Foundation::CloseHandle(event).unwrap();
+        }
+        assert_eq!(samples, 96);
+        assert_eq!(exact, 25_165_824);
+        println!("WAW_TIMED_EXACT samples={samples} exact_bytes={exact} rounds={ROUNDS} allocation_bytes={ALLOCATION}");
+    }
+
     /// A joint stands before the list each cut names, and nothing moves.
     #[test]
     fn joints_go_before_the_lists_that_begin_parts() {
