@@ -4109,7 +4109,7 @@ pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: 
     }) {
         return false;
     }
-    // exact singleton hint keeps the general iterator path unchanged.
+    let mut written: Vec<(usize, usize)> = Vec::new();
     if ahead.size_hint() == (1, Some(1)) {
         let list = ahead.next().unwrap();
         let deferred = list.deferred();
@@ -4126,38 +4126,20 @@ pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: 
                 _ => {}
             }
         }
-        let ahead = [list];
-        let mut written: Vec<(usize, usize)> = Vec::new();
-        for list in ahead {
-            let deferred = list.deferred();
-            written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
-            written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
-                (at, at + rows.saturating_sub(1) * pitch + row)
-            }));
-        }
-        let mut joined = Vec::new();
-        join_ranges(&mut joined, written);
-        return blocked_by(&joined, next, false).is_none();
+        written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+            (at, at + rows.saturating_sub(1) * pitch + row)
+        }));
     }
-    let ahead: Vec<&HostList> = ahead.collect();
-    let mut written: Vec<(usize, usize)> = Vec::new();
-    for list in &ahead {
+    for list in ahead {
         let deferred = list.deferred();
-        written.extend(
-            deferred
-                .writes
-                .iter()
-                .map(|&(at, _, bytes)| (at, at + bytes)),
-        );
-        written.extend(
-            deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
-                (at, at + rows.saturating_sub(1) * pitch + row)
-            }),
-        );
+        written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+            (at, at + rows.saturating_sub(1) * pitch + row)
+        }));
     }
-    let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    join_ranges(&mut written, std::iter::empty::<(usize, usize)>());
+    blocked_by(&written, next, false).is_none()
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
