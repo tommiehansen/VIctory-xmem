@@ -1490,6 +1490,164 @@ void main(uint3 id : SV_DispatchThreadID) {
         println!("MIXED_WAW_EXACT {exact}");
     }
 
+    #[test]
+    #[ignore = "native direct-global and deferred WAR activation diagnostic"]
+    fn transfer_texture_overlap_deferred_war_readback() {
+        use super::*;
+        const SOURCE: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0)"
+Texture2D<uint> tex : register(t0);
+RWByteAddressBuffer dst : register(u0);
+[RootSignature(RS)]
+[numthreads(16, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    dst.Store(id.x * 4, tex.Load(int3(id.x, 0, 0)));
+}
+"#;
+        let host = super::host().expect("required D3D12 device");
+        let device = &host.device;
+        let code = super::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        let mut exact = 0usize;
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &code).unwrap();
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).unwrap();
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
+            }).unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            let mut done = 0u64;
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let make = |desc: &D3D12_RESOURCE_DESC, state| -> ID3D12Resource {
+                let mut resource = None;
+                device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut resource).unwrap();
+                resource.unwrap()
+            };
+            let cd = D3D12_RESOURCE_STATE_COPY_DEST;
+            let cs = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            for seed in [17u32, 131] {
+                for n in [1usize, 2, 4] {
+                    let tex_desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 16, Height: 1,
+                        DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R32_UINT,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN, Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ..Default::default()
+                    };
+                    let buf_desc = D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1,
+                        DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+                    };
+                    let tex = make(&tex_desc, cd);
+                    let buffers: Vec<_> = (0..2*n).map(|_| make(&buf_desc, cd)).collect();
+                    let out = host.uav_buffer(512).unwrap();
+                    let (upload, ptr) = host.upload_buffer(1024).unwrap();
+                    let words = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), 256);
+                    for (i, word) in words.iter_mut().enumerate() {
+                        *word = seed.wrapping_mul(65537).wrapping_add(i as u32 * 31337);
+                    }
+                    let readback = host.read_back_buffer(512 + (2*n*256) as u64).unwrap();
+                    let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0
+                    }).unwrap();
+                    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_UINT, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() }
+                        }
+                    };
+                    device.CreateShaderResourceView(&tex, Some(&view), views.GetCPUDescriptorHandleForHeapStart());
+                    let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                    let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&tex),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 }
+                    };
+                    let src = |offset: u64| D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&upload),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                                Offset: offset,
+                                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                    Format: DXGI_FORMAT_R32_UINT, Width: 16, Height: 1, Depth: 1, RowPitch: 256
+                                }
+                            }
+                        }
+                    };
+                    list.ResourceBarrier(&[super::transition(&out, D3D12_RESOURCE_STATE_COMMON, uav)]);
+                    list.SetDescriptorHeaps(&[Some(views.clone())]);
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pso);
+                    list.SetComputeRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+                    for phase in 0..2 {
+                        let slice = &buffers[phase*n..(phase+1)*n];
+                        let copy_buffers = || {
+                            for buffer in slice {
+                                list.CopyBufferRegion(buffer, 0, &upload, (phase*256) as u64, 256);
+                            }
+                            let barriers: Vec<_> = slice.iter().map(|b| super::transition(b, cd, cs)).collect();
+                            list.ResourceBarrier(&barriers);
+                        };
+                        if phase == 1 {
+                            list.ResourceBarrier(&[super::transition(&tex, srv, cd)]);
+                            // fuse the pending texture WAR into an unrelated buffer transfer barrier
+                            copy_buffers();
+                        } else {
+                            // two overlapping texture writes require the global WAW fallback
+                            list.CopyTextureRegion(&dst, 0, 0, 0, &src(512), None);
+                        }
+                        list.CopyTextureRegion(&dst, 0, 0, 0, &src((phase*512) as u64), None);
+                        list.ResourceBarrier(&[super::transition(&tex, cd, srv)]);
+                        if phase == 0 {
+                            copy_buffers();
+                        }
+                        list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress() + (phase*256) as u64);
+                        list.Dispatch(1, 1, 1);
+                    }
+                    list.ResourceBarrier(&[super::transition(&out, uav, cs)]);
+                    list.CopyBufferRegion(&readback, 0, &out, 0, 512);
+                    for (i, buffer) in buffers.iter().enumerate() {
+                        list.CopyBufferRegion(&readback, 512 + (i*256) as u64, buffer, 0, 256);
+                    }
+                    list.Close().unwrap();
+                    queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                    done += 1;
+                    queue.Signal(&fence, done).unwrap();
+                    fence.SetEventOnCompletion(done, event).unwrap();
+                    assert_eq!(WaitForSingleObject(event, 30_000), windows::Win32::Foundation::WAIT_OBJECT_0);
+                    let mut data = std::ptr::null_mut();
+                    readback.Map(0, None, Some(&mut data)).unwrap();
+                    let actual = std::slice::from_raw_parts(data.cast::<u32>(), 128 + 2*n*64);
+                    for phase in 0..2 {
+                        assert_eq!(&actual[phase*64..phase*64+16], &words[phase*128..phase*128+16], "texture seed={seed} n={n} phase={phase}");
+                        exact += 16;
+                        for b in 0..n {
+                            let at = 128 + (phase*n+b)*64;
+                            assert_eq!(&actual[at..at+64], &words[phase*64..phase*64+64], "buffer seed={seed} n={n} phase={phase}");
+                            exact += 64;
+                        }
+                    }
+                    readback.Unmap(0, None);
+                    println!("TEXTURE_WAR_CASE seed={seed} n={n}");
+                }
+            }
+            windows::Win32::Foundation::CloseHandle(event).unwrap();
+        }
+        assert_eq!(exact, 1984);
+        println!("TEXTURE_WAR_EXACT {exact}");
+    }
+
     /// A joint stands before the list each cut names, and nothing moves.
     #[test]
     fn joints_go_before_the_lists_that_begin_parts() {
