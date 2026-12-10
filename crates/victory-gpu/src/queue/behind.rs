@@ -1274,6 +1274,92 @@ mod tests {
 
     type Log = Arc<Mutex<Vec<String>>>;
 
+    /// The actual Job::Run to Job::Joined path, with real D3D12 deferred lists.
+    #[test]
+    fn joinable_real_jobs_merge_and_execute_cross_queue() {
+        let host = crate::host::host().expect("D3D12 host required");
+        let first = host.new_list().expect("first HostList");
+        let second = host.new_list().expect("second HostList");
+        let mut written = 0u64;
+        let input = [0x43u8; 32];
+        let mut filled = [0u8; 32];
+        first.defer_write(
+            (&mut written as *mut u64).cast(),
+            crate::queue::Written::Value(0x1f2e_3d4c_5b6a_7988),
+            8,
+        );
+        second.defer_fill(filled.as_mut_ptr(), input.as_ptr(), input.len());
+        first.close();
+        second.close();
+        let mut first_job = Job::Run(
+            1,
+            vec![crate::list::Detached::for_joinable_test(first)],
+            vec![0],
+        );
+        let second_job = Job::Run(
+            2,
+            vec![crate::list::Detached::for_joinable_test(second)],
+            vec![0],
+        );
+        assert!(matches!(<Job as Work>::take_along(&mut first_job, second_job), Ok(true)));
+        let Job::Joined(queue, lists, order, parts, signals, pending, merged) = first_job else {
+            panic!("real queue did not form Joined");
+        };
+        assert_eq!((queue, order.len(), parts.as_slice(), signals.len(), pending, merged),
+            (2, 2, &[1][..], 0, false, 1));
+        host.execute_parts(lists, order, &parts);
+        crate::host::settle_for_fence();
+        assert_eq!(written, 0x1f2e_3d4c_5b6a_7988);
+        assert_eq!(filled, input);
+        println!("JOINABLE_REAL_JOB_CROSS_QUEUE_EXACT_PASS");
+    }
+
+    /// A deferred Fill reading the first run's write must not be joined early.
+    #[test]
+    fn joinable_real_jobs_reject_dependent_fill() {
+        let host = crate::host::host().expect("D3D12 host required");
+        let first = host.new_list().expect("producer HostList");
+        let second = host.new_list().expect("consumer HostList");
+        let mut written = 0u64;
+        let mut filled = [0u8; 8];
+        first.defer_write(
+            (&mut written as *mut u64).cast(),
+            crate::queue::Written::Value(0x3141_5926_5358_9793),
+            8,
+        );
+        second.defer_fill(filled.as_mut_ptr(), (&written as *const u64).cast(), 8);
+        first.close();
+        second.close();
+        let mut first_job = Job::Run(
+            1,
+            vec![crate::list::Detached::for_joinable_test(first)],
+            vec![0],
+        );
+        let second_job = Job::Run(
+            1,
+            vec![crate::list::Detached::for_joinable_test(second)],
+            vec![0],
+        );
+        let second_job = match <Job as Work>::take_along(&mut first_job, second_job) {
+            Err(remaining) => remaining,
+            Ok(_) => panic!("dependent Fill was incorrectly joined"),
+        };
+        let Job::Run(_, lists, order) = first_job else {
+            panic!("first run changed after rejection");
+        };
+        host.execute_parts(lists, order, &[]);
+        crate::host::settle_for_fence();
+        let Job::Run(_, lists, order) = second_job else {
+            panic!("second run lost after rejection");
+        };
+        host.execute_parts(lists, order, &[]);
+        crate::host::settle_for_fence();
+        assert_eq!(written, 0x3141_5926_5358_9793);
+        assert_eq!(filled, written.to_ne_bytes());
+        println!("JOINABLE_REAL_JOB_DEPENDENT_FILL_REJECT_PASS");
+    }
+
+
     /// A job of a test: what it stands at, and what it does.
     enum T {
         /// Stands until the fence has the value.
