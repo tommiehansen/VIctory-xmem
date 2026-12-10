@@ -14678,6 +14678,20 @@ impl<'a> Lower<'a> {
                 if name == "v_movrels_b32" {
                     return int(self, value);
                 }
+                // Hoist EXEC into the index for a guarded, wide destination move.
+                // No encoded destination offset can equal the inactive sentinel.
+                let mut hoist_guard = name == "v_movreld_b32"
+                    && dreg.checked_add(3).is_some_and(|r| inst.write(Reg::V(r)).is_some());
+                #[cfg(test)]
+                { hoist_guard &= !M0_DEST_LEGACY_FOR_TEST.with(|v| v.get()); }
+                let guarded_index = if hoist_guard {
+                    guard.map(|g| {
+                        let inactive = self.s.m.i32(u32::MAX);
+                        self.s.m.select(c, g, m0, inactive)
+                    })
+                } else {
+                    None
+                };
                 for k in 0..=255u8.saturating_sub(dreg) {
                     let Some(_) = inst.write(Reg::V(dreg + k)) else {
                         break;
@@ -14687,9 +14701,13 @@ impl<'a> Lower<'a> {
                         None => self.s.m.i32(0),
                     };
                     let kk = self.s.m.i32(u32::from(k));
-                    let is = self.s.m.cmp(c, pred::EQ, m0, kk);
+                    let is = self.s.m.cmp(c, pred::EQ, guarded_index.unwrap_or(m0), kk);
                     let x = self.s.m.select(c, is, value, old);
-                    self.write_placed(inst, Reg::V(dreg + k), x, guard);
+                    if guarded_index.is_some() {
+                        self.s.m.tag(x, Tag::Guard);
+                    }
+                    self.write_placed(inst, Reg::V(dreg + k), x,
+                        if guarded_index.is_some() { None } else { guard });
                 }
                 Ok(())
             }
@@ -23668,4 +23686,21 @@ mod tests {
         };
         assert!(lower(&parts).is_ok());
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static M0_DEST_LEGACY_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn with_m0_dest_legacy_for_test<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            M0_DEST_LEGACY_FOR_TEST.with(|v| v.set(self.0));
+        }
+    }
+    let _restore = Restore(M0_DEST_LEGACY_FOR_TEST.with(|v| v.replace(legacy)));
+    f()
 }
