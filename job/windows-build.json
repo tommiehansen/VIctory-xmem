@@ -8,7 +8,7 @@
     "patches/vkd3d.patch": "4a3b04472cc9f11ea328421cfa2252450870d05d"
   },
   "inputs": {
-    "job/windows.ps1": "80c41b6c1627790625999ea9f68716a2a8b914d5"
+    "job/windows.ps1": "42f3082a13051bf0af84b300fbdabb0140167e2d"
   },
   "diagnostic_only": true,
   "expected_exact_bytes": 66060288,

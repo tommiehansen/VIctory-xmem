@@ -30,9 +30,9 @@ grep -q 'test result: ok. 1 passed; 0 failed' "$out/mixed.warp.log"
 "$out/diagnostic.exe" --exact host::tests::transfer_texture_overlap_deferred_war_timing --ignored --nocapture --test-threads=1 | tee "$out/texture-war.warp.log"
 grep -q 'TEXTURE_WAR_EXACT 1142784' "$out/texture-war.warp.log"
 grep -q 'test result: ok. 1 passed; 0 failed' "$out/texture-war.warp.log"
-test "$(grep -c '^GPU_S_TIMING shape=distinct ' "$out/diagnostic.warp.log")" = 108
-test "$(grep -c '^GPU_S_TIMING shape=mixed ' "$out/mixed.warp.log")" = 54
-test "$(grep -c '^GPU_S_TIMING shape=texture-war ' "$out/texture-war.warp.log")" = 54
+test "$(grep -c 'GPU_S_TIMING shape=distinct ' "$out/diagnostic.warp.log")" = 108
+test "$(grep -c 'GPU_S_TIMING shape=mixed ' "$out/mixed.warp.log")" = 54
+test "$(grep -c 'GPU_S_TIMING shape=texture-war ' "$out/texture-war.warp.log")" = 54
 rustc -Vv > "$out/toolchain.txt"
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
