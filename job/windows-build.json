@@ -1,18 +1,18 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "8a942efc6f2193762f8dc009bd3604f60781c6cf",
-  "candidate": "6a2e1f36a46825f9315cae8f8e83f79f6b2e52db",
-  "test_family": "transfer-waw-tracked-first-v2",
+  "baseline": "7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312",
+  "candidate": "708d04fafde033f7713283885edcfa141bebf469",
+  "test_family": "deferred-global-tracked-first-v3",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "7d64867f46e6d85377755f44b6974a1194aa6e81",
-    "patches/vkd3d.patch": "55dabd3b27f7d476a128cb4bb44b6b576a60d4c8"
+    "patches/vkd3d.patch": "4a3b04472cc9f11ea328421cfa2252450870d05d"
   },
   "inputs": {
-    "job/windows.ps1": "8edc00a811129d0f051d27df04438f23877bb6fd"
+    "job/windows.ps1": "f323c77b91c333038bf38ad7489a78f54899caf4"
   },
   "diagnostic_only": true,
   "expected_exact_bytes": 114688,
   "expected_mixed_exact_words": 1984,
   "expected_texture_war_exact_words": 1984,
-  "scope": "Exact D3D12 diagnostic with independent copies tracked before deferred texture WAR. WARP does not exercise Vulkan backend."
+  "scope": "Exact current-base tracked-first transfer D3D12 oracles; production candidate f878714 restores global deferred RAW/WAR and preserves singleton WAW. WARP verifies API outputs only, not Vulkan activation."
 }

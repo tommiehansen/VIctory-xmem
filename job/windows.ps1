@@ -5,7 +5,7 @@ out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export VICTORY_WARP=1 VICTORY_D3D12_WARP=1
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/transfer-waw-target}")"
-pin=6a2e1f36a46825f9315cae8f8e83f79f6b2e52db
+pin=708d04fafde033f7713283885edcfa141bebf469
 dir="$(cygpath -u "$RUNNER_TEMP")/transfer-waw"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
@@ -13,7 +13,7 @@ git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = 7d64867f46e6d85377755f44b6974a1194aa6e81
-test "$(git -C "$dir" hash-object patches/vkd3d.patch)" = 55dabd3b27f7d476a128cb4bb44b6b576a60d4c8
+test "$(git -C "$dir" hash-object patches/vkd3d.patch)" = 4a3b04472cc9f11ea328421cfa2252450870d05d
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/diagnostic.source"; sha256sum crates/victory-gpu/src/host.rs patches/vkd3d.patch > "$out/source.sha256")
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/diagnostic.build.json") || status=$?
