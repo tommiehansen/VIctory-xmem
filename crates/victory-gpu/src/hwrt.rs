@@ -11371,6 +11371,72 @@ mod tests {
     use victory_shader::emit::RayQueries;
 
     #[test]
+    #[ignore = "native decoded cache retained-list and fence-lifetime stress"]
+    fn decoded_cache_retained_list_fence_native_exact() {
+        let h = crate::host::host().expect("native D3D12 device");
+        const PAGE: usize = 64 << 10;
+        let mut cache: DecodedCache<Arc<DecodedIb>> = DecodedCache::new(4 * PAGE as u64);
+        let mut checked_bytes = 0usize;
+        for lap in 0..4u64 {
+            let list = h.new_list().expect("native command list");
+            let mut first: Option<ID3D12Resource> = None;
+            let first_key = (lap * 64 * PAGE as u64, 16, false);
+            for index in 0..64u64 {
+                let buffer = create_cpu_buffer(
+                    &h.device, D3D12_HEAP_TYPE_UPLOAD, PAGE as u64,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                ).expect("upload buffer");
+                unsafe {
+                    let mut ptr = std::ptr::null_mut();
+                    buffer.Map(0, None, Some(&mut ptr)).expect("upload map");
+                    assert!(!ptr.is_null());
+                    std::ptr::write_bytes(ptr.cast::<u8>(),
+                        (lap as u8).wrapping_mul(37).wrapping_add(index as u8), PAGE);
+                    buffer.Unmap(0, None);
+                }
+                let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+                if index == 0 {
+                    list.keep(&buffer);
+                    first = Some(buffer.clone());
+                }
+                let entry = Arc::new(DecodedIb { buffer, gpu_va, icount: 3, max_index: 2 });
+                let key = ((lap * 64 + index) * PAGE as u64, 16, false);
+                let epoch = cache.epoch();
+                drop(cache.insert(epoch, key, entry, PAGE as u64, lap * 64 + index));
+                assert!(cache.stats().bytes <= 4 * PAGE as u64);
+            }
+            assert!(cache.get(&first_key, lap * 64 + 64).is_none());
+            let readback = create_cpu_buffer(
+                &h.device, D3D12_HEAP_TYPE_READBACK, PAGE as u64,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            ).expect("readback buffer");
+            list.keep(&readback);
+            let command = list4(&list).expect("graphics command list");
+            unsafe {
+                command.CopyBufferRegion(&readback, 0,
+                    first.as_ref().expect("source upload"), 0, PAGE as u64);
+            }
+            drop(first);
+            list.close();
+            h.execute(&[&list]);
+            list.reset();
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).expect("readback map");
+                assert!(!ptr.is_null());
+                let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), PAGE);
+                let expected = (lap as u8).wrapping_mul(37);
+                assert!(bytes.iter().all(|&b| b == expected), "lap={lap}");
+                readback.Unmap(0, None);
+            }
+            checked_bytes += PAGE;
+            drop(cache.trim_to(0));
+            assert_eq!(cache.stats().bytes, 0);
+        }
+        println!("HWRT_DECODED_NATIVE_LIFETIME laps=4 copies=4 exact_bytes={checked_bytes} cache_cap=262144 cache_end=0");
+    }
+
+    #[test]
     #[ignore = "native DXR postbuild recording and readback benchmark"]
     fn wave_postbuild_singleton_native_paired() {
         let h = crate::host::host().expect("native D3D12 device");
