@@ -67,7 +67,7 @@ class InstallTests(unittest.TestCase):
     def test_apt_mesa_packages_match_setup(self) -> None:
         text = (REPO_ROOT / "setup.sh").read_text(encoding="utf-8")
         expected = next(line.split("Debian/Ubuntu:", 1)[1].strip().rstrip('"').split()
-                        for line in text.splitlines() if 'echo "  Debian/Ubuntu:' in line)
+                        for line in text.splitlines() if 'echo "  Debian/Ubuntu:   libdrm-dev ' in line)
         pkgs, unknown = packages_for("apt", [], ["xcb-randr", "xcb-dri3", "xcb-present", "xcb-sync", "xcb-xfixes"])
         self.assertEqual(unknown, [])
         self.assertEqual(set(pkgs), set(expected))
