@@ -136,6 +136,35 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by the rounds of the records), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+
+#[cfg(all(windows, test))]
+thread_local! {
+    static LOCK_PROBE: std::cell::Cell<[u64; 8]> = const { std::cell::Cell::new([0; 8]) };
+    static LOCK_PROBE_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static LOCK_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(windows, test))]
+fn lock_probe_enabled() -> bool { LOCK_PROBE_ENABLED.with(|v| v.get()) }
+#[cfg(all(windows, test))]
+fn lock_probe_start() -> Option<std::time::Instant> {
+    lock_probe_enabled().then(std::time::Instant::now)
+}
+
+#[cfg(all(windows, test))]
+fn lock_probe_add(index: usize, value: u64) {
+    LOCK_PROBE.with(|probe| {
+        let mut counters = probe.get();
+        counters[index] += value;
+        probe.set(counters);
+    });
+}
+
+#[cfg(all(windows, test))]
+fn lock_probe_take() -> [u64; 8] {
+    LOCK_PROBE.with(|probe| probe.replace([0; 8]))
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -146,7 +175,14 @@ fn mirror(handle: u64) {
     if marked {
         return;
     }
+    #[cfg(test)]
+    let registry_start = lock_probe_start();
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    if let Some(start) = registry_start {
+        lock_probe_add(0, 1);
+        lock_probe_add(1, start.elapsed().as_nanos() as u64);
+    }
     let Some(&(_, _, at)) = heaps
         .iter()
         .find(|&&(start, end, _)| (start..end).contains(&handle))
@@ -165,20 +201,43 @@ fn mirror(handle: u64) {
         }
         return;
     }
-    // The host is published only after pending replay; the registry guard keeps it alive.
-    if let Some(host) = heap.host.get() {
+    #[cfg(test)]
+    let use_fast = !LOCK_REFERENCE.with(|v| v.get());
+    #[cfg(not(test))]
+    let use_fast = true;
+    if use_fast && let Some(host) = heap.host.get() {
         if let Some(host) = host {
+            #[cfg(test)]
+            let host_start = lock_probe_start();
             host.mirror(index, handle, false);
+            #[cfg(test)]
+            if let Some(start) = host_start {
+                lock_probe_add(3, 1);
+                lock_probe_add(4, start.elapsed().as_nanos() as u64);
+            }
         }
         return;
     }
+    #[cfg(test)]
+    let pending_start = lock_probe_start();
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    if let Some(start) = pending_start {
+        lock_probe_add(2, start.elapsed().as_nanos() as u64);
+    }
     match heap.host.get() {
         None => pending.push(index),
         Some(host) => {
             drop(pending);
             if let Some(host) = host {
+                #[cfg(test)]
+                let host_start = lock_probe_start();
                 host.mirror(index, handle, false);
+                #[cfg(test)]
+                if let Some(start) = host_start {
+                    lock_probe_add(3, 1);
+                    lock_probe_add(4, start.elapsed().as_nanos() as u64);
+                }
             }
         }
     }
@@ -485,7 +544,14 @@ impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         {
+            #[cfg(test)]
+            let drop_start = lock_probe_start();
             let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            if let Some(start) = drop_start {
+                lock_probe_add(6, 1);
+                lock_probe_add(7, start.elapsed().as_nanos() as u64);
+            }
             heaps.retain(|&(_, _, h)| h != at);
         }
         crate::port_descriptors::let_go(self.start);
@@ -1890,6 +1956,203 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+
+    // Actual sampler heaps and mirror path; distinct slots belong to each writer.
+    // The test checks pending replay and published keys, not GPU sampling.
+    #[cfg(windows)]
+    #[test]
+    fn descriptor_lock_real_activation() {
+        use std::sync::Barrier;
+        use std::time::Instant;
+
+        const SLOTS: u32 = 128;
+        const PER_WRITER: u32 = 32;
+        const PASSES: u32 = 16;
+        struct Owned(This);
+        impl Drop for Owned {
+            fn drop(&mut self) { release(self.0); }
+        }
+        let make_heap = || {
+            let mut out = std::ptr::null();
+            assert_eq!(create(HeapDesc {
+                kind: SAMPLERS, count: SLOTS, flags: SHADER_VISIBLE, nodes: 0,
+            }, Placement { address: 0, size: 0 }, &mut out), S_OK);
+            assert!(!out.is_null());
+            Owned(out)
+        };
+        let sampler = |tag: u32| View::Sampler([
+            0, 1 + tag % 3, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0,
+            16.0f32.to_bits(),
+        ]);
+        let verify = |h: &Heap, index: u32, want: View| {
+            let handle = h.handle(index).expect("slot");
+            assert_eq!(view(handle), Some(want));
+            let [tag, lo, hi] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+            assert_eq!(tag, VIEW_TAG);
+            let host = h.host.get().expect("published host").as_ref().expect("host heap");
+            assert_eq!(host.lock_probe_key(index), (u64::from(hi) << 32) | u64::from(lo));
+        };
+        let run_cell = |heaps: usize, writers: usize, churn: bool, trial: usize, passes: u32, reference: bool, raw: bool| -> f64 {
+                        let owned: Vec<_> = (0..heaps).map(|_| make_heap()).collect();
+                        let addresses: Vec<_> = owned.iter().map(|h| h.0 as usize).collect();
+                        for &at in &addresses {
+                            let h = heap(at as This);
+                            for index in 0..SLOTS {
+                                record(h.handle(index).unwrap(), sampler(index));
+                            }
+                            assert!(h.host.get().is_none());
+                            assert_eq!(h.pending.lock().unwrap().len(), SLOTS as usize);
+                            h.host().expect("sampler host");
+                            assert!(h.pending.lock().unwrap().is_empty());
+                            for index in 0..SLOTS { verify(h, index, sampler(index)); }
+                        }
+                        let barrier = Barrier::new(writers + usize::from(churn) + 1);
+                        let (elapsed, sums, drops) = std::thread::scope(|scope| {
+                            let mut threads = Vec::new();
+                            for tid in 0..writers {
+                                let addresses = &addresses;
+                                let barrier = &barrier;
+                                threads.push(scope.spawn(move || {
+                                    LOCK_PROBE_ENABLED.with(|v| v.set(raw));
+                                    LOCK_REFERENCE.with(|v| v.set(reference));
+                                    lock_probe_take();
+                                    barrier.wait();
+                                    for pass in 0..passes {
+                                        for &at in addresses {
+                                            let h = heap(at as This);
+                                            for offset in 0..PER_WRITER {
+                                                let index = tid as u32 * PER_WRITER + offset;
+                                                record(h.handle(index).unwrap(), sampler(index + pass + 1));
+                                            }
+                                        }
+                                    }
+                                    lock_probe_take()
+                                }));
+                            }
+                            let churn_thread = churn.then(|| {
+                                let barrier = &barrier;
+                                scope.spawn(move || {
+                                    LOCK_PROBE_ENABLED.with(|v| v.set(raw));
+                                    LOCK_REFERENCE.with(|v| v.set(reference));
+                                    lock_probe_take();
+                                    barrier.wait();
+                                    for _ in 0..64 {
+                                        drop(make_heap());
+                                        std::thread::yield_now();
+                                    }
+                                    lock_probe_take()
+                                })
+                            });
+                            let start = Instant::now();
+                            barrier.wait();
+                            let mut sums = [0u64; 8];
+                            for thread in threads {
+                                let row = thread.join().expect("writer");
+                                for i in 0..8 { sums[i] += row[i]; }
+                            }
+                            let elapsed = start.elapsed().as_nanos();
+                            let drops = churn_thread.map(|t| t.join().expect("churn"))
+                                .unwrap_or([0; 8]);
+                            (elapsed, sums, drops)
+                        });
+                        let writes = (heaps * writers) as u64 * u64::from(PER_WRITER * passes);
+                        if raw {
+                            assert_eq!(sums[0], writes, "registry activation");
+                            assert_eq!(sums[3], writes, "host mirror activation");
+                            assert_eq!(drops[6], if churn { 64 } else { 0 });
+                        }
+                        for &at in &addresses {
+                            let h = heap(at as This);
+                            for index in 0..SLOTS {
+                                let tag = if index < writers as u32 * PER_WRITER {
+                                    index + passes
+                                } else { index };
+                                verify(h, index, sampler(tag));
+                            }
+                        }
+                        if raw { println!("DESCRIPTOR_LOCK_RAW heaps={heaps} writers={writers} churn={} trial={trial} writes={writes} elapsed_ns={elapsed} registry_wait_ns={} pending_wait_ns={} host_calls={} host_ns={} made_wait_ns={} drops={} drop_wait_ns={}",
+                            u8::from(churn), sums[1], sums[2], sums[3], sums[4], sums[5], drops[6], drops[7]);
+                        }
+
+                        drop(owned);
+                        elapsed as f64
+        };
+        let mut rows = 0;
+        for heaps in [1usize, 4] {
+            for writers in [1usize, 4] {
+                for churn in [false, true] {
+                    for trial in 0..2 {
+                        run_cell(heaps, writers, churn, trial, PASSES, false, true);
+                        rows += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 16);
+        println!("DESCRIPTOR_LOCK_REAL_EXACT_PASS rows=16");
+
+        // Publish a real heap concurrently with disjoint sequential slot updates.
+        for reference in [true, false] {
+            for _ in 0..8 {
+                let owned = make_heap();
+                let at = owned.0 as usize;
+                let h = heap(owned.0);
+                for index in 0..SLOTS { record(h.handle(index).unwrap(), sampler(index)); }
+                let barrier = Barrier::new(2);
+                std::thread::scope(|scope| {
+                    let barrier_ref = &barrier;
+                    let writer = scope.spawn(move || {
+                        LOCK_REFERENCE.with(|v| v.set(reference));
+                        barrier_ref.wait();
+                        let heap = heap(at as This);
+                        for pass in 0..PASSES {
+                            for index in 0..SLOTS {
+                                record(heap.handle(index).unwrap(), sampler(index + pass + 1));
+                            }
+                        }
+                    });
+                    barrier.wait();
+                    h.host().expect("sampler host");
+                    writer.join().expect("writer");
+                });
+                assert!(h.pending.lock().unwrap().is_empty());
+                for index in 0..SLOTS { verify(h, index, sampler(index + PASSES)); }
+            }
+        }
+        println!("DESCRIPTOR_PUBLICATION_RACE_PASS cases=16");
+        for heaps in [1usize, 4] {
+            for writers in [1usize, 4] {
+                for churn in [false, true] {
+                    for seed in [17usize, 73] {
+                        for warm in 0..4 {
+                            let reference = (warm + seed) % 2 == 0;
+                            run_cell(heaps,writers,churn,warm,PASSES*4,reference,false);
+                            run_cell(heaps,writers,churn,warm,PASSES*4,!reference,false);
+                        }
+                        let mut ab = Vec::new();
+                        let mut aa = Vec::new();
+                        for block in 0..32usize {
+                            let pair = block / 2;
+                            let is_ab = block % 2 == (pair / 2 + seed) % 2;
+                            let first_ref = (pair + (seed ^ (seed >> 3))) % 2 == 0;
+                            let first = run_cell(heaps,writers,churn,block,PASSES*4,!is_ab || first_ref,false);
+                            let second = run_cell(heaps,writers,churn,block,PASSES*4,!is_ab || !first_ref,false);
+                            println!("DESCRIPTOR_AB_RAW shape=h{heaps}w{writers}c{} seed={seed} block={block} kind={} first_ref={first_ref} first_ns={first:.0} second_ns={second:.0}",u8::from(churn),if is_ab {"AB"}else{"AA"});
+                            if is_ab {
+                                let (baseline,candidate)=if first_ref {(first,second)}else{(second,first)};
+                                ab.push(100.0*(candidate/baseline-1.0));
+                            } else { aa.push(100.0*(second/first-1.0)); }
+                        }
+                        ab.sort_by(f64::total_cmp);
+                        aa.sort_by(f64::total_cmp);
+                        println!("DESCRIPTOR_AB_SUMMARY shape=h{heaps}w{writers}c{} seed={seed} ab_median_pct={:.6} aa_median_pct={:.6}",u8::from(churn),(ab[7]+ab[8])/2.0,(aa[7]+aa[8])/2.0);
+                    }
+                }
+            }
+        }
+        println!("DESCRIPTOR_AB_COMPLETE cells=16 blocks=512");
     }
 
     #[test]

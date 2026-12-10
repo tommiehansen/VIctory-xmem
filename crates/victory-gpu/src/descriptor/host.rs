@@ -5195,6 +5195,10 @@ impl HostHeap {
         };
         let waited = crate::clock::Instant::now();
         let held = self.made.lock(index);
+        #[cfg(test)]
+        if super::lock_probe_enabled() {
+            super::lock_probe_add(5, waited.elapsed().as_nanos() as u64);
+        }
         crate::texture::action_memory::LOCK_WAIT_LONGEST_US[1].fetch_max(
             waited.elapsed().as_micros() as u64,
             std::sync::atomic::Ordering::Relaxed,
@@ -5384,6 +5388,11 @@ impl HostHeap {
             self.quick_is(index, key);
         }
         Some(view)
+    }
+
+    #[cfg(test)]
+    pub(super) fn lock_probe_key(&self, index: u32) -> u64 {
+        self.quick[index as usize].load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Slot `index` is made from record `key` and stays so (0: not). Under
