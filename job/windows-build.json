@@ -1,18 +1,23 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312",
-  "candidate": "93b74225203b751538cf16732958d87af167307f",
-  "test_family": "m0-paired-dynamic-exact-v2",
+  "candidate": "e3c1960d4af928bd4c25a47af29e7bb9d031d729",
+  "test_family": "m0-paired-timed-v1",
   "fixture_blobs": {
-    "crates/victory-shader/src/emit/valu_tests.rs": "107267459dc4a1dc3ae4b72a3aae7e7e41e83e54",
+    "crates/victory-shader/src/emit/valu_tests.rs": "a9195f556191d9a4a3561d4e4af7e069336b88ca",
     "crates/victory-shader/src/emit/lower.rs": "fb6516292f3624b32f8b58f8be9f1f42a8abaedd",
     "patches/vkd3d.patch": "55dabd3b27f7d476a128cb4bb44b6b576a60d4c8",
-    "patches/vkd3d.dxil-spirv.patch": "a7c9753167af577a984585e9850362fb28fbc2db"
+    "patches/vkd3d.dxil-spirv.patch": "a7c9753167af577a984585e9850362fb28fbc2db",
+    "crates/victory-shader/src/emit/host.rs": "73a91265e8aa97a62a526304dec2b5dc82ca1735"
   },
   "inputs": {
-    "job/windows.ps1": "e742be8df9a0a8ca79fc71531049dbcacf23db31"
+    "job/windows.ps1": "06cb1e7a4f56ad54fecc9a464f52b146c26aac7a"
   },
-  "diagnostic_only": true,
+  "diagnostic_only": false,
   "expected_cases": 344,
-  "scope": "Same-binary decoded original/balanced source read with dynamic values, 10 widths, two seeds and unsigned out-of-range controls. Exact correctness only. Both A and B require complete explicit WARP output; timing is not collected. Corrects test-only seed VGPR mapping after arm A failed at count=1/index=0; identical performance candidate."
+  "scope": "Retain original 344 WARP cases, additionally exact multi-group disjoint output WARP validation; same-binary native ABBA/BAAB actual GPU timestamps, all outputs checked; no WARP performance claim.",
+  "expected_timed_warp_samples": 128,
+  "expected_timed_warp_words": 65536,
+  "expected_native_samples": 1024,
+  "expected_native_words": 33554432
 }
