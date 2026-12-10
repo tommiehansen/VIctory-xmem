@@ -53,7 +53,7 @@ index 2fa163c..f3ac3c7 100644
 -            vk_barrier.dstAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
 +        VkBufferMemoryBarrier2 vk_buf_barrier;
 +        if (list->transfer_batch.tracked_copy_texture_count == 0 &&
-+            list->transfer_batch.tracked_copy_buffer_count > 0 &&
++            list->transfer_batch.tracked_copy_buffer_count == 1 &&
 +            list->transfer_batch.tracked_copy_buffers[0].vk_buffer != VK_NULL_HANDLE &&
 +            !(list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_RESOLVE_BIT))
 +        {
@@ -306,7 +306,7 @@ index 2fa163c..f3ac3c7 100644
  static void d3d12_command_list_barrier_batch_add_global_transition(
          struct d3d12_command_list *list,
          struct d3d12_command_list_barrier_batch *batch,
-@@ -13712,27 +13854,61 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
+@@ -13712,27 +13854,41 @@ static void d3d12_command_list_merge_copy_tracking(struct d3d12_command_list *li
      /* If we're going to do transfer barriers and we have
       * pending copies in flight which need to be synchronized,
       * we should just resolve that while we're at it. */
@@ -314,7 +314,7 @@ index 2fa163c..f3ac3c7 100644
 -            list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_WRITE_BIT,
 -            list->transfer_batch.vk_stages, VK_ACCESS_2_TRANSFER_WRITE_BIT);
 +    const bool buffer_only = list->transfer_batch.tracked_copy_texture_count == 0 &&
-+            list->transfer_batch.tracked_copy_buffer_count > 0 &&
++            list->transfer_batch.tracked_copy_buffer_count == 1 &&
 +            list->transfer_batch.tracked_copy_buffers[0].vk_buffer != VK_NULL_HANDLE &&
 +            !(list->transfer_batch.vk_stages & VK_PIPELINE_STAGE_2_RESOLVE_BIT);
 +    if (buffer_only)
@@ -336,48 +336,22 @@ index 2fa163c..f3ac3c7 100644
          if (list->transfer_batch.read_after_write_hazard_stages)
          {
              /* If we're doing a transfer barrier, fuse in any lingering COPY -> RESOURCE barrier. */
--            d3d12_command_list_barrier_batch_add_global_transition(list, batch,
--                   VK_PIPELINE_STAGE_2_COPY_BIT, 0,
--                   list->transfer_batch.read_after_write_hazard_stages, VK_ACCESS_2_SHADER_READ_BIT);
-+            if (buffer_only)
-+            {
-+                d3d12_command_list_barrier_batch_add_buffer_transition(list, batch,
-+                        list->transfer_batch.tracked_copy_buffers[0].vk_buffer,
-+                        VK_PIPELINE_STAGE_2_COPY_BIT, 0,
-+                        list->transfer_batch.read_after_write_hazard_stages, VK_ACCESS_2_SHADER_READ_BIT);
-+            }
-+            else
-+            {
-+                d3d12_command_list_barrier_batch_add_global_transition(list, batch,
-+                       VK_PIPELINE_STAGE_2_COPY_BIT, 0,
-+                       list->transfer_batch.read_after_write_hazard_stages, VK_ACCESS_2_SHADER_READ_BIT);
-+            }
+             d3d12_command_list_barrier_batch_add_global_transition(list, batch,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, 0,
+                    list->transfer_batch.read_after_write_hazard_stages, VK_ACCESS_2_SHADER_READ_BIT);
              list->transfer_batch.read_after_write_hazard_stages = 0;
          }
  
          if (list->transfer_batch.write_after_read_hazard_stages)
          {
              /* If we're doing a transfer barrier, fuse in any lingering RESOURCE -> COPY barrier. */
--            d3d12_command_list_barrier_batch_add_global_transition(list, batch,
--                    list->transfer_batch.write_after_read_hazard_stages, 0,
--                    VK_PIPELINE_STAGE_2_COPY_BIT, 0);
-+            if (buffer_only)
-+            {
-+                d3d12_command_list_barrier_batch_add_buffer_transition(list, batch,
-+                        list->transfer_batch.tracked_copy_buffers[0].vk_buffer,
-+                        list->transfer_batch.write_after_read_hazard_stages, 0,
-+                        VK_PIPELINE_STAGE_2_COPY_BIT, 0);
-+            }
-+            else
-+            {
-+                d3d12_command_list_barrier_batch_add_global_transition(list, batch,
-+                        list->transfer_batch.write_after_read_hazard_stages, 0,
-+                        VK_PIPELINE_STAGE_2_COPY_BIT, 0);
-+            }
+             d3d12_command_list_barrier_batch_add_global_transition(list, batch,
+                     list->transfer_batch.write_after_read_hazard_stages, 0,
+                     VK_PIPELINE_STAGE_2_COPY_BIT, 0);
              list->transfer_batch.shader_resource_execution_stages_are_idle |= list->transfer_batch.write_after_read_hazard_stages;
              list->transfer_batch.write_after_read_hazard_stages = 0;
          }
-@@ -14016,6 +14192,13 @@ static bool d3d12_command_list_check_resource_barrier_trivial_copy_resource(
+@@ -14016,6 +14172,13 @@ static bool d3d12_command_list_check_resource_barrier_trivial_copy_resource(
              return false;
          if (barrier->Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)
              return false;
@@ -391,7 +365,7 @@ index 2fa163c..f3ac3c7 100644
  
          if (barrier->Transition.StateBefore == D3D12_RESOURCE_STATE_COPY_DEST &&
              (barrier->Transition.StateAfter & states) == barrier->Transition.StateAfter)
-@@ -14239,7 +14422,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
+@@ -14239,7 +14402,8 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
                      if (transition->StateBefore == D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
                          d3d12_command_list_consume_clear_uav_barrier_batch(list, &batch, preserve_resource, NULL);
  
@@ -401,7 +375,7 @@ index 2fa163c..f3ac3c7 100644
                              transition_src_stage_mask, transition_src_access,
                              transition_dst_stage_mask, transition_dst_access);
                  }
-@@ -14283,15 +14467,32 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
+@@ -14283,15 +14447,32 @@ static void STDMETHODCALLTYPE d3d12_command_list_ResourceBarrier(d3d12_command_l
  
                  assert(state_mask);
  
@@ -443,7 +417,7 @@ index 2fa163c..f3ac3c7 100644
  
                  /* FIXME: Emit a normal image barrier if preserve resource is not NULL?
                   * Don't need to add more dstStages since it's already done by the commands above anyway. */
-@@ -22792,13 +22993,61 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
+@@ -22792,13 +22973,61 @@ static void d3d12_command_list_process_enhanced_barrier_global(struct d3d12_comm
  static void d3d12_command_list_process_enhanced_barrier_buffer(struct d3d12_command_list *list,
          struct d3d12_command_list_barrier_batch *batch, const D3D12_BUFFER_BARRIER *barrier)
  {
