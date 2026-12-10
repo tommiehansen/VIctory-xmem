@@ -16,6 +16,10 @@ use crate::{io, ir, resource, structure};
 /// s0 (textures, or with `buffers` structured buffers of dwords, at entries
 /// 0 and 1, a raw UAV at entry 2) and the table of samplers at s1.
 fn build(words: &[u32], buffers: bool) -> HostShader {
+    build_with_output(words, buffers, false)
+}
+
+fn build_with_output(words: &[u32], buffers: bool, separate_output: bool) -> HostShader {
     let table = |user_data: u8| RootParam {
         root: RootType::Table,
         table_offset_dwords: 0,
@@ -39,21 +43,32 @@ fn build(words: &[u32], buffers: bool) -> HostShader {
     } else {
         range(ResourceType::Srv, 0, 8, 0, 0)
     };
+    let mut layout = vec![table(0), table(1)];
+    let mut code = words.to_vec();
+    let output = if separate_output {
+        // s2 is a separate output table; s3 is its zero high word.
+        let at: Vec<_> = code.windows(2).enumerate()
+            .filter_map(|(i, v)| (v == [0xF408_0A02, 0xFA00_0040]).then_some(i)).collect();
+        assert_eq!(at.len(), 1);
+        code[at[0]] = 0xF408_0A01;
+        code[at[0] + 1] = 0xFA00_0000;
+        code.insert(0, 0xBE83_0380);
+        layout.push(table(2));
+        range(ResourceType::Uav, 0, 4, 0, 2)
+    } else {
+        range(ResourceType::Uav, 16, 4, 0, 0)
+    };
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
         vgprs: 32,
-        layout: vec![table(0), table(1)],
-        used: vec![
-            views,
-            range(ResourceType::Uav, 16, 4, 0, 0),
-            range(ResourceType::Sampler, 0, 4, 0, 1),
-        ],
+        layout,
+        used: vec![views, output, range(ResourceType::Sampler, 0, 4, 0, 1)],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: 2 << 1,
+            rsrc2: (if separate_output { 3 } else { 2 }) << 1,
             threads: [32, 1, 1],
         }),
-        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        code: code.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
@@ -450,4 +465,141 @@ fn immediate_sampler_chosen_by_control_flow() {
             }
         }
     }
+}
+
+
+/// Actual 32-lane descriptor semantics with independent input and output tables.
+/// WARP runs the ordinary heap control; physical RADV runs that control and the
+/// direct V#/T# ABI, including invalid locators and partial buffer views.
+fn direct_record_runtime(warp: bool, direct: bool) {
+    use super::shader::{
+        CARRY_PLACES_HERE, CARRY_RANGES_HERE, RECORDS_COPY_HERE, RECORDS_HERE,
+        RECORDS_RESERVED, RECORDS_TSHARP_HERE, RECORDS_VSHARP_HERE,
+        TSHARP_DELTA, TSHARP_NULL, TSHARP_TOTAL_SLOTS, VSHARP_BASE,
+        VSHARP_HEAP_BASE, VSHARP_NULL, VSHARP_UAV_BASE,
+    };
+    use crate::resource::tests::{
+        WATERFALL_JOINED_WAVE32, WATERFALL_JOINED_MIXED_WAVE32, WATERFALL_JOINED_BUFFER_WAVE32,
+    };
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(warp).expect("required SM 6.6 device");
+    let sampler = [D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxAnisotropy: 1,
+        MaxLOD: f32::MAX,
+        ..Default::default()
+    }];
+    let tex_a = [[1.0f32, 0.0, 0.0, 1.0]];
+    let tex_b = [[2.0f32, 0.0, 0.0, 1.0]];
+    let data_a: Vec<u32> = (0..32).map(|i| 100 + i).collect();
+    let data_b: Vec<u32> = (0..32).map(|i| 200 + i).collect();
+    RECORDS_HERE.set(Some(if direct { (1 << 21) - 1 - RECORDS_RESERVED } else { 0 }));
+    CARRY_PLACES_HERE.set(Some(1));
+    CARRY_RANGES_HERE.set(Some(true));
+    RECORDS_COPY_HERE.set(Some(direct));
+    RECORDS_VSHARP_HERE.set(Some(direct));
+    RECORDS_TSHARP_HERE.set(Some(direct));
+    let mut cells = 0usize;
+    for (name, words, buffers) in [
+        ("joined", WATERFALL_JOINED_WAVE32, false),
+        ("mixed", WATERFALL_JOINED_MIXED_WAVE32, false),
+        ("buffer", WATERFALL_JOINED_BUFFER_WAVE32, true),
+    ] {
+        let shader = build_with_output(words, buffers, true);
+        let (root, pso) = host.compute_pipeline(&shader).expect("compute pipeline");
+        let cases: &[&str] = if direct {
+            &["live", "null_a", "null_b", "below", "above", "partial"]
+        } else {
+            &["live", "null_a", "null_b", "partial"]
+        };
+        for &case in cases {
+            if case == "partial" && !buffers { continue; }
+            let input = if !direct { 0 } else {
+                match case {
+                    "below" => VSHARP_BASE - 2,
+                    "above" => VSHARP_NULL + 1,
+                    _ => VSHARP_HEAP_BASE,
+                }
+            };
+            let output = if direct { VSHARP_UAV_BASE } else { 2 };
+            let stride = if direct { Stride::Raw } else { Stride::Structured(4) };
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                assert_eq!(u.root, RootType::Table);
+                ud[u.index as usize] = match u.slot {
+                    0 => input * 32,
+                    1 => 0,
+                    2 => output * 32,
+                    slot => panic!("unexpected root table {slot}"),
+                };
+            }
+            let invalid = matches!(case, "below" | "above");
+            // Invalid locators carry poison entries when possible, while the
+            // actual null slot is bound explicitly. The output is independent.
+            let a = if buffers {
+                if case == "null_a" { View::NullRaw }
+                else { View::Buffer { data: if case == "partial" { &data_a[..8] } else { &data_a }, stride } }
+            } else if case == "null_a" { View::NullTexture }
+            else { View::Texture(1, 1, &tex_a) };
+            let b = if buffers {
+                if case == "null_b" { View::NullRaw }
+                else { View::Buffer { data: if case == "partial" { &data_b[..20] } else { &data_b }, stride } }
+            } else if case == "null_b" { View::NullTexture }
+            else { View::Texture(1, 1, &tex_b) };
+            let mut views = vec![a, b, View::RawUav(32)];
+            let delta = if direct && !buffers { TSHARP_DELTA } else { 0 };
+            let mut slots = vec![input + delta, input + delta + 1, output];
+            if direct {
+                // Both null guard slots are in the declared heap; no sparse
+                // allocation or zero-size descriptor heap shortcuts.
+                let null = if buffers { VSHARP_NULL } else { TSHARP_NULL };
+                slots.push(null);
+                views.push(if buffers { View::NullRaw } else { View::NullTexture });
+            }
+            let dispatch = Dispatch { roots: vec![(0, Root::Constants(ud))], views: &views, samplers: &sampler, groups: [1, 1, 1] };
+            let got = if direct {
+                host.dispatch_indexed(&root, &pso, &dispatch, &slots, TSHARP_TOTAL_SLOTS)
+            } else {
+                host.dispatch(&root, &pso, &dispatch)
+            }.unwrap_or_else(|e| panic!("{name}/{case} direct={direct}: {e}"));
+            assert_eq!(got.len(), 1);
+            let expected: Vec<u32> = (0..32).map(|lane| {
+                let choose_b = match name {
+                    "mixed" if lane < 16 => lane & 1 != 0,
+                    "mixed" => lane >= 24,
+                    _ => lane >= 16,
+                };
+                if buffers && lane >= 24 { return 0; }
+                if invalid || (!choose_b && case == "null_a") || (choose_b && case == "null_b") { return 0; }
+                if buffers {
+                    if case == "partial" && lane >= if choose_b { 20 } else { 8 } { return 0; }
+                    if choose_b { data_b[lane] } else { data_a[lane] }
+                } else if choose_b { 2.0f32.to_bits() } else { 1.0f32.to_bits() }
+            }).collect();
+            assert_eq!(got[0], expected, "{name}/{case} direct={direct}");
+            println!("DIRECT_RECORD_RUNTIME_CELL {name}/{case} direct={direct} warp={warp} lanes=32 exact=true");
+            cells += 1;
+        }
+    }
+    RECORDS_TSHARP_HERE.set(None); RECORDS_VSHARP_HERE.set(None);
+    RECORDS_COPY_HERE.set(None); CARRY_RANGES_HERE.set(None);
+    CARRY_PLACES_HERE.set(None); RECORDS_HERE.set(None);
+    assert_eq!(cells, if direct { 16 } else { 10 });
+    println!("DIRECT_RECORD_RUNTIME_COMPLETE direct={direct} warp={warp} cells={cells} lanes={}", cells * 32);
+}
+
+#[test]
+#[ignore = "explicit required WARP control for the direct descriptor fixture"]
+fn direct_record_runtime_warp_control() {
+    direct_record_runtime(true, false);
+}
+
+#[test]
+#[ignore = "requires physical patched RADV 32-byte descriptor heap ABI"]
+fn direct_record_runtime_physical() {
+    direct_record_runtime(false, false);
+    direct_record_runtime(false, true);
 }

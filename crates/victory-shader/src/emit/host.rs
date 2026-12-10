@@ -1202,6 +1202,8 @@ pub enum View<'a> {
     Buffer { data: &'a [u32], stride: Stride },
     /// A null 2D texture SRV (RGBA32F): no resource, its sizes 0 (D3D12 null descriptor).
     NullTexture,
+    /// A null raw buffer SRV for direct-record ABI tests.
+    NullRaw,
 }
 
 /// How [`View::Buffer`] is viewed.
@@ -1236,6 +1238,39 @@ impl Host {
         root: &ID3D12RootSignature,
         pso: &ID3D12PipelineState,
         d: &Dispatch,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_impl(root, pso, d, None, d.views.len())
+    }
+
+    /// Test-only sparse descriptor binding; preserves the production slot indices.
+    pub(crate) fn dispatch_indexed(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        slots: &[u32],
+        heap_slots: u32,
+    ) -> Result<Vec<Vec<u32>>, String> {
+        if slots.len() != d.views.len()
+            || slots.iter().any(|&s| s >= heap_slots)
+            || slots.iter().copied().collect::<std::collections::BTreeSet<_>>().len() != slots.len()
+        {
+            return Err("invalid sparse descriptor slots".into());
+        }
+        let step = unsafe { self.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        if step != 32 {
+            return Err(format!("direct-record ABI needs 32-byte descriptors, got {step}"));
+        }
+        self.dispatch_impl(root, pso, d, Some(slots), heap_slots as usize)
+    }
+
+    fn dispatch_impl(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        slots: Option<&[u32]>,
+        heap_slots: usize,
     ) -> Result<Vec<Vec<u32>>, String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
@@ -1349,7 +1384,7 @@ impl Host {
                 b.Unmap(0, None);
                 Ok(b)
             };
-            let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, d.views.len())?;
+            let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, heap_slots)?;
             let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, d.samplers.len())?;
             let view_size = dev
                 .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
@@ -1361,8 +1396,23 @@ impl Host {
             let mut uavs = Vec::new();
             for (i, v) in d.views.iter().enumerate() {
                 let mut at = views.GetCPUDescriptorHandleForHeapStart();
-                at.ptr += i * view_size;
+                at.ptr += slots.map_or(i, |s| s[i] as usize) * view_size;
                 match *v {
+                    View::NullRaw => {
+                        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT_R32_TYPELESS,
+                            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Buffer: D3D12_BUFFER_SRV {
+                                    NumElements: 0,
+                                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        dev.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at);
+                    }
                     View::NullTexture => {
                         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                             Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
