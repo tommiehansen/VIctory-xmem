@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "652f83c75d1e0aff7b4cfbce47e85fdaf8bbd62c",
+  "candidate": "ec2d85c491fc75a570f2188d74eebb10f5e656f7",
+  "test_family": "984-fullscreen-monitor-windows",
+  "fixture_blobs": {
+    "crates/victory-hle/src/modules/lifecycle.rs": "9e167e858a61cd302d76606ae5ec28e263552c33"
+  },
+  "scope": "native Windows monitor geometry test and application cargo check; no title execution"
+}
