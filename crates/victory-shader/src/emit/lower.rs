@@ -14660,7 +14660,46 @@ impl<'a> Lower<'a> {
                     return Err("an M0-relative move");
                 };
                 let indexed_src = name != "v_movreld_b32";
-                let value = if indexed_src {
+                let value = if indexed_src && name == "v_movrels_b32" {
+                    let mut values = Vec::new();
+                    for k in 0..=255u8.saturating_sub(sreg) {
+                        let Some(x) = inst.read(Reg::V(sreg + k)) else {
+                            break;
+                        };
+                        values.push(self.i32_of(x)?);
+                    }
+                    let zero = self.s.m.i32(0);
+                    if values.len() < 8 {
+                        let mut r = zero;
+                        for (k, x) in values.into_iter().enumerate() {
+                            let kk = self.s.m.i32(k as u32);
+                            let is = self.s.m.cmp(c, pred::EQ, m0, kk);
+                            r = self.s.m.select(c, is, x, r);
+                        }
+                        r
+                    } else {
+                        // share the index bit at each level, reducing select dependency depth
+                        let count = self.s.m.i32(values.len() as u32);
+                        let inside = self.s.m.cmp(c, pred::IULT, m0, count);
+                        let mut bit = 1u32;
+                        while values.len() > 1 {
+                            let mask = self.s.m.i32(bit);
+                            let masked = self.s.m.bin(c, Bin::And, m0, mask);
+                            let low = self.s.m.cmp(c, pred::EQ, masked, zero);
+                            let mut next = Vec::with_capacity(values.len().div_ceil(2));
+                            for pair in values.chunks(2) {
+                                next.push(if pair.len() == 2 {
+                                    self.s.m.select(c, low, pair[0], pair[1])
+                                } else {
+                                    pair[0]
+                                });
+                            }
+                            values = next;
+                            bit <<= 1;
+                        }
+                        self.s.m.select(c, inside, values[0], zero)
+                    }
+                } else if indexed_src {
                     let mut r = self.s.m.i32(0);
                     for k in 0..=255u8.saturating_sub(sreg) {
                         let Some(x) = inst.read(Reg::V(sreg + k)) else {
