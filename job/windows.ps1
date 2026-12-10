@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = 'fa245817fd86eb65274e79085ad7c4af4db0da05'
-$root = Join-Path $env:RUNNER_TEMP 'joinable-v10-timing'
+$source_sha = '895398089106916df7e9de8e8ab2653ceb5cf067'
+$root = Join-Path $env:RUNNER_TEMP 'readback-epoch-activation'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -13,9 +13,8 @@ if ($LASTEXITCODE -ne 0) { throw 'source fetch failed' }
 git -C $root checkout --detach FETCH_HEAD
 if ($LASTEXITCODE -ne 0 -or (git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source SHA mismatch' }
 $check = @{
-  'crates/victory-gpu/src/host.rs' = '09e6e3a56fd23ca2d7b57b451d44bc9b9893bade'
-  'crates/victory-gpu/src/list.rs' = '897e8662b8d40752cba04d36d2bb2269778356fa'
-  'crates/victory-gpu/src/queue/behind.rs' = '625f40b1915ea55f8d124ff8912be1dcc78e7404'
+  'crates/victory-gpu/src/host.rs' = 'ad52629b52b837228ec1ba131a376e93a3d1a499'
+  'crates/victory-gpu/src/list.rs' = 'eb313c9be176b75d39a8fdae687d65e90a95d1f6'
 }
 foreach ($item in $check.GetEnumerator()) {
   if ((git -C $root hash-object $item.Key).Trim() -ne $item.Value) { throw ('source blob mismatch: ' + $item.Key) }
@@ -34,12 +33,11 @@ try {
   }
   if ($exes.Count -ne 1 -or -not (Test-Path $exes[0])) { throw 'expected one verified victory-gpu test executable' }
   Copy-Item $exes[0] (Join-Path $payload 'victory-gpu.exe')
-  & (Join-Path $payload 'victory-gpu.exe') joinable_real_jobs --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath (Join-Path $payload 'windows-exact.log')
+  & (Join-Path $payload 'victory-gpu.exe') readback_epoch_real_activation --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath (Join-Path $payload 'windows-exact.log')
   if ($LASTEXITCODE -ne 0) { throw 'hosted Windows/WARP exact source check failed' }
   $results = Get-Content (Join-Path $payload 'windows-exact.log') -Raw
-  if ($results -notmatch 'test result: ok\. 5 passed; 0 failed') { throw 'expected five real job tests' }
-  if ($results -notmatch 'JOINABLE_REAL_JOB_TWO_WRITES_HAZARD_EXACT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_AB_COMPLETE' -or $results -notmatch 'JOINABLE_REAL_JOB_CROSS_QUEUE_EXACT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_DEPENDENT_FILL_REJECT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_THREE_QUEUE_EXACT_PASS') { throw 'missing exact test marker' }
-  if ($results -notmatch 'JOINABLE_V9_BOUNDARY_PASS cases=17') { throw 'missing V9 boundary checks' }
-  if ($results -notmatch 'JOINABLE_V10_BOUNDARY_PASS cases=4') { throw 'missing V10 boundary checks' }
+  if ($results -notmatch 'test result: ok\. 1 passed; 0 failed') { throw 'expected one real readback test' }
+  if ($results -notmatch 'READBACK_EPOCH_REAL_EXACT_PASS rows=72 regions=984 bytes=64487424') { throw 'missing full exact readback marker' }
+  if ([regex]::Matches($results, 'READBACK_EPOCH_RAW mode=').Count -ne 72) { throw 'expected 72 raw readback rows' }
 } finally { Pop-Location }
-@('source=fa245817fd86eb65274e79085ad7c4af4db0da05', 'base=6d35379e9622b490ffcd1ff6b77da212c4554aa5', 'host=09e6e3a56fd23ca2d7b57b451d44bc9b9893bade', 'list=897e8662b8d40752cba04d36d2bb2269778356fa', 'behind=625f40b1915ea55f8d124ff8912be1dcc78e7404', 'family=joinable-real-job-balanced-v10') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=895398089106916df7e9de8e8ab2653ceb5cf067', 'base=6d35379e9622b490ffcd1ff6b77da212c4554aa5', 'host=ad52629b52b837228ec1ba131a376e93a3d1a499', 'list=eb313c9be176b75d39a8fdae687d65e90a95d1f6', 'family=readback-real-epochs-v1') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
