@@ -3261,11 +3261,11 @@ fn rdna_nan_guard_color16_and_color32_match_integer_path() {
 #[test]
 fn uniform_m0_relative_read_exact_activation() {
     // Exercise the real decoded v_movrels_b32 source range, not a proxy shader.
-    for count in [1u16, 8, 32, 64, 128, 255] {
+    for count in [1u16, 8, 32, 64, 128, 252] {
         let mut body = vec![s_mov_b32(124, 0)]; // m0 = root constant s0
         let literal = |k: u16| 0x9e37_79b9u32.wrapping_mul(u32::from(k) + 1);
         for k in 0..count {
-            let reg = (k + 1) as u8;
+            let reg = (k + 4) as u8;
             let root = if k == 0 { Some(1) }
                 else if k == count / 2 { Some(2) }
                 else if k == count - 1 { Some(3) }
@@ -3276,8 +3276,8 @@ fn uniform_m0_relative_read_exact_activation() {
                 body.extend([vop1(0x001, reg, 255), literal(k)]);
             }
         }
-        body.push(vop1(0x043, 0, vgpr(1))); // v0 = v[1 + m0]
-        let shader = build_cs_with_vgprs(&body, 1, 0, count + 1);
+        body.push(vop1(0x043, 0, vgpr(4))); // v0 = v[4 + m0]
+        let shader = build_cs_with_vgprs(&body, 1, 0, count + 4);
         let n = u32::from(count);
         let mut indices = vec![0, 1, n / 2, n / 2 + 1, n - 1, n, n + 1, 0x8000_0000, u32::MAX];
         indices.sort_unstable();
