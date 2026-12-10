@@ -1,0 +1,1 @@
+Native FidelityFX module tests and diagnostics compile; exact source revision.
