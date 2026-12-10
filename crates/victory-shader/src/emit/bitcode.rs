@@ -1272,10 +1272,10 @@ fn signed(v: i64) -> u64 {
 /// The bitstream: little-endian 32-bit words filled from bit 0.
 #[derive(Default)]
 struct Writer {
-    words: Vec<u32>,
+    bytes: Vec<u8>,
     cur: u64,
     bits: u32,
-    /// Per open block: abbreviation width, index of its length word.
+    /// Per open block: abbreviation width, byte offset of its first payload word.
     stack: Vec<(u32, usize)>,
 }
 
@@ -1289,7 +1289,7 @@ impl Writer {
         self.cur |= v << self.bits;
         self.bits += width;
         while self.bits >= 32 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur >>= 32;
             self.bits -= 32;
         }
@@ -1306,7 +1306,7 @@ impl Writer {
 
     fn align(&mut self) {
         if self.bits > 0 {
-            self.words.push(self.cur as u32);
+            self.bytes.extend_from_slice(&(self.cur as u32).to_le_bytes());
             self.cur = 0;
             self.bits = 0;
         }
@@ -1323,15 +1323,16 @@ impl Writer {
         self.vbr(id, 8);
         self.vbr(u64::from(width), 4);
         self.align();
-        self.words.push(0);
-        self.stack.push((width, self.words.len()));
+        self.bytes.extend_from_slice(&[0; 4]);
+        self.stack.push((width, self.bytes.len()));
     }
 
     fn exit(&mut self) {
         self.emit(0, self.width()); // END_BLOCK
         self.align();
         let (_, start) = self.stack.pop().expect("open block");
-        self.words[start - 1] = (self.words.len() - start) as u32;
+        let words = ((self.bytes.len() - start) / 4) as u32;
+        self.bytes[start - 4..start].copy_from_slice(&words.to_le_bytes());
     }
 
     /// An unabbreviated record.
@@ -1346,7 +1347,7 @@ impl Writer {
 
     fn finish(mut self) -> Vec<u8> {
         self.align();
-        self.words.iter().flat_map(|w| w.to_le_bytes()).collect()
+        self.bytes
     }
 }
 
@@ -1865,6 +1866,27 @@ mod tests {
 
     /// The written bytes are pinned to what the writer produced before the
     /// worklist and the reused record buffers.
+    #[test]
+    fn direct_byte_writer_nested_lengths_and_alignment() {
+        let mut writer = Writer::default();
+        writer.enter(8, 3);
+        writer.record(3, &[0, 1, 7, 31, 255, 0xffff]);
+        writer.enter(5, 2);
+        writer.record(2, &[2, 4, 8, 16]);
+        let inner = writer.stack.last().expect("inner block").1;
+        writer.exit();
+        let inner_words = u32::from_le_bytes(writer.bytes[inner - 4..inner].try_into().unwrap());
+        assert_eq!(inner_words as usize, (writer.bytes.len() - inner) / 4);
+        let outer = writer.stack.last().expect("outer block").1;
+        writer.exit();
+        let outer_words = u32::from_le_bytes(writer.bytes[outer - 4..outer].try_into().unwrap());
+        assert_eq!(outer_words as usize, (writer.bytes.len() - outer) / 4);
+        assert!(writer.stack.is_empty());
+        assert_eq!(writer.bytes.len() % 4, 0);
+        let expected = writer.bytes.clone();
+        assert_eq!(writer.finish(), expected);
+    }
+
     #[test]
     fn written_bytes_unchanged() {
         for ((regs, stages, read), len, hash) in [
