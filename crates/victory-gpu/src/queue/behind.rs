@@ -1473,6 +1473,11 @@ mod tests {
         };
         for shape in 0..4 {
             for seed in [17usize, 73] {
+                // warm both implementations before measuring this shape.
+                for _ in 0..4 {
+                    std::hint::black_box(run_arm(true, shape));
+                    std::hint::black_box(run_arm(false, shape));
+                }
                 let mut ab = Vec::new();
                 let mut aa = Vec::new();
                 for block in 0..16 {
@@ -1480,6 +1485,10 @@ mod tests {
                     let first_ref = (block / 2 + (seed ^ (seed >> 3))) % 2 == 0;
                     let first = run_arm(!is_ab || first_ref, shape);
                     let second = run_arm(!is_ab || !first_ref, shape);
+                    println!(
+                        "JOINABLE_V6_RAW shape={shape} seed={seed} block={block} kind={} first_ref={} first_ns={first:.6} second_ns={second:.6}",
+                        if is_ab { "AB" } else { "AA" }, first_ref,
+                    );
                     if is_ab {
                         let (baseline_ns, candidate_ns) = if first_ref { (first, second) } else { (second, first) };
                         ab.push(100.0 * (candidate_ns / baseline_ns - 1.0));
