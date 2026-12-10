@@ -2382,6 +2382,24 @@ struct TwinUse {
     late: bool,
 }
 
+// Only a complete single-mip array depth view; no stencil, MSAA or uncertain view.
+fn full_depth_view(d: &D3D12_RESOURCE_DESC, v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> bool {
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Width != 0 && d.Height != 0
+        && d.DepthOrArraySize != 0 && d.MipLevels == 1 && d.SampleDesc.Count == 1
+        && v.Flags == D3D12_DSV_FLAG_NONE
+        && matches!((d.Format.0, v.Format.0), (53, 55) | (39, 40) | (55, 55) | (40, 40))
+        && match v.ViewDimension {
+            D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
+                // SAFETY: the dimension selects this union member.
+                let a = unsafe { v.Anonymous.Texture2DArray };
+                a.MipSlice == 0 && a.FirstArraySlice == 0
+                    && a.ArraySize == u32::from(d.DepthOrArraySize)
+            }
+            _ => false,
+        }
+}
+
 /// The pass that draws the twin of a depth plane into the plane: one
 /// triangle over each mip of each slice, its pixel shader writing the
 /// twin's texel as the depth, with the depth test "always" and no stencil
@@ -6387,6 +6405,30 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
+        self.twin_use_inner::<false>(resource, colour, write, None)
+    }
+
+    /// The caller records a full clear immediately after this use. Only
+    /// admit a one-plane, single-mip depth texture and exact full live DSV.
+    pub(crate) fn twin_clear(
+        &self,
+        resource: crate::object::This,
+        texture: &ID3D12Resource,
+        view: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+        flags: u32,
+        depth: f32,
+        count: u32,
+    ) -> bool {
+        self.twin_use_inner::<true>(resource, false, true, Some((texture, view, flags, depth, count)))
+    }
+
+    fn twin_use_inner<const CLEAR: bool>(
+        &self,
+        resource: crate::object::This,
+        colour: bool,
+        write: bool,
+        overwrite: Option<(&ID3D12Resource, Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>, u32, f32, u32)>,
+    ) -> bool {
         const UNORDERED_ACCESS: u32 = 0x8;
         // Asked for every texture a draw reads: most have no twin.
         let Some(twin) = crate::resource::twin(resource) else {
@@ -6407,11 +6449,31 @@ impl HostList {
                 writing: false,
                 late: false,
             });
+        // A clear of an already-current depth side needs neither admission
+        // nor another copy. Preserve earlier readers and pending writes.
+        if CLEAR && u.behind[0] == Some(false) {
+            if u.behind[1] != Some(true) {
+                u.behind[1] = Some(true);
+                self.changed_something();
+            }
+            return true;
+        }
         let was = (u.needs, u.behind, u.writing);
+        // Preserve the already-current path without evaluating clear
+        // admission. Only a stale or unknown side can avoid a copy.
+        let overwrites = || CLEAR && overwrite.is_some_and(|(texture, view, flags, z, count)| {
+            flags == 1 && count == 0 && (0.0..=1.0).contains(&z)
+                && view.is_some_and(|view| texture.as_raw() == depth.texture.as_raw()
+                    && twin.plane.is_none() && twin.through.is_none()
+                    && full_depth_view(&unsafe { texture.GetDesc() }, view))
+        });
         let copy = match u.behind[side] {
-            Some(behind) => behind,
+            Some(false) => false,
+            Some(true) => !overwrites(),
             None => {
-                u.needs[side] = true;
+                if !overwrites() {
+                    u.needs[side] = true;
+                }
                 false
             }
         };
