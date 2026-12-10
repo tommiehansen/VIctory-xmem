@@ -975,7 +975,7 @@ impl Module {
                         let rb = self.u32_range(b, facts, d, visiting);
                         let top = ra.1 | rb.1;
                         // XOR cannot set a bit above either operand's highest possible bit.
-                        (0, u32::MAX >> top.leading_zeros())
+                        (0, u32::MAX.checked_shr(top.leading_zeros()).unwrap_or(0))
                     }
                     Bin::LShr => {
                         let ra = self.u32_range(a, facts, d, visiting);
@@ -3507,6 +3507,22 @@ mod tests {
     /// Per-lane dominating-branch `facts.upper` must not leak through a cross-lane
     /// `WaveReadLaneFirst` computed before the branch, while global bounds on its
     /// operand (such as `threadIdInGroup < 128`) still hold across every lane.
+    #[test]
+    fn u32_range_xor_zero_upper_bound() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let high = m.i32(0x80000000);
+        let zero_xor = m.bin(b, Bin::Xor, zero, zero);
+        let one_xor = m.bin(b, Bin::Xor, zero, one);
+        let high_xor = m.bin(b, Bin::Xor, high, zero);
+        let facts = Facts::default();
+        assert_eq!(m.u32_range(zero_xor, &facts, 16, &mut Vec::new()), (0, 0));
+        assert_eq!(m.u32_range(one_xor, &facts, 16, &mut Vec::new()), (0, 1));
+        assert_eq!(m.u32_range(high_xor, &facts, 16, &mut Vec::new()), (0, u32::MAX));
+    }
+
     #[test]
     fn u32_range_xor_bounded_masks_and_clamps() {
         let mut m = Module::default();
