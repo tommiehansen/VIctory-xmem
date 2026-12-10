@@ -1414,6 +1414,52 @@ mod tests {
         println!("JOINABLE_REAL_JOB_THREE_QUEUE_EXACT_PASS");
     }
 
+    /// two unordered writes must still block a dependent host fill.
+    #[test]
+    fn joinable_real_jobs_two_writes_hazard_exact() {
+        let host = crate::host::host().expect("D3D12 host required");
+        let first = host.new_list().expect("producer HostList");
+        let second = host.new_list().expect("consumer HostList");
+        let mut words = [0u64; 2];
+        let mut output = [0u8; 8];
+        first.defer_write(
+            (&mut words[1] as *mut u64).cast(),
+            crate::queue::Written::Value(0x1020_3040_5060_7080),
+            8,
+        );
+        first.defer_write(
+            (&mut words[0] as *mut u64).cast(),
+            crate::queue::Written::Value(0x3141_5926_5358_9793),
+            8,
+        );
+        second.defer_fill(output.as_mut_ptr(), (&words[0] as *const u64).cast(), 8);
+        first.close();
+        second.close();
+        let mut first_job = Job::Run(
+            1, vec![crate::list::Detached::for_joinable_test(first)], vec![0],
+        );
+        let second_job = Job::Run(
+            2, vec![crate::list::Detached::for_joinable_test(second)], vec![0],
+        );
+        let second_job = match <Job as Work>::take_along(&mut first_job, second_job) {
+            Err(remaining) => remaining,
+            Ok(_) => panic!("dependent read of second deferred write incorrectly joined"),
+        };
+        let Job::Run(_, lists, order) = first_job else {
+            panic!("first run changed after rejection");
+        };
+        host.execute_parts(lists, order, &[]);
+        crate::host::settle_for_fence();
+        let Job::Run(_, lists, order) = second_job else {
+            panic!("second run lost after rejection");
+        };
+        host.execute_parts(lists, order, &[]);
+        crate::host::settle_for_fence();
+        assert_eq!(words, [0x3141_5926_5358_9793, 0x1020_3040_5060_7080]);
+        assert_eq!(output, words[0].to_ne_bytes());
+        println!("JOINABLE_REAL_JOB_TWO_WRITES_HAZARD_EXACT_PASS");
+    }
+
     /// Full Job::take_along A/B on genuine deferred D3D12 host lists.
     #[test]
     fn joinable_real_jobs_ab_benchmark() {
