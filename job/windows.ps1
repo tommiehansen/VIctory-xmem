@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = 'd10cb6c9ebc88c04555ead80c0970e33d0c825f6'
-$root = Join-Path $env:RUNNER_TEMP 'descriptor-lock-activation'
+$source_sha = '6dc8178055e97773aaa2d81fe2bd9d387f205858'
+$root = Join-Path $env:RUNNER_TEMP 'descriptor-published-host-ab'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -13,8 +13,8 @@ if ($LASTEXITCODE -ne 0) { throw 'source fetch failed' }
 git -C $root checkout --detach FETCH_HEAD
 if ($LASTEXITCODE -ne 0 -or (git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source SHA mismatch' }
 $check = @{
-  'crates/victory-gpu/src/descriptor.rs' = '956d3a08c72f674b2d5b592c19e75c2f67cd4828'
-  'crates/victory-gpu/src/descriptor/host.rs' = '77a815fb0a6dc99037a9eec382d4ebd4e2e735c4'
+  'crates/victory-gpu/src/descriptor.rs' = 'bfeab72c0c3f150096ad468423e0fa12e6003ce3'
+  'crates/victory-gpu/src/descriptor/host.rs' = 'c662cefbd1498b73e11d55bf0c6162707d92f9a3'
 }
 foreach ($item in $check.GetEnumerator()) {
   if ((git -C $root hash-object $item.Key).Trim() -ne $item.Value) { throw ('source blob mismatch: ' + $item.Key) }
@@ -39,5 +39,9 @@ try {
   if ($results -notmatch 'test result: ok\. 1 passed; 0 failed') { throw 'expected one real descriptor test' }
   if ($results -notmatch 'DESCRIPTOR_LOCK_REAL_EXACT_PASS rows=16') { throw 'missing exact descriptor marker' }
   if ([regex]::Matches($results, 'DESCRIPTOR_LOCK_RAW heaps=').Count -ne 16) { throw 'expected 16 raw descriptor rows' }
+  if ($results -notmatch 'DESCRIPTOR_PUBLICATION_RACE_PASS cases=16') { throw 'missing concurrent publication check' }
+  if ([regex]::Matches($results, 'DESCRIPTOR_AB_RAW shape=').Count -ne 512) { throw 'expected 512 balanced A/B and A/A blocks' }
+  if ([regex]::Matches($results, 'DESCRIPTOR_AB_SUMMARY shape=').Count -ne 16) { throw 'expected 16 timing summaries' }
+  if ($results -notmatch 'DESCRIPTOR_AB_COMPLETE cells=16 blocks=512') { throw 'incomplete timing fixture' }
 } finally { Pop-Location }
-@('source=d10cb6c9ebc88c04555ead80c0970e33d0c825f6', 'base=6d35379e9622b490ffcd1ff6b77da212c4554aa5', 'descriptor=956d3a08c72f674b2d5b592c19e75c2f67cd4828', 'host=77a815fb0a6dc99037a9eec382d4ebd4e2e735c4', 'family=descriptor-real-mirror-activation-v1') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=6dc8178055e97773aaa2d81fe2bd9d387f205858', 'base=fd3fb8f369c5a43ed9776654340a38454c40a28b', 'descriptor=bfeab72c0c3f150096ad468423e0fa12e6003ce3', 'host=c662cefbd1498b73e11d55bf0c6162707d92f9a3', 'family=descriptor-published-host-ab-v1') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
