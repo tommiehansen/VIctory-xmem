@@ -356,4 +356,45 @@ mod tests {
         assert_eq!(c.stats().bytes, 64);
         assert_eq!(c.get(&(0x3000, 3, false), 50), Some(&4));
     }
+    #[test]
+    fn repeated_unmap_pressure_releases_after_retained_lifetime() {
+        let mut cache = DecodedCache::new(1024);
+        let mut retained = Vec::new();
+        let mut weak = Vec::new();
+
+        for lap in 0..32u64 {
+            for index in 0..32u64 {
+                let address = (lap * 32 + index) * 4096;
+                let key = (address, 32, false);
+                let value = Arc::new(vec![(lap ^ index) as u8; 32]);
+                let now = lap * 32 + index + 1;
+                let dropped = cache.insert(cache.epoch(), key, value.clone(), 64, now);
+                assert!(dropped.len() <= 1);
+                drop(dropped);
+
+                if index % 4 == 0 {
+                    weak.push(Arc::downgrade(&value));
+                    retained.push(value);
+                }
+                assert!(cache.stats().bytes <= 1024);
+                assert_eq!(cache.get(&key, now).map(|v| v[0]), Some((lap ^ index) as u8));
+            }
+
+            let start = lap * 32 * 4096;
+            let dropped = cache.forget_ranges(&[(start, start + 32 * 4096)]);
+            assert_eq!(dropped.len(), 16);
+            drop(dropped);
+            assert_eq!(cache.stats().entries, 0);
+            assert_eq!(cache.stats().bytes, 0);
+            assert!(!cache.has_any_in_ranges(&[(start, start + 32 * 4096)]));
+        }
+
+        assert_eq!(retained.len(), 256);
+        assert!(weak.iter().all(|v| v.upgrade().is_some()));
+        assert!(retained.iter().all(|v| Arc::strong_count(v) == 1));
+        drop(cache);
+        drop(retained);
+        assert!(weak.iter().all(|v| v.upgrade().is_none()));
+    }
+
 }
