@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "1b53edf3e4c7906957f4abab28c585fc621f8d43",
+  "candidate": "037bdce4bd2016af65f0a06afaa19e4573fe13ce",
+  "test_family": "hle-missing-wsa-connect-by-list",
+  "fixture_blobs": {
+    "crates/victory-hle/src/modules/net.rs": "f66463ab8ec1518be62dda7afadd45429e87595b"
+  },
+  "scope": "native Windows HLE network unit tests and cargo check; loopback only"
+}
