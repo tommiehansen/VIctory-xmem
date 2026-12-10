@@ -824,6 +824,72 @@ mod tests {
         }
     }
 
+    // Exercise the default thin recording and actual title queue, not a direct HostList.
+    #[cfg(windows)]
+    #[test]
+    fn thin_title_queue_copies_retire_before_signal() {
+        let _host = crate::host::host().expect("host required for thin queue test");
+        let null = std::ptr::null();
+        let iid = &object::IUNKNOWN;
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = null;
+        let mut fence = null;
+        assert_eq!(create(null, &desc, iid, &mut q), S_OK);
+        assert_eq!(crate::fence::create(null, 0, 0, iid, &mut fence), S_OK);
+        let mut fence_value = 0u64;
+        for seed in [0x5eed_1234u32, 0x8765_4321] {
+            for grouped in [false, true] {
+                let buffers: Vec<This> = (0..6).map(|_| crate::resource::test_buffer(256)).collect();
+                let mapped: Vec<*mut u8> = buffers.iter().map(|&b| {
+                    let (p, size) = crate::resource::buffer_bytes(b).expect("buffer bytes");
+                    assert!(!p.is_null() && size >= 4);
+                    p
+                }).collect();
+                let initial = [seed, 0, seed ^ 1, 0, seed ^ 2, 0];
+                for (&p, value) in mapped.iter().zip(initial) {
+                    // SAFETY: fresh live buffers; no outstanding submissions.
+                    unsafe { p.cast::<u32>().write_unaligned(value); }
+                }
+                let mut lists = Vec::new();
+                let mut allocators = Vec::new();
+                for i in 0..3 {
+                    let mut allocator = null;
+                    let mut list = null;
+                    assert_eq!(crate::list::create_allocator(null, 0, iid, &mut allocator), S_OK);
+                    assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, iid, &mut list), S_OK);
+                    assert!(crate::list::host_list(list).is_none(), "must use default thin list");
+                    let copy = slot::<extern "system" fn(This, This, u64, This, u64, u64)>(list, 0x78);
+                    copy(list, buffers[2*i+1], 0, buffers[2*i], 0, 4);
+                    assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
+                    lists.push(list);
+                    allocators.push(allocator);
+                }
+                if grouped {
+                    execute(q, lists.len() as u32, lists.as_ptr());
+                } else {
+                    for list in &lists {
+                        execute(q, 1, list);
+                    }
+                }
+                fence_value += 1;
+                assert_eq!(signal(q, fence, fence_value), S_OK);
+                before_sync();
+                crate::host::settle_for_fence();
+                assert_eq!(crate::fence::completed(fence), fence_value);
+                for (&p, expected) in mapped.iter().zip([seed, seed, seed ^ 1, seed ^ 1, seed ^ 2, seed ^ 2]) {
+                    // SAFETY: the queue signal and retirement completed.
+                    assert_eq!(unsafe { p.cast::<u32>().read_unaligned() }, expected);
+                }
+                for obj in lists.into_iter().chain(allocators).chain(buffers) {
+                    assert_eq!(slot::<extern "system" fn(This) -> u32>(obj, 0x10)(obj), 0);
+                }
+            }
+        }
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence), 0);
+        assert_eq!(slot::<extern "system" fn(This) -> u32>(q, 0x10)(q), 0);
+        println!("THIN_TITLE_QUEUE_EXACT: two seeds, four cases, twelve lists, all copy outputs and fences exact");
+    }
+
     #[test]
     fn queue_signals_complete_at_once() {
         let null = std::ptr::null();
