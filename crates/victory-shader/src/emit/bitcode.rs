@@ -9,6 +9,8 @@ use std::collections::HashMap;
 
 pub mod census;
 pub(crate) mod opt;
+#[cfg(test)]
+pub(super) use opt::with_xor_legacy_for_test;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

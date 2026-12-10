@@ -105,7 +105,18 @@ pub(super) fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    build_cs_with_vgprs(body, threads, lds_bytes, 8)
+}
+
+fn build_cs_with_vgprs(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16) -> HostShader {
+    build_cs_with_output(body, threads, lds_bytes, vgprs, false)
+}
+
+fn build_cs_with_output(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16, group_output: bool) -> HostShader {
     let mut words = Vec::new();
+    if group_output {
+        words.push(s_mov_b32(6, 5)); // preserve group id before descriptor setup
+    }
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
     words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -115,14 +126,20 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
         words.push(vop1(0x001, i + 1, sgpr(i))); // v_mov_b32
     }
     words.extend_from_slice(body);
-    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    if group_output {
+        // v1 is result; v2 is disjoint byte offset (offen).
+        words.extend([0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 1 << 8 | 2]);
+    } else {
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    }
     words.push(S_ENDPGM);
 
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
-        vgprs: 8,
+        vgprs,
         layout: vec![
             RootParam {
                 root: RootType::Constants,
@@ -152,7 +169,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
             slot: 1,
         }],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: (5 << 1) | ((lds_bytes / 512) << 15), // 5 user SGPRs: s0..s4
+            rsrc2: (5 << 1) | (u32::from(group_output) << 7) | ((lds_bytes / 512) << 15),
             threads: [threads, 1, 1],
         }),
         code,
@@ -3251,4 +3268,97 @@ fn rdna_nan_guard_color16_and_color32_match_integer_path() {
         let b = draw_pixel(&ps32_rdna, c);
         assert_eq!(a, b, "Color32 mismatch for {c:#010x?}: int={a:#010x?}, rdna={b:#010x?}");
     }
+}
+
+#[test]
+#[ignore = "physical paired qualification"]
+fn bounded_xor_decoded_paired() {
+    // Primary: redundant post-XOR mask/min on bounded operands.
+    // Controls: necessary narrow mask/min, high-bit and full-range operands.
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let warp = crate::envs::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+    let host = Host::new(warp).expect("required compute device");
+    let groups = if warp { 16u32 } else { 8192u32 };
+    let blocks = if warp { 1usize } else { 8usize };
+    let mut samples = 0usize;
+    let mut exact_words = 0usize;
+    for shape in ["mask", "min", "narrow-mask", "narrow-min", "high-bit", "full-range"] {
+        let mut body = vec![
+            vop1(0x001, 3, sgpr(1)),
+            vop2(0x25, 3, vgpr(0), 3),
+        ];
+        if shape != "full-range" {
+            body.push(vop2(0x1b, 3, 159, 3)); // bound dynamic value to 31
+        }
+        let xor_k = if shape == "high-bit" { 0x8000_0000 } else { 7 };
+        body.extend([vop2(0x1d, 3, 255, 3), xor_k]);
+        let limit = if shape.starts_with("narrow") { 15 } else { 31 };
+        body.push(vop2(if shape.ends_with("min") { 0x13 } else { 0x1b }, 1, 128 + limit, 3));
+        body.extend([
+            vop1(0x001, 2, sgpr(6)),
+            vop2(0x1a, 2, 128 + 5, 2),
+            vop2(0x25, 2, vgpr(0), 2),
+            vop2(0x25, 1, vgpr(2), 1),
+            vop2(0x25, 1, 129, 1),
+            vop2(0x1a, 2, 128 + 2, 2),
+        ]);
+        let shaders = [true, false].map(|legacy| super::bitcode::with_xor_legacy_for_test(legacy, ||
+            build_cs_with_output(&body, 32, 0, 8, true)));
+        let changed = shaders[0].dxil != shaders[1].dxil;
+        if matches!(shape, "mask" | "min") {
+            assert!(changed, "missing decoded XOR activation: {shape}");
+        }
+        println!("XOR_ACTIVATION shape={shape} changed={changed}");
+        let pipelines = shaders.each_ref().map(|shader| host.compute_pipeline(shader).unwrap_or_else(|e| panic!("XOR PSO {shape}: {e}")));
+        for (seed, value) in [(17u32, 0x1234_5678u32), (131, 0xffff_ffff)] {
+            for block in 0..=blocks {
+                let input = value.wrapping_add(block as u32 * 17);
+                let inputs = [0, input, 0, 0];
+                let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                let mut occurrences = [0usize; 2];
+                for arm in order {
+                    occurrences[arm] += 1;
+                    let shader = &shaders[arm];
+                    let (root, pso) = &pipelines[arm];
+                    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {
+                        ud[u.index as usize] = match (u.root, u.slot) {
+                            (RootType::Constants, 0) => inputs[u.dword as usize],
+                            (RootType::Table, 1) => 0,
+                            other => panic!("unexpected user data {other:?}"),
+                        };
+                    }
+                    let d = Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(groups * 32)],
+                        samplers: &[],
+                        groups: [groups, 1, 1],
+                    };
+                    let (out, stamps) = if warp {
+                        (host.dispatch(root, pso, &d).expect("WARP dispatch"), [0; 3])
+                    } else { host.dispatch_timed(root, pso, &d).expect("native dispatch") };
+                    assert_eq!(out.len(), 1);
+                    assert_eq!(out[0].len(), (groups * 32) as usize);
+                    for (i, &got) in out[0].iter().enumerate() {
+                        let lane = (i as u32) % 32;
+                        let mut x = input.wrapping_add(lane);
+                        if shape != "full-range" { x &= 31; }
+                        x ^= xor_k;
+                        let x = if shape.ends_with("min") { x.min(u32::from(limit)) } else { x & u32::from(limit) };
+                        let want = x.wrapping_add(i as u32).wrapping_add(1);
+                        assert_eq!(got, want, "shape={shape} seed={seed} block={block} arm={arm} i={i}");
+                    }
+                    if block != 0 {
+                        samples += 1;
+                        exact_words += out[0].len();
+                        let [start,end,frequency] = stamps;
+                        println!("XOR_TIMED_SAMPLE warp={warp} shape={shape} seed={seed} block={block} arm={arm} occurrence={} start={start} end={end} frequency={frequency} exact_words={}", occurrences[arm], out[0].len());
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(samples, 6 * 2 * blocks * 4);
+    assert_eq!(exact_words, samples * groups as usize * 32);
+    println!("XOR_TIMED_EXACT warp={warp} samples={samples} exact_words={exact_words} groups={groups}");
 }

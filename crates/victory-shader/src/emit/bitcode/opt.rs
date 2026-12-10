@@ -970,6 +970,18 @@ impl Module {
                         };
                         (ra.0.max(rb.0), mask_hi.min(ra.1.saturating_add(rb.1)))
                     }
+                    Bin::Xor => {
+                        #[cfg(test)]
+                        if XOR_LEGACY_FOR_TEST.with(|v| v.get()) {
+                            visiting.pop();
+                            return clamp_fact((0, u32::MAX));
+                        }
+                        let ra = self.u32_range(a, facts, d, visiting);
+                        let rb = self.u32_range(b, facts, d, visiting);
+                        let top = ra.1 | rb.1;
+                        // XOR cannot set a bit above either operand's highest possible bit.
+                        (0, u32::MAX.checked_shr(top.leading_zeros()).unwrap_or(0))
+                    }
                     Bin::LShr => {
                         let ra = self.u32_range(a, facts, d, visiting);
                         let rb = self.u32_range(b, facts, d, visiting);
@@ -3501,6 +3513,75 @@ mod tests {
     /// `WaveReadLaneFirst` computed before the branch, while global bounds on its
     /// operand (such as `threadIdInGroup < 128`) still hold across every lane.
     #[test]
+    fn u32_range_xor_zero_upper_bound() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let high = m.i32(0x80000000);
+        let zero_xor = m.bin(b, Bin::Xor, zero, zero);
+        let one_xor = m.bin(b, Bin::Xor, zero, one);
+        let high_xor = m.bin(b, Bin::Xor, high, zero);
+        let facts = Facts::default();
+        assert_eq!(m.u32_range(zero_xor, &facts, 16, &mut Vec::new()), (0, 0));
+        assert_eq!(m.u32_range(one_xor, &facts, 16, &mut Vec::new()), (0, 1));
+        assert_eq!(m.u32_range(high_xor, &facts, 16, &mut Vec::new()), (0, u32::MAX));
+    }
+
+    #[test]
+    fn u32_range_xor_bounded_masks_and_clamps() {
+        let mut m = Module::default();
+        m.threads = Some([32, 1, 1]);
+        let i32t = m.int(32);
+        let void = m.void();
+        let tid_ty = m.func_ty(i32t, vec![i32t, i32t]);
+        let tid_fn = m.function("dx.op.threadIdInGroup.i32", tid_ty, Some(Attr::ReadNone), false);
+        let bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        let bin_fn = m.function("dx.op.binary.i32", bin_ty, Some(Attr::ReadNone), false);
+        let sink_ty = m.func_ty(void, vec![i32t, i32t, i32t, i32t]);
+        let sink_fn = m.function("dx.op.sink", sink_ty, None, false);
+        let b = m.new_block();
+        let k95 = m.i32(95);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+        let k15 = m.i32(15);
+        let k31 = m.i32(31);
+        let k40 = m.i32(40);
+        let high = m.i32(0x80000000);
+        let tid = m.call(b, tid_fn, vec![k95, k0]);
+        let partner = m.bin(b, Bin::Xor, tid, k1);
+        let dynamic = m.bin(b, Bin::And, tid, k15);
+        let pair = m.bin(b, Bin::Xor, partner, dynamic);
+        let wide = m.bin(b, Bin::Xor, tid, high);
+        let facts = Facts::default();
+        assert_eq!(m.u32_range(partner, &facts, 16, &mut Vec::new()), (0, 31));
+        assert_eq!(m.u32_range(pair, &facts, 16, &mut Vec::new()), (0, 31));
+        assert_eq!(m.u32_range(wide, &facts, 16, &mut Vec::new()), (0, u32::MAX));
+        let mask = m.bin(b, Bin::And, pair, k31);
+        let redundant = m.call(b, bin_fn, vec![k40, pair, k31]);
+        let necessary = m.call(b, bin_fn, vec![k40, pair, k15]);
+        let wide_mask = m.bin(b, Bin::And, wide, k31);
+        m.call(b, sink_fn, vec![mask, redundant, necessary, wide_mask]);
+        m.terminate(b, Term::Ret);
+        m.optimise(FOLD | FACTS | DEAD);
+        let umins: Vec<u64> = m.blocks[b].body.iter().filter_map(|&i| match &m.insts[i as usize].op {
+            Op::Call(f, a) if m.funcs[*f as usize].name == "dx.op.binary.i32"
+                && m.int_k(a[0]) == Some((32, 40)) => m.int_k(a[2]).map(|(_, k)| k),
+            _ => None,
+        }).collect();
+        assert_eq!(umins, vec![15]);
+        let masks: Vec<u64> = m.blocks[b].body.iter().filter_map(|&i| match m.insts[i as usize].op {
+            Op::Bin(Bin::And, _, k) => m.int_k(k).map(|(_, k)| k),
+            _ => None,
+        }).collect();
+        assert_eq!(masks.iter().filter(|&&k| k == 31).count(), 1);
+    }
+
+    /// Per-lane dominating-branch `facts.upper` must not leak through a cross-lane
+    /// `WaveReadLaneFirst` computed before the branch, while global bounds on its
+    /// operand (such as `threadIdInGroup < 128`) still hold across every lane.
+
+    #[test]
     fn u32_range_does_not_propagate_branch_facts_through_wave_read_lane_first() {
         let mut m = Module::default();
         m.threads = Some([128, 1, 1]);
@@ -3675,4 +3756,21 @@ mod tests {
         assert_eq!(table.lookup_or_insert(&m, 1, a, false, 0), None);
         assert_eq!(table.lookup_or_insert(&m, 1, c, false, 0), None);
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static XOR_LEGACY_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_xor_legacy_for_test<R>(legacy: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            XOR_LEGACY_FOR_TEST.with(|v| v.set(self.0));
+        }
+    }
+    let _restore = Restore(XOR_LEGACY_FOR_TEST.with(|v| v.replace(legacy)));
+    f()
 }
