@@ -1,17 +1,18 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "efdee3ad3bfc12b55a064123af17b9910608a50b",
-  "candidate": "ef5775fdc1b94bd4f1eb47b4080ea8ff87e160d4",
-  "test_family": "transfer-large-distinct-waw-exact-v1",
+  "baseline": "7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312",
+  "candidate": "b4449eb27f130e2087682d71565d0b65dad89374",
+  "test_family": "waw-timed-exact-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "20bb5f37d2acad5aa65c7c751cc36bb797754e89",
-    "patches/vkd3d.patch": "5432928275f5a99a50b7e69156e8b661a3605bc4",
+    "crates/victory-gpu/src/host.rs": "b2acd7a7eff38763308b810cab6e62e95e8d258e",
+    "patches/vkd3d.patch": "55dabd3b27f7d476a128cb4bb44b6b576a60d4c8",
     "patches/vkd3d.dxil-spirv.patch": "a7c9753167af577a984585e9850362fb28fbc2db"
   },
   "inputs": {
-    "job/windows.ps1": "20fd13c3a047142862cdda51b5d022fbb1669f3a"
+    "job/windows.ps1": "ab54f47eeb417cc93469338fb6867f7318d8290f"
   },
   "diagnostic_only": true,
-  "expected_exact_bytes": 81920,
-  "scope": "Test-only 64MiB committed D3D12 destination buffers; unchanged 81920-byte readback oracle across 8 shapes. Windows WARP does not qualify VKD3D tracked-copy activation."
+  "expected_exact_bytes": 25165824,
+  "scope": "Same executable timed WAW readback, 32 rounds, 1/2/3 distinct buffers, 2 seeds, overlap and nonoverlap, 8 measured blocks, warmup excluded, full byte oracle. WARP validates fixture only, not Vulkan performance.",
+  "expected_samples": 96
 }
