@@ -109,7 +109,14 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
 }
 
 fn build_cs_with_vgprs(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16) -> HostShader {
+    build_cs_with_output(body, threads, lds_bytes, vgprs, false)
+}
+
+fn build_cs_with_output(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16, group_output: bool) -> HostShader {
     let mut words = Vec::new();
+    if group_output {
+        words.push(s_mov_b32(6, 5)); // preserve group id before descriptor setup
+    }
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
     words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -119,7 +126,13 @@ fn build_cs_with_vgprs(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16) -
         words.push(vop1(0x001, i + 1, sgpr(i))); // v_mov_b32
     }
     words.extend_from_slice(body);
-    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    if group_output {
+        // v1 is result; v2 is disjoint byte offset (offen).
+        words.extend([0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 1 << 8 | 2]);
+    } else {
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    }
     words.push(S_ENDPGM);
 
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -156,7 +169,7 @@ fn build_cs_with_vgprs(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16) -
             slot: 1,
         }],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: (5 << 1) | ((lds_bytes / 512) << 15), // 5 user SGPRs: s0..s4
+            rsrc2: (5 << 1) | (u32::from(group_output) << 7) | ((lds_bytes / 512) << 15),
             threads: [threads, 1, 1],
         }),
         code,
@@ -3389,4 +3402,121 @@ fn uniform_m0_relative_destination_guarded_paired_exact() {
         println!("M0_DEST_GUARDED_EXACT backend={backend} legacy={legacy} count={count} cases={cases} words={words}");
         }
     }
+}
+
+#[test]
+#[ignore = "physical paired qualification"]
+fn uniform_m0_relative_destination_paired_timed() {
+    // Primary: wide guarded valid writes. All other shapes are regression controls.
+    // Two seeds; alternating ABBA/BAAB; full exact readback outside timestamps.
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let warp = crate::envs::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+    let host = Host::new(warp).expect("required compute device");
+    let groups = if warp { 16u32 } else { 8192u32 };
+    let blocks = if warp { 1usize } else { 8usize };
+    let mut samples = 0usize;
+    let mut exact_words = 0usize;
+    for count in [1u16, 3, 4, 7, 32, 64, 128, 252] {
+        let n = u32::from(count);
+        let literal = |k: u32| 0x9e37_79b9u32.wrapping_mul(k + 1);
+        for mode in ["valid", "oob", "mixed", "inactive", "unguarded"] {
+            let mut body = vec![
+                s_mov_b32(124, 0),
+                vop1(0x001, 3, sgpr(1)),
+                vop2(0x25, 3, vgpr(0), 3),
+            ];
+            for k in 0..n {
+                body.extend([vop2(0x26, (k + 4) as u8, 255, 0), literal(k)]);
+            }
+            if mode != "unguarded" {
+                body.extend([s_mov_b32(7, 126), s_mov_b32(126, 3)]);
+            }
+            body.push(vop1(0x042, 4, vgpr(3)));
+            if mode != "unguarded" {
+                body.push(s_mov_b32(126, 7));
+            }
+            body.push(vop1(0x001, 1, sgpr(2)));
+            for k in 0..n {
+                body.push(vop2(0x25, 1, vgpr((k + 4) as u8), 1));
+            }
+            // Unique output index, with a nonzero marker to detect missed stores.
+            body.extend([
+                vop1(0x001, 2, sgpr(6)),
+                vop2(0x1a, 2, 128 + 5, 2),
+                vop2(0x25, 2, vgpr(0), 2),
+                vop2(0x25, 1, vgpr(2), 1),
+                vop2(0x25, 1, 129, 1),
+                vop2(0x1a, 2, 128 + 2, 2),
+            ]);
+            let shaders = [true, false].map(|legacy| lower::with_m0_dest_legacy_for_test(legacy, ||
+                build_cs_with_output(&body, 32, 0, count + 4, true)));
+            let active = mode != "unguarded" && count >= 4;
+            if active {
+                assert_ne!(shaders[0].dxil, shaders[1].dxil, "missing decoded activation: {count} {mode}");
+            } else {
+                assert_eq!(shaders[0].dxil, shaders[1].dxil, "changed fallback: {count} {mode}");
+            }
+            println!("M0_DEST_ACTIVATION count={count} mode={mode} changed={active}");
+            let pipelines = shaders.each_ref().map(|shader| host.compute_pipeline(shader).expect("M0 destination PSO"));
+            for (seed, value, salt) in [(17u32, 0x1234_5678u32, 0xdead_beefu32), (131, 0xffff_ffff, 0x8000_0000)] {
+                for block in 0..=blocks {
+                    let index = if mode == "oob" {
+                        if block % 2 == 0 { u32::MAX } else { n }
+                    } else { (seed + block as u32 * 17) % n };
+                    let mask = match mode {
+                        "mixed" => if block % 2 == 0 { 0xaaaa_aaaa } else { 0x5555_5555 },
+                        "inactive" => 0,
+                        _ => u32::MAX,
+                    };
+                    let inputs = [index, value, salt, mask];
+                    let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                    let mut occurrences = [0usize; 2];
+                    for arm in order {
+                        occurrences[arm] += 1;
+                        let shader = &shaders[arm];
+                        let (root, pso) = &pipelines[arm];
+                        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                        for u in &shader.user_data {
+                            ud[u.index as usize] = match (u.root, u.slot) {
+                                (RootType::Constants, 0) => inputs[u.dword as usize],
+                                (RootType::Table, 1) => 0,
+                                other => panic!("unexpected user data {other:?}"),
+                            };
+                        }
+                        let d = Dispatch {
+                            roots: vec![(0, Root::Constants(ud))],
+                            views: &[View::RawUav(groups * 32)],
+                            samplers: &[],
+                            groups: [groups, 1, 1],
+                        };
+                        let (out, stamps) = if warp {
+                            (host.dispatch(root, pso, &d).expect("WARP dispatch"), [0; 3])
+                        } else { host.dispatch_timed(root, pso, &d).expect("native dispatch") };
+                        assert_eq!(out.len(), 1);
+                        assert_eq!(out[0].len(), (groups * 32) as usize);
+                        let base_sum = (0..n).fold(salt, |a, k| a.wrapping_add(literal(k)));
+                        for (i, &got) in out[0].iter().enumerate() {
+                            let lane = (i as u32) % 32;
+                            let mut want = base_sum.wrapping_sub(lane.wrapping_mul(n));
+                            if index < n && (mask >> lane) & 1 != 0 {
+                                want = want.wrapping_sub(literal(index).wrapping_sub(lane))
+                                    .wrapping_add(value.wrapping_add(lane));
+                            }
+                            want = want.wrapping_add(i as u32).wrapping_add(1);
+                            assert_eq!(got, want, "count={count} mode={mode} seed={seed} block={block} arm={arm} i={i}");
+                        }
+                        if block != 0 {
+                            samples += 1;
+                            exact_words += out[0].len();
+                            let [start, end, frequency] = stamps;
+                            println!("M0_DEST_TIMED_SAMPLE warp={warp} count={count} mode={mode} seed={seed} block={block} arm={arm} occurrence={} start={start} end={end} frequency={frequency} exact_words={}", occurrences[arm], out[0].len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(samples, 8 * 5 * 2 * blocks * 4);
+    assert_eq!(exact_words, samples * groups as usize * 32);
+    println!("M0_DEST_TIMED_EXACT warp={warp} samples={samples} exact_words={exact_words} groups={groups}");
 }
