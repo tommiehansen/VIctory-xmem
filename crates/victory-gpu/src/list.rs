@@ -3142,6 +3142,57 @@ mod tests {
     use super::*;
     use crate::object::slot;
 
+    // Exercise the real late submission and retirement route, not run_joined alone.
+    #[cfg(windows)]
+    #[test]
+    fn detached_late_parts_preserve_copy_order() {
+        let host = crate::host::host().expect("host required for late submission control");
+        crate::host::settle_for_fence();
+        let _ = host.log_messages();
+        let buffers: Vec<_> = (0..4)
+            .map(|_| host.shared_buffer(256).expect("late copy buffer"))
+            .collect();
+
+        for seed in [0x5eed_1234u32, 0x8765_4321] {
+            for split in [false, true] {
+                // SAFETY: all previous submissions have settled; mappings are live.
+                unsafe {
+                    for (i, (_, ptr)) in buffers.iter().enumerate() {
+                        (*ptr as *mut u32).write_volatile(if i == 0 { seed } else { 0 });
+                    }
+                }
+                let before = crate::host::submissions().0;
+                let lists: Vec<Detached> = (0..3)
+                    .map(|i| {
+                        let list = host.new_list().expect("late host list");
+                        // SAFETY: both resources remain live through settlement.
+                        unsafe {
+                            list.list.CopyBufferRegion(&buffers[i + 1].0, 0, &buffers[i].0, 0, 4);
+                        }
+                        list.close();
+                        Detached { host: list, _uploads: Vec::new(), _state: None }
+                    })
+                    .collect();
+                if split {
+                    host.execute_parts(lists, vec![0, 1, 2], &[1, 2]);
+                } else {
+                    host.execute_late(lists, vec![0, 1, 2]);
+                }
+                let sent = crate::host::submissions().0;
+                assert!(sent > before, "late route did not submit");
+                crate::host::settle_for_fence();
+                assert!(crate::host::submissions().1 >= sent, "late submission not retired");
+                for (i, (_, ptr)) in buffers.iter().enumerate() {
+                    // SAFETY: settled submission and live mapped buffer.
+                    let actual = unsafe { (*ptr as *const u32).read_volatile() };
+                    assert_eq!(actual, seed, "split={split} buffer={i}");
+                }
+                assert_eq!(host.log_messages(), None, "late copy debug errors");
+            }
+        }
+        println!("HOST_LIST_LATE_PARTS_EXACT: two seeds, four submissions, all dependent copies retired");
+    }
+
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
