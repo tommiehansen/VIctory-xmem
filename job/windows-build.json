@@ -1,20 +1,18 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "319a70cb72565383f9e9e7381095c0cb01665280",
-  "test_family": "deferred-global-native-timing-v1",
+  "candidate": "f0fd2ad2c6835497d83c93f281385978aa67b319",
+  "test_family": "large-copy-scratch-allocation-census-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "8260b1be3ceff413fefd3712d212484335dd5a59",
-    "patches/vkd3d.patch": "4a3b04472cc9f11ea328421cfa2252450870d05d"
+    "crates/victory-gpu/src/host/place.rs": "008098e89f6a11c703670ce8956bc26a7a58036a",
+    "patches/vkd3d.patch": "55dabd3b27f7d476a128cb4bb44b6b576a60d4c8"
   },
   "inputs": {
-    "job/windows.ps1": "42f3082a13051bf0af84b300fbdabb0140167e2d"
+    "job/windows.ps1": "79aa0b616545c6b4438eead328f6fb522595e4b0"
   },
   "diagnostic_only": true,
-  "expected_exact_bytes": 66060288,
-  "expected_mixed_exact_words": 1142784,
-  "expected_texture_war_exact_words": 1142784,
-  "scope": "WARP exact API correctness only. Export same fixture for native paired timing on separate uninstrumented runtimes.",
-  "rounds": 64,
-  "samples": 9
+  "expected_exact_bytes": 805306496,
+  "allocation_rows": 640,
+  "block_rows": 80,
+  "scope": "Windows/WARP exact API and allocation-path checks only, export same executable for native RADV census. No performance qualification."
 }
