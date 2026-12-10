@@ -1,18 +1,20 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312",
-  "candidate": "708d04fafde033f7713283885edcfa141bebf469",
-  "test_family": "deferred-global-tracked-first-v3",
+  "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
+  "candidate": "319a70cb72565383f9e9e7381095c0cb01665280",
+  "test_family": "deferred-global-native-timing-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "7d64867f46e6d85377755f44b6974a1194aa6e81",
+    "crates/victory-gpu/src/host.rs": "8260b1be3ceff413fefd3712d212484335dd5a59",
     "patches/vkd3d.patch": "4a3b04472cc9f11ea328421cfa2252450870d05d"
   },
   "inputs": {
-    "job/windows.ps1": "f323c77b91c333038bf38ad7489a78f54899caf4"
+    "job/windows.ps1": "80c41b6c1627790625999ea9f68716a2a8b914d5"
   },
   "diagnostic_only": true,
-  "expected_exact_bytes": 114688,
-  "expected_mixed_exact_words": 1984,
-  "expected_texture_war_exact_words": 1984,
-  "scope": "Exact current-base tracked-first transfer D3D12 oracles; production candidate f878714 restores global deferred RAW/WAR and preserves singleton WAW. WARP verifies API outputs only, not Vulkan activation."
+  "expected_exact_bytes": 66060288,
+  "expected_mixed_exact_words": 1142784,
+  "expected_texture_war_exact_words": 1142784,
+  "scope": "WARP exact API correctness only. Export same fixture for native paired timing on separate uninstrumented runtimes.",
+  "rounds": 64,
+  "samples": 9
 }
