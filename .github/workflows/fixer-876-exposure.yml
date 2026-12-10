@@ -1,0 +1,29 @@
+name: FidelityFX exposure regression
+on:
+  push:
+    branches:
+      - ci-windows/fixer-876-exposure-restore-v1
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f701d0c83e6b0828f1800434769707aef2f4b7cb
+      - name: Verify source
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne "f701d0c83e6b0828f1800434769707aef2f4b7cb") { throw "wrong source revision" }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-msvc
+      - name: Test FidelityFX
+        shell: pwsh
+        run: cargo test --locked -p victory-hle --lib fidelityfx:: -- --test-threads=1
+      - name: Diagnostics compile
+        shell: pwsh
+        run: cargo check --locked -p victory-hle
