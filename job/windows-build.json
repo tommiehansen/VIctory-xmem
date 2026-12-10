@@ -1,0 +1,15 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "c2fa5fe82b4c92956e313250eae99974695a4d39",
+  "candidate": "9b9ab33cedca51190b3a3d2d5ac325ce545ecb87",
+  "test_family": "dependent-record-chain-v1",
+  "fixture_blobs": {
+    "crates/victory-shader/src/emit/raw_load_tests.rs": "e58f7ac7970a0563ac5d373bfe0ed3014fc52ad3"
+  },
+  "inputs": {
+    "job/windows.ps1": "d8e259a36f4687ed7bfd55cf3a3f195bafc3b80c"
+  },
+  "diagnostic_only": true,
+  "expected_exact_words": 3840,
+  "scope": "Exact decoded shader dependent scalar record-chain correctness in WARP, with executable export for separately qualified physical GPU diagnostics. No timing or production performance claim."
+}
