@@ -4123,6 +4123,29 @@ pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: 
                 }
                 return blocked_by(&[(*at, end)], next, false).is_none();
             }
+            [(a, _, a_bytes), (b, _, b_bytes)] => {
+                let first = (*a, *a + *a_bytes);
+                let second = (*b, *b + *b_bytes);
+                let valid_a = first.0 < first.1;
+                let valid_b = second.0 < second.1;
+                return match (valid_a, valid_b) {
+                    (false, false) => true,
+                    (true, false) => blocked_by(&[first], next, false).is_none(),
+                    (false, true) => blocked_by(&[second], next, false).is_none(),
+                    (true, true) => {
+                        let (lo, hi) = if first.0 <= second.0 {
+                            (first, second)
+                        } else {
+                            (second, first)
+                        };
+                        if hi.0 <= lo.1 {
+                            blocked_by(&[(lo.0, lo.1.max(hi.1))], next, false).is_none()
+                        } else {
+                            blocked_by(&[lo, hi], next, false).is_none()
+                        }
+                    }
+                };
+            }
             _ => {}
         }
     }
