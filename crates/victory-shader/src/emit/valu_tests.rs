@@ -3351,10 +3351,11 @@ fn uniform_m0_relative_destination_guarded_paired_exact() {
         for k in 0..count {
             body.extend([vop1(0x001, (k + 4) as u8, 255), literal(u32::from(k))]);
         }
-        // Use the low EXEC bit of the first value, then restore EXEC for the second write.
+        // Compare the low bit of the first value, then restore EXEC for the second write.
         body.extend([
+            vop2(0x1b, 3, 129, 1),
             s_mov_b32(6, 126),
-            s_mov_b32(126, 1),
+            0x7DA4_0681, // v_cmpx_eq_u32 exec_lo, 1, v3
             s_mov_b32(124, 0), vop1(0x042, 4, vgpr(1)),
             s_mov_b32(126, 6),
             s_mov_b32(124, 2), vop1(0x042, 4, vgpr(2)),
@@ -3365,7 +3366,7 @@ fn uniform_m0_relative_destination_guarded_paired_exact() {
         body.push(vop1(0x001, 0, 0x80));
         for legacy in [true, false] {
         let shader = lower::with_m0_dest_legacy_for_test(legacy, || build_cs_with_vgprs(&body, 1, 0, count + 4));
-        let (root, pso) = host.compute_pipeline(&shader).expect("destination fixture PSO");
+        let (root, pso) = host.compute_pipeline(&shader).unwrap_or_else(|e| panic!("destination fixture PSO count={count} legacy={legacy}: {e}"));
         let pairs = [(0, 0), (0, n - 1), (n - 1, 0), (n / 2, n / 2),
                      (n, n - 1), (n - 1, n), (u32::MAX, 0), (0x8000_0000, u32::MAX)];
         let mut cases = 0usize;
@@ -3429,7 +3430,7 @@ fn uniform_m0_relative_destination_paired_timed() {
                 body.extend([vop2(0x26, (k + 4) as u8, 255, 0), literal(k)]);
             }
             if mode != "unguarded" {
-                body.extend([s_mov_b32(7, 126), s_mov_b32(126, 3)]);
+                body.extend([s_mov_b32(7, 126), 0x7DA8_0003]); // v_cmpx_gt_u32 exec_lo, s3, v0
             }
             body.push(vop1(0x042, 4, vgpr(3)));
             if mode != "unguarded" {
@@ -3457,16 +3458,16 @@ fn uniform_m0_relative_destination_paired_timed() {
                 assert_eq!(shaders[0].dxil, shaders[1].dxil, "changed fallback: {count} {mode}");
             }
             println!("M0_DEST_ACTIVATION count={count} mode={mode} changed={active}");
-            let pipelines = shaders.each_ref().map(|shader| host.compute_pipeline(shader).expect("M0 destination PSO"));
+            let pipelines = shaders.each_ref().map(|shader| host.compute_pipeline(shader).unwrap_or_else(|e| panic!("M0 destination PSO count={count} mode={mode}: {e}")));
             for (seed, value, salt) in [(17u32, 0x1234_5678u32, 0xdead_beefu32), (131, 0xffff_ffff, 0x8000_0000)] {
                 for block in 0..=blocks {
                     let index = if mode == "oob" {
                         if block % 2 == 0 { u32::MAX } else { n }
                     } else { (seed + block as u32 * 17) % n };
                     let mask = match mode {
-                        "mixed" => if block % 2 == 0 { 0xaaaa_aaaa } else { 0x5555_5555 },
+                        "mixed" => if block % 2 == 0 { 16 } else { 17 },
                         "inactive" => 0,
-                        _ => u32::MAX,
+                        _ => 32,
                     };
                     let inputs = [index, value, salt, mask];
                     let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
@@ -3498,7 +3499,7 @@ fn uniform_m0_relative_destination_paired_timed() {
                         for (i, &got) in out[0].iter().enumerate() {
                             let lane = (i as u32) % 32;
                             let mut want = base_sum.wrapping_sub(lane.wrapping_mul(n));
-                            if index < n && (mask >> lane) & 1 != 0 {
+                            if index < n && lane < mask {
                                 want = want.wrapping_sub(literal(index).wrapping_sub(lane))
                                     .wrapping_add(value.wrapping_add(lane));
                             }
