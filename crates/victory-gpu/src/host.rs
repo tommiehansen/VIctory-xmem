@@ -4100,7 +4100,16 @@ pub(crate) const JOINS: (usize, usize) = (24, 128);
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+#[cfg(test)]
+thread_local! {
+    static JOINABLE_REFERENCE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+pub(crate) fn joinable_test_reference_mode(enabled: bool) {
+    JOINABLE_REFERENCE_FOR_TEST.with(|value| value.set(enabled));
+}
+#[cfg(test)]
+fn joinable_reference_for_test<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
     if next.iter().any(|l| {
         l.deferred()
             .copies
@@ -4128,6 +4137,52 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
     blocked_by(&joined, next, false).is_none()
+}
+
+pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+    #[cfg(test)]
+    if JOINABLE_REFERENCE_FOR_TEST.with(|value| value.get()) {
+        return joinable_reference_for_test(ahead, next);
+    }
+    if next.iter().any(|l| {
+        l.deferred()
+            .copies
+            .iter()
+            .any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))
+    }) {
+        return false;
+    }
+    let Some(first) = ahead.next() else {
+        return true;
+    };
+    let deferred = first.deferred();
+    if ahead.size_hint() == (0, Some(0)) && deferred.backs.is_empty() {
+        match deferred.writes.as_slice() {
+            [] => return true,
+            [(at, _, bytes)] => {
+                let end = *at + *bytes;
+                if end <= *at {
+                    return true;
+                }
+                return blocked_by(&[(*at, end)], next, false).is_none();
+            }
+            _ => {}
+        }
+    }
+    let mut written: Vec<(usize, usize)> = Vec::new();
+    written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+    written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+        (at, at + rows.saturating_sub(1) * pitch + row)
+    }));
+    for list in ahead {
+        let deferred = list.deferred();
+        written.extend(deferred.writes.iter().map(|&(at, _, bytes)| (at, at + bytes)));
+        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+            (at, at + rows.saturating_sub(1) * pitch + row)
+        }));
+    }
+    join_ranges(&mut written, std::iter::empty::<(usize, usize)>());
+    blocked_by(&written, next, false).is_none()
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.

@@ -1274,6 +1274,178 @@ mod tests {
 
     type Log = Arc<Mutex<Vec<String>>>;
 
+    /// The actual Job::Run to Job::Joined path, with real D3D12 deferred lists.
+    #[test]
+    fn joinable_real_jobs_merge_and_execute_cross_queue() {
+        let host = crate::host::host().expect("D3D12 host required");
+        let first = host.new_list().expect("first HostList");
+        let second = host.new_list().expect("second HostList");
+        let mut written = 0u64;
+        let input = [0x43u8; 32];
+        let mut filled = [0u8; 32];
+        first.defer_write(
+            (&mut written as *mut u64).cast(),
+            crate::queue::Written::Value(0x1f2e_3d4c_5b6a_7988),
+            8,
+        );
+        second.defer_fill(filled.as_mut_ptr(), input.as_ptr(), input.len());
+        first.close();
+        second.close();
+        let mut first_job = Job::Run(
+            1,
+            vec![crate::list::Detached::for_joinable_test(first)],
+            vec![0],
+        );
+        let second_job = Job::Run(
+            2,
+            vec![crate::list::Detached::for_joinable_test(second)],
+            vec![0],
+        );
+        assert!(matches!(<Job as Work>::take_along(&mut first_job, second_job), Ok(true)));
+        let Job::Joined(queue, lists, order, parts, signals, pending, merged) = first_job else {
+            panic!("real queue did not form Joined");
+        };
+        assert_eq!((queue, order.len(), parts.as_slice(), signals.len(), pending, merged),
+            (2, 2, &[1][..], 0, false, 1));
+        host.execute_parts(lists, order, &parts);
+        crate::host::settle_for_fence();
+        assert_eq!(written, 0x1f2e_3d4c_5b6a_7988);
+        assert_eq!(filled, input);
+        println!("JOINABLE_REAL_JOB_CROSS_QUEUE_EXACT_PASS");
+    }
+
+    /// A deferred Fill reading the first run's write must not be joined early.
+    #[test]
+    fn joinable_real_jobs_reject_dependent_fill() {
+        let host = crate::host::host().expect("D3D12 host required");
+        let first = host.new_list().expect("producer HostList");
+        let second = host.new_list().expect("consumer HostList");
+        let mut written = 0u64;
+        let mut filled = [0u8; 8];
+        first.defer_write(
+            (&mut written as *mut u64).cast(),
+            crate::queue::Written::Value(0x3141_5926_5358_9793),
+            8,
+        );
+        second.defer_fill(filled.as_mut_ptr(), (&written as *const u64).cast(), 8);
+        first.close();
+        second.close();
+        let mut first_job = Job::Run(
+            1,
+            vec![crate::list::Detached::for_joinable_test(first)],
+            vec![0],
+        );
+        let second_job = Job::Run(
+            1,
+            vec![crate::list::Detached::for_joinable_test(second)],
+            vec![0],
+        );
+        let second_job = match <Job as Work>::take_along(&mut first_job, second_job) {
+            Err(remaining) => remaining,
+            Ok(_) => panic!("dependent Fill was incorrectly joined"),
+        };
+        let Job::Run(_, lists, order) = first_job else {
+            panic!("first run changed after rejection");
+        };
+        host.execute_parts(lists, order, &[]);
+        crate::host::settle_for_fence();
+        let Job::Run(_, lists, order) = second_job else {
+            panic!("second run lost after rejection");
+        };
+        host.execute_parts(lists, order, &[]);
+        crate::host::settle_for_fence();
+        assert_eq!(written, 0x3141_5926_5358_9793);
+        assert_eq!(filled, written.to_ne_bytes());
+        println!("JOINABLE_REAL_JOB_DEPENDENT_FILL_REJECT_PASS");
+    }
+
+
+    /// Full Job::take_along A/B on genuine deferred D3D12 host lists.
+    #[test]
+    fn joinable_real_jobs_ab_benchmark() {
+        let host = crate::host::host().expect("D3D12 host required");
+        let make_pair = |shape: usize| {
+            let first = host.new_list().expect("first HostList");
+            let second = host.new_list().expect("second HostList");
+            let mut word = Box::new(0u64);
+            let input = Box::new([0x4bu8; 32]);
+            let mut output = Box::new([0u8; 32]);
+            if shape > 0 {
+                first.defer_write(
+                    (&mut *word as *mut u64).cast(),
+                    crate::queue::Written::Value(0x3141_5926_5358_9793),
+                    8,
+                );
+            }
+            if shape == 3 {
+                first.defer_write(
+                    (&mut *word as *mut u64).cast(),
+                    crate::queue::Written::Value(0x3141_5926_5358_9793),
+                    8,
+                );
+            }
+            if shape == 2 {
+                second.defer_fill(output.as_mut_ptr(), (&*word as *const u64).cast(), 8);
+            } else {
+                second.defer_fill(output.as_mut_ptr(), input.as_ptr(), input.len());
+            }
+            first.close();
+            second.close();
+            (
+                Job::Run(1, vec![crate::list::Detached::for_joinable_test(first)], vec![0]),
+                Job::Run(2, vec![crate::list::Detached::for_joinable_test(second)], vec![0]),
+                word,
+                input,
+                output,
+            )
+        };
+        let run_arm = |reference: bool, shape: usize| {
+            const PAIRS: usize = 96;
+            let prepared: Vec<_> = (0..PAIRS).map(|_| make_pair(shape)).collect();
+            let mut completed = Vec::with_capacity(PAIRS);
+            crate::host::joinable_test_reference_mode(reference);
+            let started = std::time::Instant::now();
+            for (mut first, second, word, input, output) in prepared {
+                let merged = <Job as Work>::take_along(&mut first, second);
+                completed.push((first, merged, word, input, output));
+            }
+            let elapsed = started.elapsed().as_nanos();
+            crate::host::joinable_test_reference_mode(false);
+            for (first, result, word, input, output) in &completed {
+                assert!(matches!(result, Ok(true)) == (shape != 2), "shape={shape} reference={reference}");
+                std::hint::black_box((first, word, input, output));
+            }
+            elapsed as f64 / PAIRS as f64
+        };
+        for shape in 0..4 {
+            for seed in [17usize, 73] {
+                let mut ab = Vec::new();
+                let mut aa = Vec::new();
+                for block in 0..8 {
+                    let is_ab = block % 2 == 0;
+                    let first_ref = (block / 2 + seed) % 2 == 0;
+                    let first = run_arm(!is_ab || first_ref, shape);
+                    let second = run_arm(!is_ab || !first_ref, shape);
+                    if is_ab {
+                        let (baseline_ns, candidate_ns) = if first_ref { (first, second) } else { (second, first) };
+                        ab.push(100.0 * (candidate_ns / baseline_ns - 1.0));
+                    } else {
+                        aa.push(100.0 * (second / first - 1.0));
+                    }
+                }
+                ab.sort_by(f64::total_cmp);
+                aa.sort_by(f64::total_cmp);
+                println!(
+                    "JOINABLE_REAL_JOB_AB shape={shape} seed={seed} ab_median_pct={:.6} aa_median_pct={:.6} pairs_per_arm=96",
+                    (ab[1] + ab[2]) / 2.0, (aa[1] + aa[2]) / 2.0,
+                );
+            }
+        }
+        crate::host::joinable_test_reference_mode(false);
+        println!("JOINABLE_REAL_JOB_AB_COMPLETE");
+    }
+
+
     /// A job of a test: what it stands at, and what it does.
     enum T {
         /// Stands until the fence has the value.
