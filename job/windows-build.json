@@ -1,0 +1,23 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312",
+  "candidate": "176fb3eaeefbb46247b87b098f73e785d553577b",
+  "test_family": "m0-destination-paired-timed-v1",
+  "fixture_blobs": {
+    "crates/victory-shader/src/emit/valu_tests.rs": "958ad66c180f463f51de4b09d3ebb78855bc8e56",
+    "crates/victory-shader/src/emit/lower.rs": "920bf76de7bd8e5726cdabb854cca16770aa8dc7",
+    "patches/vkd3d.patch": "55dabd3b27f7d476a128cb4bb44b6b576a60d4c8",
+    "patches/vkd3d.dxil-spirv.patch": "a7c9753167af577a984585e9850362fb28fbc2db",
+    "crates/victory-shader/src/emit/host.rs": "73a91265e8aa97a62a526304dec2b5dc82ca1735"
+  },
+  "inputs": {
+    "job/windows.ps1": "aea752727cb54dcf937309af34c651a3c5b0b4e2"
+  },
+  "diagnostic_only": false,
+  "expected_cases": 480,
+  "scope": "Decoded guarded destination writes; 8 widths x 5 modes x 2 seeds; 8 native blocks ABBA/BAAB; primary guarded valid widths 32/64/128/252; remaining controls; exact readback and activation, 3% noise/regression and 10% primary gain. Corrected CMPX guard and debug layer; all counts retained.",
+  "expected_timed_warp_samples": 320,
+  "expected_timed_warp_words": 163840,
+  "expected_native_samples": 2560,
+  "expected_native_words": 671088640
+}
