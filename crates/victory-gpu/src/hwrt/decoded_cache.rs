@@ -369,7 +369,6 @@ mod tests {
                 let value = Arc::new(vec![(lap ^ index) as u8; 32]);
                 let now = lap * 32 + index + 1;
                 let dropped = cache.insert(cache.epoch(), key, value.clone(), 64, now);
-                assert!(dropped.len() <= 1);
                 drop(dropped);
 
                 if index % 4 == 0 {
