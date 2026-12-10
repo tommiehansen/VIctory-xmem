@@ -1,9 +1,9 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$source_sha = 'e11c83fd11daa2b58430ae77f28f5f85458cb618'
+$source_sha = '7731e951373d62466b3e9004b271ff6c525c2e32'
 $host_blob = '8b06c2589021c58e83bcc3816c3ea34a580e1400'
-$list_blob = '82b01c1bfcd8aec38493f84e0d255907bed6a9be'
+$list_blob = 'b8df2572917733797b02b409ec67513ded83116e'
 $root = Join-Path $env:RUNNER_TEMP 'dev-list-state-profile-source'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
@@ -23,4 +23,4 @@ try {
 	$results = Get-Content $log -Raw
 	if ($results -notmatch 'test result: ok\. 1 passed; 0 failed' -or $results -notmatch 'TITLE_STATE_LOCK_PROFILE:') { throw 'expected native List state marker missing' }
 } finally { Pop-Location }
-@('source=' + $source_sha,'host_blob=' + $host_blob,'list_blob=' + $list_blob,'test_family=title-list-state-lock-profile-v1','correctness=diagnostic_only','performance=not_requested') | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
+@('source=' + $source_sha,'host_blob=' + $host_blob,'list_blob=' + $list_blob,'test_family=title-list-state-lock-profile-direct-v2','correctness=diagnostic_only','performance=not_requested') | Set-Content -Encoding utf8 (Join-Path $payload 'source.txt')
