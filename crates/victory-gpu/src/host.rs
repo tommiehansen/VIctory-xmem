@@ -4046,7 +4046,10 @@ pub(crate) const JOINS: (usize, usize) = (24, 128);
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
-pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+pub(crate) fn joinable<'a>(
+    mut ahead: impl ExactSizeIterator<Item = &'a HostList>,
+    next: &[&HostList],
+) -> bool {
     if next.iter().any(|l| {
         l.deferred()
             .copies
@@ -4055,9 +4058,30 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }) {
         return false;
     }
-    let ahead: Vec<&HostList> = ahead.collect();
+    if ahead.len() == 0 {
+        return true;
+    }
+    // the only caller passes a slice iterator; inspect one list without collecting.
+    let single = if ahead.len() == 1 { ahead.next() } else { None };
+    if let Some(list) = single {
+        let deferred = list.deferred();
+        if deferred.backs.is_empty() {
+            if deferred.writes.is_empty() {
+                return true;
+            }
+            if deferred.writes.len() == 1 {
+                let (at, _, bytes) = &deferred.writes[0];
+                let end = *at + *bytes;
+                if end <= *at {
+                    return true;
+                }
+                return blocked_by(&[(*at, end)], next, false).is_none();
+            }
+        }
+    }
+
     let mut written: Vec<(usize, usize)> = Vec::new();
-    for list in &ahead {
+    let mut add = |list: &HostList| {
         let deferred = list.deferred();
         written.extend(
             deferred
@@ -4065,11 +4089,15 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
                 .iter()
                 .map(|&(at, _, bytes)| (at, at + bytes)),
         );
-        written.extend(
-            deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
-                (at, at + rows.saturating_sub(1) * pitch + row)
-            }),
-        );
+        written.extend(deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+            (at, at + rows.saturating_sub(1) * pitch + row)
+        }));
+    };
+    if let Some(list) = single {
+        add(list);
+    }
+    for list in ahead {
+        add(list);
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
