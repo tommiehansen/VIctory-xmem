@@ -22589,6 +22589,38 @@ mod tests {
         }
     }
 
+    /// The decoded guest sequence must reach the XOR-bound mask fold.
+    #[test]
+    fn decoded_xor_bound_mask_activation() {
+        use crate::emit::bitcode::opt::XOR_MASK_FOLDS;
+        let run = |bounded: bool| {
+            let words = [
+                0xBE820300, // s_mov_b32 s2, s0
+                0xBE830380, // s_mov_b32 s3, 0
+                0xF40C0201, 0xFA000000, // s_load_dwordx8 s[8:15], s[2:3], null
+                0xF4080401, 0xFA000040, // s_load_dwordx4 s[16:19], s[2:3], 0x40
+                0xBF8CC07F, // s_waitcnt lgkmcnt(0)
+                0xF0000108, 0x00020200, // image_load v2, v[0:1], s[8:15]
+                if bounded { 0x3606049F } else { 0x7E060302 }, // v3 = v2 & 31 or v2
+                0x3A080681, // v_xor_b32 v4, 1, v3
+                0x360A089F, // v_and_b32 v5, 31, v4
+                0x34120082, // v_lshlrev_b32 v9, 2, v0
+                0xE0701000, 0x80040509, // buffer_store_dword v5, v9, s[16:19], 0 offen
+                0xBF810000, // s_endpgm
+            ];
+            XOR_MASK_FOLDS.with(|n| n.set(0));
+            let (layout, used) = texture_and_uav_tables();
+            let lowered = lower_group(&words, layout, used, false, [32, 1, 1])
+                .expect("decoded XOR fixture translates");
+            assert!(!lowered.dxil.is_empty());
+            XOR_MASK_FOLDS.with(|n| n.get())
+        };
+        let control = run(false);
+        let bounded = run(true);
+        eprintln!("XOR_MASK_ACTIVATION bounded={bounded} control={control}");
+        assert!(bounded > control, "bounded XOR must activate an additional mask fold");
+    }
+
     /// A constant buffer read through its record (scalar loads, as raw bytes) likewise.
     #[test]
     fn a_constant_buffer_reads_its_range_from_its_record() {
