@@ -2181,18 +2181,19 @@ mod submit_grouping_stats {
         "card-upload", "sync", "late-single", "merged-early",
         "merged-fallback", "split-disabled", "split-invalid", "split-joint-failed",
     ];
-    // counts only: do not infer GPU idle or elapsed time from these values.
-    static COUNTS: [[AtomicU64; 4]; 8] =
-        [const { [const { AtomicU64::new(0) }; 4] }; 8];
+    // counts only: input runs include riders, but not inserted timestamp, prelude or joint lists.
+    // do not infer GPU idle or elapsed time from these values.
+    static COUNTS: [[AtomicU64; 5]; 8] =
+        [const { [const { AtomicU64::new(0) }; 5] }; 8];
 
     fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_GROUPING_STATS").is_some_and(|v| v == "1"))
     }
 
-    pub(super) fn note(kind: usize, calls: usize, entries: usize, boundaries: usize) {
+    pub(super) fn note(kind: usize, calls: usize, entries: usize, boundaries: usize, input_runs: usize) {
         if enabled() {
-            for (counter, value) in COUNTS[kind].iter().zip([1, calls, entries, boundaries]) {
+            for (counter, value) in COUNTS[kind].iter().zip([1, calls, entries, boundaries, input_runs]) {
                 counter.fetch_add(value as u64, Ordering::Relaxed);
             }
         }
@@ -2203,11 +2204,11 @@ mod submit_grouping_stats {
             return;
         }
         for (name, counts) in NAMES.iter().zip(COUNTS.iter()) {
-            let [groups, calls, entries, boundaries] =
+            let [groups, calls, entries, boundaries, input_runs] =
                 std::array::from_fn(|i| counts[i].swap(0, Ordering::Relaxed));
             if groups != 0 {
                 tracing::info!(
-                    "submit-grouping: {name} groups={groups} calls={calls} list_entries={entries} boundaries={boundaries}"
+                    "submit-grouping: {name} groups={groups} calls={calls} list_entries={entries} boundaries={boundaries} input_runs={input_runs}"
                 );
             }
         }
@@ -5005,7 +5006,7 @@ impl Host {
                 self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                 EXECUTES[0].fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "diagnostics")]
-                submit_grouping_stats::note(submit_grouping_stats::CARD_UPLOAD, 1, 1, 0);
+                submit_grouping_stats::note(submit_grouping_stats::CARD_UPLOAD, 1, 1, 0, 0);
                 Ok(())
             })()
         };
@@ -5597,7 +5598,7 @@ impl Host {
                     EXECUTES[1].fetch_add(merged_joints as u64, Ordering::Relaxed);
                     self.queue.ExecuteCommandLists(&lists);
                     #[cfg(feature = "diagnostics")]
-                    submit_grouping_stats::note(submit_grouping_stats::MERGED_EARLY, 1, lists.len(), merged_joints);
+                    submit_grouping_stats::note(submit_grouping_stats::MERGED_EARLY, 1, lists.len(), merged_joints, runs.len());
                 } else {
                     let cuts: Vec<usize> = parts
                         .iter()
@@ -5629,7 +5630,7 @@ impl Host {
                             let lists = joined(std::mem::take(&mut lists), &cuts, joints);
                             self.queue.ExecuteCommandLists(&lists);
                             #[cfg(feature = "diagnostics")]
-                            submit_grouping_stats::note(submit_grouping_stats::MERGED_FALLBACK, 1, lists.len(), cuts.len());
+                            submit_grouping_stats::note(submit_grouping_stats::MERGED_FALLBACK, 1, lists.len(), cuts.len(), runs.len());
                         }
                         None => {
                             EXECUTES[0].fetch_add(cuts.len() as u64 + 1, Ordering::Relaxed);
@@ -5645,7 +5646,7 @@ impl Host {
                                 } else {
                                     stats::SPLIT_JOINT_FAILED
                                 };
-                                stats::note(kind, cuts.len() + 1, lists.len(), cuts.len());
+                                stats::note(kind, cuts.len() + 1, lists.len(), cuts.len(), runs.len());
                             }
                             let mut from = 0;
                             for to in cuts.into_iter().chain([lists.len()]) {
@@ -5718,7 +5719,7 @@ impl Host {
             self.queue.ExecuteCommandLists(&lists);
             EXECUTES[0].fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            submit_grouping_stats::note(submit_grouping_stats::SYNC, 1, lists.len(), 0);
+            submit_grouping_stats::note(submit_grouping_stats::SYNC, 1, lists.len(), 0, runs.len());
             self.card_sent();
             let signalled = self.queue.Signal(&self.fence, *submitted);
             if signalled.is_ok() {
