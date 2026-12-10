@@ -1,0 +1,26 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312",
+  "candidate": "e21272782646e3b46702b26b1b21b692478e107a",
+  "test_family": "xor-decoded-paired-v2",
+  "fixture_blobs": {
+    "crates/victory-shader/src/emit/valu_tests.rs": "0989c929a8f2dd02af0a1810ad2772e3173994cc",
+    "crates/victory-shader/src/emit/bitcode/opt.rs": "5113995fdf85948880a3061d98d03283a3aefac4",
+    "crates/victory-shader/src/emit/bitcode.rs": "36bf3a495b42ad803e1888f745fd3d7e5a4e7389",
+    "crates/victory-shader/src/emit/host.rs": "73a91265e8aa97a62a526304dec2b5dc82ca1735",
+    "patches/vkd3d.patch": "55dabd3b27f7d476a128cb4bb44b6b576a60d4c8",
+    "patches/vkd3d.dxil-spirv.patch": "a7c9753167af577a984585e9850362fb28fbc2db"
+  },
+  "inputs": {
+    "job/windows.ps1": "47322f9a69d8d70e94e5a576cfb63f48aaa3f9a5"
+  },
+  "diagnostic_only": false,
+  "scope": "Nine decoded shapes, two seeds; mask/min targets; narrow mask/min, high-bit, full-range, branch, cross-lane and OOB-min controls. Eight native paired ABBA/BAAB blocks; 10% target gain, <=3% regression/noise; exact output. WARP-only capability exception on exact confirmed four-lane maximum for both cross-lane PSOs: 64 WARP samples/32768 words rather than 72/36864; all 9 shaders lowered and activation logged; native wave32 mandatory, all 576 samples unchanged.",
+  "expected_cases": 2,
+  "expected_timed_warp_samples": 64,
+  "expected_timed_warp_words": 32768,
+  "expected_native_samples": 576,
+  "expected_native_words": 150994944,
+  "warp_wave32_supported_samples": 72,
+  "warp_wave32_supported_words": 36864
+}
