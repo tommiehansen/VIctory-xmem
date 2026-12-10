@@ -14,5 +14,5 @@
   },
   "diagnostic_only": true,
   "expected_cases": 344,
-  "scope": "Same-binary decoded original/balanced source read with dynamic values, 10 widths, two seeds and unsigned out-of-range controls. Exact correctness only."
+  "scope": "Same-binary decoded original/balanced source read with dynamic values, 10 widths, two seeds and unsigned out-of-range controls. Exact correctness only. Both A and B require complete explicit WARP output; timing is not collected."
 }
