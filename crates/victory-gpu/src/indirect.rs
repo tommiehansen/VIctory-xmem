@@ -3369,6 +3369,93 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         }
     }
 
+    #[test]
+    fn host_list_mixed_submission_exact_control() {
+        let host = super::host().expect("host required for mixed submission control");
+        // What earlier tests left in the debug layer's queue, if it is on.
+        let _ = host.log_messages();
+        let lists = [host.new_list().expect("first host list"), host.new_list().expect("second host list")];
+        let worker = compile_cs(&host.device, WORKER_CS).expect("worker shader must compile");
+        const KIND_DISPATCH: u32 = 2;
+        const STRIDE: u32 = 12;
+        const STEP: u32 = 32;
+        let signature = {
+            let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+                Type: D3D12_INDIRECT_ARGUMENT_TYPE(KIND_DISPATCH as i32),
+                ..Default::default()
+            };
+            let desc = D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: STRIDE,
+                NumArgumentDescs: 1,
+                pArgumentDescs: &arg,
+                NodeMask: 0,
+            };
+            let mut sig: Option<ID3D12CommandSignature> = None;
+            // SAFETY: a valid single-argument command signature description.
+            unsafe {
+                host.device
+                    .CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig)
+                    .unwrap();
+            }
+            sig.unwrap()
+        };
+        let windows: [&[u32]; 2] = [&[1, 4, 17, 98], &[2, 11, 32, 63]];
+        let direct = [3u32, 9u32];
+        let mut sources = Vec::new();
+        for groups in windows {
+            let total = groups.len() * STEP as usize;
+            let (buffer, ptr) = host.shared_buffer(total as u64).expect("indirect input buffer");
+            let mut bytes = vec![0xffu8; total];
+            for (i, &g) in groups.iter().enumerate() {
+                for (w, word) in [g, 1, 1].into_iter().enumerate() {
+                    let at = i * STEP as usize + w * 4;
+                    bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                }
+            }
+            // SAFETY: the mapping holds `total` bytes.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, total) };
+            sources.push(buffer);
+        }
+        let outputs = [host.shared_buffer(256).expect("first output buffer"), host.shared_buffer(256).expect("second output buffer")];
+        for grouped in [false, true] {
+            for i in 0..lists.len() {
+                let list = &lists[i];
+                let groups = windows[i];
+                let (hits_buf, hits_ptr) = &outputs[i];
+                // SAFETY: mapped buffer, previous submission has completed.
+                unsafe { std::ptr::write_bytes(*hits_ptr, 0, 256) };
+                let scratch = bound_ahead(list, (&sources[i], 0), (KIND_DISPATCH, STEP, groups.len() as u32)).unwrap();
+                assert_eq!(list.indirect_state(&scratch), readable_after_clamp());
+                // SAFETY: all buffers and pipeline stay live until completion.
+                unsafe {
+                    list.list.SetComputeRootSignature(&worker.root);
+                    list.list.SetPipelineState(&worker.pso);
+                    list.list.SetComputeRootUnorderedAccessView(0, hits_buf.GetGPUVirtualAddress());
+                    list.list.Dispatch(direct[i], 1, 1);
+                    for k in 0..groups.len() as u64 {
+                        list.list.ExecuteIndirect(&signature, 1, &scratch, k * u64::from(STEP), None, 0);
+                    }
+                }
+                list.close();
+            }
+            if grouped {
+                host.execute(&[&lists[0], &lists[1]]);
+            } else {
+                for list in &lists {
+                    host.execute(&[list]);
+                }
+            }
+            assert_eq!(host.log_messages(), None, "mixed submission debug errors");
+            for i in 0..lists.len() {
+                let expected = direct[i] + windows[i].iter().sum::<u32>();
+                let actual = unsafe { (outputs[i].1 as *const u32).read_volatile() };
+                assert_eq!(actual, expected, "grouped={grouped} list={i}");
+                lists[i].reset();
+            }
+        }
+        println!("HOST_LIST_MIXED_SYNC_EXACT: two independent outputs, separate and grouped submissions");
+    }
+
     /// The state a host list's clamp leaves its scratch buffer in, as the
     /// list tracks it: indirect arguments, or common with enhanced barriers
     /// (no state tracked, `Around::Named`).
