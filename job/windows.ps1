@@ -5,7 +5,7 @@ out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export VICTORY_WARP=1 VICTORY_D3D12_WARP=1
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/transfer-waw-target}")"
-pin=c10124ea3ab43816dc69a83fad04db7f5f568d68
+pin=b37efb9323d3c6c868e1adf4b17dd63fccf0a28b
 dir="$(cygpath -u "$RUNNER_TEMP")/transfer-waw"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
@@ -24,6 +24,9 @@ grep -q 'TRANSFER_WAW_EXACT 114688' "$out/diagnostic.warp.log"
 "$out/diagnostic.exe" --exact host::tests::transfer_mixed_renderable_raw_war_readback --ignored --nocapture --test-threads=1 | tee "$out/mixed.warp.log"
 grep -q 'MIXED_WAW_EXACT 1984' "$out/mixed.warp.log"
 grep -q 'test result: ok. 1 passed; 0 failed' "$out/mixed.warp.log"
+"$out/diagnostic.exe" --exact host::tests::transfer_texture_overlap_deferred_war_readback --ignored --nocapture --test-threads=1 | tee "$out/texture-war.warp.log"
+grep -q 'TEXTURE_WAR_EXACT 1984' "$out/texture-war.warp.log"
+grep -q 'test result: ok. 1 passed; 0 failed' "$out/texture-war.warp.log"
 rustc -Vv > "$out/toolchain.txt"
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
