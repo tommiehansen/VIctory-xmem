@@ -3375,7 +3375,7 @@ fn uniform_m0_relative_read_paired_timed() {
     let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
     let warp = crate::envs::var("VICTORY_WARP").is_ok_and(|v| v == "1");
     let host = Host::new(warp).expect("required compute device");
-    let groups = if warp { 16u32 } else { 1024u32 };
+    let groups = if warp { 16u32 } else { 8192u32 };
     let blocks = if warp { 1usize } else { 8usize };
     let mut samples = 0usize;
     let mut exact_words = 0usize;
