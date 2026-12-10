@@ -3313,6 +3313,10 @@ fn uniform_m0_relative_read_paired_dynamic_exact() {
     for count in [1u16, 7, 8, 9, 32, 33, 64, 128, 129, 252] {
         let literal = |k: u16| 0x9e37_79b9u32.wrapping_mul(u32::from(k) + 1);
         let mut body = vec![s_mov_b32(124, 0)];
+        // v1..v3 hold the three seed constants, not the M0 index.
+        for reg in 1..=3u8 {
+            body.push(vop1(0x001, reg, sgpr(reg)));
+        }
         for k in 0..count {
             let reg = (k + 4) as u8;
             let source = 1 + (k % 3) as u8;
