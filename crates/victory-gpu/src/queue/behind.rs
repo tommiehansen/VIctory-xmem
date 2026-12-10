@@ -1500,7 +1500,7 @@ mod tests {
             )
         };
         let run_arm = |reference: bool, shape: usize| {
-            const PAIRS: usize = 256;
+            const PAIRS: usize = 1024;
             let prepared: Vec<_> = (0..PAIRS).map(|_| make_pair(shape)).collect();
             let mut completed = Vec::with_capacity(PAIRS);
             crate::host::joinable_test_reference_mode(reference);
@@ -1520,15 +1520,18 @@ mod tests {
         for shape in 0..4 {
             for seed in [17usize, 73] {
                 // warm both implementations before measuring this shape.
-                for _ in 0..4 {
-                    std::hint::black_box(run_arm(true, shape));
-                    std::hint::black_box(run_arm(false, shape));
+                for warm in 0..4 {
+                    let first_ref = (warm + seed) % 2 == 0;
+                    std::hint::black_box(run_arm(first_ref, shape));
+                    std::hint::black_box(run_arm(!first_ref, shape));
                 }
                 let mut ab = Vec::new();
                 let mut aa = Vec::new();
-                for block in 0..16 {
-                    let is_ab = block % 2 == 0;
-                    let first_ref = (block / 2 + (seed ^ (seed >> 3))) % 2 == 0;
+                for block in 0..32 {
+                    let pair = block / 2;
+                    // alternate which comparison comes first, independently of AB arm order.
+                    let is_ab = block % 2 == (pair / 2 + seed) % 2;
+                    let first_ref = (pair + (seed ^ (seed >> 3))) % 2 == 0;
                     let first = run_arm(!is_ab || first_ref, shape);
                     let second = run_arm(!is_ab || !first_ref, shape);
                     println!(
@@ -1545,8 +1548,8 @@ mod tests {
                 ab.sort_by(f64::total_cmp);
                 aa.sort_by(f64::total_cmp);
                 println!(
-                    "JOINABLE_REAL_JOB_AB shape={shape} seed={seed} ab_median_pct={:.6} aa_median_pct={:.6} pairs_per_arm=256",
-                    (ab[3] + ab[4]) / 2.0, (aa[3] + aa[4]) / 2.0,
+                    "JOINABLE_REAL_JOB_AB shape={shape} seed={seed} ab_median_pct={:.6} aa_median_pct={:.6} pairs_per_arm=1024",
+                    (ab[7] + ab[8]) / 2.0, (aa[7] + aa[8]) / 2.0,
                 );
             }
         }
