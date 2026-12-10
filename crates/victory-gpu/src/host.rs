@@ -4562,6 +4562,138 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 mod late_tests {
     use super::{continues, join_ranges, touches};
 
+    /// Actual late D3D12 submissions with full-byte CPU-visible readback checks.
+    /// This measures explicit consumer epochs, not automatic texture hazards.
+    #[test]
+    fn readback_epoch_real_activation() {
+        use super::{LATE_READS, LATE_WAITS, WHY_MOST, WHY_READ};
+        use std::sync::atomic::Ordering::Relaxed;
+        use std::time::Instant;
+
+        const BYTES: usize = 64 * 1024;
+        let host = super::host().expect("D3D12 host required");
+        let counters = |why: usize| {
+            (LATE_WAITS[0][why].load(Relaxed), LATE_WAITS[1][why].load(Relaxed))
+        };
+        let delta = |before: (u64, u64), after: (u64, u64)| {
+            (after.0.checked_sub(before.0).expect("wait counter reset"),
+             after.1.checked_sub(before.1).expect("time counter reset"))
+        };
+        let expected = |seed: u8, region: usize, offset: usize, feedback: bool| {
+            let start = (offset as u8).wrapping_mul(31).wrapping_add(seed);
+            let tag = |r: usize| (r as u8).wrapping_mul(13).wrapping_add(1);
+            if feedback {
+                (0..=region).fold(start, |value, r| value.wrapping_add(tag(r)))
+            } else {
+                start.wrapping_add(tag(region))
+            }
+        };
+        struct SettleOnDrop(bool);
+        impl Drop for SettleOnDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    super::settle_for_fence();
+                }
+            }
+        }
+        let mut rows = 0;
+        for regions in [1usize, 8, 32] {
+            for seed in [17u8, 73] {
+                for trial in 0..4 {
+                    for mode in if trial % 2 == 0 {
+                        ["serial", "grouped", "feedback"]
+                    } else {
+                        ["grouped", "feedback", "serial"]
+                    } {
+                        super::settle_for_fence();
+                        let feedback = mode == "feedback";
+                        let epoch = if mode == "grouped" { regions } else { 1 };
+                        let mut output = vec![vec![0xccu8; BYTES]; regions];
+                        let mut explicit_calls = 0u64;
+                        let mut explicit_waits = (0u64, 0u64);
+                        let mut submit_waits = (0u64, 0u64);
+                        let mut backlog_waits = (0u64, 0u64);
+                        let mut submit_ns = 0u128;
+                        let mut settle_ns = 0u128;
+                        let read_start = LATE_READS.each_ref().map(|n| n.load(Relaxed));
+                        for first in (0..regions).step_by(epoch) {
+                            let end = (first + epoch).min(regions);
+                            let mut prepared = Vec::with_capacity(end - first);
+                            for i in first..end {
+                                let list = host.new_list().expect("readback list");
+                                let (upload, mapped) = host.upload_buffer(BYTES as u64)
+                                    .expect("upload buffer");
+                                let back = host.read_back_buffer(BYTES as u64)
+                                    .expect("readback buffer");
+                                let tag = (i as u8).wrapping_mul(13).wrapping_add(1);
+                                // The feedback control really consumes the previous landed bytes.
+                                // SAFETY: mapped upload owns BYTES writable bytes.
+                                unsafe {
+                                    for j in 0..BYTES {
+                                        let value = if feedback && i > 0 {
+                                            output[i - 1][j].wrapping_add(tag)
+                                        } else {
+                                            expected(seed, i, j, feedback)
+                                        };
+                                        mapped.add(j).write(value);
+                                    }
+                                    list.list.CopyBufferRegion(&back, 0, &upload, 0, BYTES as u64);
+                                }
+                                list.deferred().hold_upload(upload, BYTES as u64);
+                                list.defer_read_back(back, output[i].as_mut_ptr(), [BYTES, 1, BYTES]);
+                                list.close();
+                                prepared.push(crate::list::Detached::for_readback_epoch_test(list));
+                            }
+                            let mut guard = SettleOnDrop(true);
+                            let read_before = counters(WHY_READ);
+                            let most_before = counters(WHY_MOST);
+                            let start = Instant::now();
+                            for list in prepared {
+                                host.execute_late(vec![list], vec![0]);
+                            }
+                            submit_ns += start.elapsed().as_nanos();
+                            let read_after = counters(WHY_READ);
+                            let most_after = counters(WHY_MOST);
+                            let d = delta(read_before, read_after);
+                            submit_waits.0 += d.0;
+                            submit_waits.1 += d.1;
+                            let d = delta(most_before, most_after);
+                            backlog_waits.0 += d.0;
+                            backlog_waits.1 += d.1;
+                            let start = Instant::now();
+                            super::settle_now(WHY_READ);
+                            settle_ns += start.elapsed().as_nanos();
+                            guard.0 = false;
+                            let d = delta(read_after, counters(WHY_READ));
+                            explicit_waits.0 += d.0;
+                            explicit_waits.1 += d.1;
+                            explicit_calls += 1;
+                            // Observe only after the actual relay has settled the epoch.
+                            for i in first..end {
+                                for (j, &byte) in output[i].iter().enumerate() {
+                                    assert_eq!(byte, expected(seed, i, j, feedback),
+                                        "mode={mode} region={i} byte={j}");
+                                }
+                            }
+                        }
+                        let reads = LATE_READS.each_ref().map(|n| n.load(Relaxed));
+                        let reads: [u64; 3] = std::array::from_fn(|i|
+                            reads[i].checked_sub(read_start[i]).expect("read counter reset"));
+                        assert_eq!(explicit_calls as usize, regions.div_ceil(epoch));
+                        println!("READBACK_EPOCH_RAW mode={mode} regions={regions} seed={seed} trial={trial} bytes={} explicit_calls={explicit_calls} explicit_waits={} explicit_us={} submit_waits={} submit_us={} backlog_waits={} backlog_us={} submit_ns={submit_ns} settle_ns={settle_ns} copy_reads={} fill_reads={} texture_reads={}",
+                            regions * BYTES, explicit_waits.0, explicit_waits.1,
+                            submit_waits.0, submit_waits.1, backlog_waits.0, backlog_waits.1,
+                            reads[0], reads[1], reads[2]);
+                        rows += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 72);
+        println!("READBACK_EPOCH_REAL_EXACT_PASS rows=72 regions=984 bytes=64487424");
+    }
+
+
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
     #[test]
