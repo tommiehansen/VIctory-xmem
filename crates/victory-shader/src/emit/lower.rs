@@ -18,7 +18,7 @@ use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
 use crate::native::{HwStage, NativeProgram, ResourceType, RootType, StageIo, Usage, UsedResource};
 use crate::resource::{Address, CODE, MEMORY, Resources, Role, Site, Source};
-use crate::structure::{Atom, Bool, LaneExit, Structured};
+use crate::structure::{Atom, Bool, CompactGate, LaneExit, Structured};
 
 /// The ray-tracing node test (`image_bvh_intersect_ray`), a child module so
 /// it shares the emitter's state.
@@ -6977,9 +6977,57 @@ impl<'a> Lower<'a> {
     fn boolean(&mut self, b: Bool, at: usize) -> Result<V, Why> {
         let st = self.x.st;
         match self.reordered.import(&st.bools, b) {
-            Some(r) => self.lowered_bool(r, true, at),
+            Some(r) => {
+                if let Some(&v) = self.bools.get(&(at, true, r)) { return Ok(v); }
+                if let Some(v) = self.compact_boolean(b, r, at) { return Ok(v); }
+                self.lowered_bool(r, true, at)
+            }
             None => self.lowered_bool(b, false, at),
         }
+    }
+
+    /// Compare a complete compact recipe against actual uncached reversed
+    /// BDD operations. Refuse before emitting anything unless all leaves exist.
+    fn compact_boolean(&mut self, b: Bool, r: Bool, at: usize) -> Option<V> {
+        let (plan, cost) = self.x.st.bools.compact_plan(b)?;
+        for &(_, gate) in &plan {
+            if let CompactGate::Leaf(Atom::Lane(v)) = gate {
+                if !self.lane_bits.contains_key(&v) { return None; }
+            } else if matches!(gate, CompactGate::Leaf(_)) {
+                return None;
+            }
+        }
+        let mut stack = vec![r];
+        let mut seen = HashSet::new();
+        let mut original_cost = 0;
+        while let Some(n) = stack.pop() {
+            if !seen.insert(n) || self.bools.contains_key(&(at, true, n)) { continue; }
+            if seen.len() > 4096 { return None; }
+            if let Some((_, lo, hi)) = self.reordered.node(n) {
+                if (lo, hi) != (Bool::FALSE, Bool::TRUE) { original_cost += 1; }
+                stack.extend([lo, hi]);
+            }
+        }
+        if original_cost < 12 || original_cost < cost + 2 { return None; }
+        let mut values = HashMap::with_capacity(plan.len());
+        for (n, gate) in plan {
+            let v = match gate {
+                CompactGate::Leaf(Atom::Lane(v)) => self.lane_bits[&v],
+                CompactGate::Leaf(_) => unreachable!(),
+                CompactGate::Const(v) => self.s.m.bool(v),
+                CompactGate::Not(a) => {
+                    let t = self.s.m.bool(true);
+                    self.s.m.bin(at, Bin::Xor, values[&a], t)
+                }
+                CompactGate::And(a, b) => self.s.m.bin(at, Bin::And, values[&a], values[&b]),
+                CompactGate::Or(a, b) => self.s.m.bin(at, Bin::Or, values[&a], values[&b]),
+                CompactGate::Xor(a, b) => self.s.m.bin(at, Bin::Xor, values[&a], values[&b]),
+            };
+            values.insert(n, v);
+        }
+        let v = values[&b];
+        self.bools.insert((at, true, r), v);
+        Some(v)
     }
 
     /// The code of `b`, a node of [`Self::reordered`] (`reordered`) or of the

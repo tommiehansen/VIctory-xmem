@@ -62,6 +62,27 @@ pub(crate) enum Fact {
     WithinAny(Vec<Bool>),
 }
 
+/// A bounded lowering-only gate DAG. Canonical BDDs remain authoritative.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum CompactGate {
+    Leaf(Atom),
+    Const(bool),
+    Not(Bool),
+    And(Bool, Bool),
+    Or(Bool, Bool),
+    Xor(Bool, Bool),
+}
+
+impl CompactGate {
+    fn inputs(self) -> [Option<Bool>; 2] {
+        match self {
+            Self::Leaf(_) | Self::Const(_) => [None, None],
+            Self::Not(a) => [Some(a), None],
+            Self::And(a, b) | Self::Or(a, b) | Self::Xor(a, b) => [Some(a), Some(b)],
+        }
+    }
+}
+
 /// Reduced ordered binary decision diagrams over [`Atom`]s.
 #[derive(Debug, Clone)]
 pub struct Bools {
@@ -69,6 +90,7 @@ pub struct Bools {
     nodes: Vec<(u32, Bool, Bool)>,
     unique: Map<(u32, Bool, Bool), Bool>,
     memo: Map<(Bool, Bool, Bool), Bool>,
+    compact: Map<Bool, CompactGate>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -132,6 +154,7 @@ impl Bools {
             ],
             unique: Map::default(),
             memo: Map::default(),
+            compact: Map::default(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -162,6 +185,7 @@ impl Bools {
             nodes: self.nodes.clone(),
             unique: self.unique.clone(),
             memo: Map::default(),
+            compact: Map::default(),
             atoms: self.atoms.clone(),
             born: self.born.clone(),
             ids: self.ids.clone(),
@@ -250,6 +274,8 @@ impl Bools {
         self.nodes = new_nodes;
         self.unique = new_unique;
         self.memo.clear();
+        // Node ids changed; discard optional lowering recipes.
+        self.compact.clear();
         self.gc_at = if self.nodes.len() >= MAX_NODES * 7 / 8 {
             usize::MAX
         } else {
@@ -265,6 +291,61 @@ impl Bools {
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         let (v, lo, hi) = self.nodes[b.0 as usize];
         (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
+    }
+
+    fn record_compact(&mut self, r: Bool, gate: CompactGate) {
+        if self.overflow || r <= Bool::TRUE || self.compact.len() >= 4096 {
+            return;
+        }
+        // Strictly decreasing ids guarantee an acyclic recipe.
+        if gate.inputs().into_iter().flatten().all(|a| a < r) {
+            self.compact.entry(r).or_insert(gate);
+        }
+    }
+
+    /// The plan is accepted only for existing lane atoms. Other atom kinds
+    /// retain the original dominance, dead-mask and opaque checks in lowering.
+    pub(crate) fn compact_plan(&self, root: Bool) -> Option<(Vec<(Bool, CompactGate)>, usize)> {
+        if self.overflow || !self.compact.contains_key(&root) {
+            return None;
+        }
+        let mut support = HashSet::new();
+        let mut seen = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(b) = stack.pop() {
+            if !seen.insert(b) { continue; }
+            if seen.len() > 4096 { return None; }
+            if let Some((a, lo, hi)) = self.node(b) {
+                if !matches!(a, Atom::Lane(_)) { return None; }
+                support.insert(a);
+                stack.extend([lo, hi]);
+            }
+        }
+        if seen.len() < 12 { return None; }
+        fn visit(
+            b: Bool, table: &Bools, support: &HashSet<Atom>,
+            seen: &mut HashSet<Bool>, plan: &mut Vec<(Bool, CompactGate)>,
+            cost: &mut usize,
+        ) -> Option<()> {
+            if !seen.insert(b) { return Some(()); }
+            if seen.len() > 64 { return None; }
+            let gate = match table.node(b) {
+                None => CompactGate::Const(b == Bool::TRUE),
+                Some((a, Bool::FALSE, Bool::TRUE)) if support.contains(&a) => CompactGate::Leaf(a),
+                Some(_) => *table.compact.get(&b)?,
+            };
+            for a in gate.inputs().into_iter().flatten() {
+                visit(a, table, support, seen, plan, cost)?;
+            }
+            if !matches!(gate, CompactGate::Leaf(_) | CompactGate::Const(_)) {
+                *cost += 1;
+            }
+            plan.push((b, gate));
+            Some(())
+        }
+        let (mut plan, mut cost) = (Vec::new(), 0);
+        visit(root, self, &support, &mut HashSet::new(), &mut plan, &mut cost)?;
+        Some((plan, cost))
     }
 
     /// The atoms `b` depends on, in variable order.
@@ -356,15 +437,21 @@ impl Bools {
     }
 
     fn and(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, b, Bool::FALSE)
+        let r = self.ite(a, b, Bool::FALSE);
+        self.record_compact(r, CompactGate::And(a, b));
+        r
     }
 
     fn or(&mut self, a: Bool, b: Bool) -> Bool {
-        self.ite(a, Bool::TRUE, b)
+        let r = self.ite(a, Bool::TRUE, b);
+        self.record_compact(r, CompactGate::Or(a, b));
+        r
     }
 
     fn not(&mut self, a: Bool) -> Bool {
-        self.ite(a, Bool::FALSE, Bool::TRUE)
+        let r = self.ite(a, Bool::FALSE, Bool::TRUE);
+        self.record_compact(r, CompactGate::Not(a));
+        r
     }
 
     fn andn2(&mut self, a: Bool, b: Bool) -> Bool {
@@ -395,7 +482,9 @@ impl Bools {
 
     fn xor(&mut self, a: Bool, b: Bool) -> Bool {
         let nb = self.not(b);
-        self.ite(a, nb, b)
+        let r = self.ite(a, nb, b);
+        self.record_compact(r, CompactGate::Xor(a, b));
+        r
     }
 
     fn xnor(&mut self, a: Bool, b: Bool) -> Bool {
@@ -3916,6 +4005,42 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
 mod tests {
     use super::*;
     use crate::ir;
+
+    #[test]
+    fn compact_lane_gate_plan_is_exact_and_bounded() {
+        let mut b = Bools::new();
+        let atoms: Vec<_> = (0..8).map(|i| b.atom(Atom::Lane(Value(i)), 0)).collect();
+        let mut root = atoms[0];
+        for &a in &atoms[1..] { root = b.xor(root, a); }
+        let (plan, cost) = b.compact_plan(root).expect("parity DAG");
+        assert_eq!(cost, 7);
+        for bits in 0..256u32 {
+            let mut values: HashMap<Bool, bool> = HashMap::new();
+            for &(n, gate) in &plan {
+                let v = match gate {
+                    CompactGate::Leaf(Atom::Lane(Value(i))) => bits & (1 << i) != 0,
+                    CompactGate::Leaf(_) => panic!("unexpected atom"),
+                    CompactGate::Const(v) => v,
+                    CompactGate::Not(a) => !values[&a],
+                    CompactGate::And(a, c) => values[&a] & values[&c],
+                    CompactGate::Or(a, c) => values[&a] | values[&c],
+                    CompactGate::Xor(a, c) => values[&a] ^ values[&c],
+                };
+                values.insert(n, v);
+            }
+            assert_eq!(values[&root], bits.count_ones() % 2 == 1);
+        }
+        let opaque = b.atom(Atom::Opaque(Value(80), Value(81)), 0);
+        let mixed = b.xor(root, opaque);
+        assert!(b.compact_plan(mixed).is_none());
+        let phi = b.atom(Atom::Phi(Value(82)), 0);
+        let mixed = b.and(root, phi);
+        assert!(b.compact_plan(mixed).is_none());
+        let small = b.xor(atoms[0], atoms[1]);
+        assert!(b.compact_plan(small).is_none());
+        let remap = b.gc_remap(&[root]);
+        assert!(b.compact_plan(remap[root.0 as usize]).is_none());
+    }
 
     /// A 22-layer parity diamond: 2^22 tree paths (past `MAX_MEET`, where
     /// `meet` answers "maybe") but ~60 diagram nodes, which the exact checks
