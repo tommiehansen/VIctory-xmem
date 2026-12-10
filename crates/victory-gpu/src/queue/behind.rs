@@ -785,7 +785,7 @@ impl Work for Job {
                 if count >= most || lists.1.len() + order.len() > most_lists {
                     return Err(next);
                 }
-                let can_join = if order.len() == 1 && !reference_mode {
+                let can_join = if order.len() == 1 {
                     crate::host::joinable(hosts(), &[more[order[0]].host()])
                 } else {
                     let runs: Vec<&crate::host::HostList> =
