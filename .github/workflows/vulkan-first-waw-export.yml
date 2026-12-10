@@ -1,0 +1,49 @@
+name: Export first-WAW D3D12 test fixture
+on:
+  push:
+    branches: [vulkan/first-waw-export-20261210]
+permissions:
+  contents: read
+jobs:
+  windows_export:
+    runs-on: windows-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e9383adbeb20b0b00d696a247ee404a2584308fb
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: vulkan-first-waw-msvc-v1
+      - name: Compile and verify exact test fixture
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source_sha = 'e9383adbeb20b0b00d696a247ee404a2584308fb'
+          if ((git rev-parse HEAD).Trim() -ne $source_sha) { throw 'Source SHA mismatch' }
+          cargo test --locked -p victory-gpu --lib --no-run
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo compilation failed' }
+          $test_files = @(Get-ChildItem -Path 'target/debug/deps' -Filter 'victory_gpu-*.exe' -File)
+          $matches = @()
+          foreach ($test_file in $test_files) {
+            $list_output = (& $test_file.FullName --list --ignored 2>&1 | Out-String)
+            if ($list_output -match 'host::tests::transfer_multibuffer_first_waw_readback') { $matches += $test_file }
+          }
+          if ($matches.Count -ne 1) { throw "Expected exactly one first-WAW test executable, found $($matches.Count)" }
+          $test_output = (& $matches[0].FullName 'host::tests::transfer_multibuffer_first_waw_readback' '--exact' '--ignored' '--nocapture' '--test-threads=1' 2>&1 | Out-String)
+          Write-Output $test_output
+          if ($LASTEXITCODE -ne 0 -or $test_output -notmatch 'MULTIBUFFER_FIRST_WAW_EXACT 81920' -or $test_output -notmatch '1 passed; 0 failed') { throw 'First-WAW exactness failed' }
+          New-Item -ItemType Directory -Force -Path 'export' | Out-Null
+          Copy-Item $matches[0].FullName 'export/first-waw-test.exe'
+          $hash = (Get-FileHash 'export/first-waw-test.exe' -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -Path 'export/sha256.txt' -Value "$hash  first-waw-test.exe"
+          Set-Content -Path 'export/source.txt' -Value "source=$source_sha`nexpected_oracle=MULTIBUFFER_FIRST_WAW_EXACT 81920`ntest=host::tests::transfer_multibuffer_first_waw_readback"
+      - name: Upload exact fixture and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-waw-test-msvc-v1
+          path: export/
+          if-no-files-found: error
+          retention-days: 7
