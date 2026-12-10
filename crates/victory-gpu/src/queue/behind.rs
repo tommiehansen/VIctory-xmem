@@ -751,6 +751,10 @@ impl Work for Job {
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
+        #[cfg(test)]
+        let reference_mode = crate::host::joinable_reference_enabled_for_test();
+        #[cfg(not(test))]
+        let reference_mode = false;
         let (most, most_lists) = crate::host::JOINS;
         if most < 2 {
             return Err(next);
@@ -785,10 +789,6 @@ impl Work for Job {
                 if count >= most || lists.1.len() + order.len() > most_lists {
                     return Err(next);
                 }
-                #[cfg(test)]
-                let reference_mode = crate::host::joinable_reference_enabled_for_test();
-                #[cfg(not(test))]
-                let reference_mode = false;
                 let can_join = if order.len() == 1 && !reference_mode {
                     crate::host::joinable(hosts(), &[more[order[0]].host()])
                 } else {
@@ -825,22 +825,30 @@ impl Work for Job {
         };
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(next_queue, more, then) => {
-                // Consecutive `ExecuteCommandLists` on the same title queue
-                // with no folded Wait/Value in between have no implicit GPU
-                // barrier in D3D12 (and each `HostList` resets `ran`/`dirty`
-                // to `ALL_WORK`, so title barriers in `more` still wait for
-                // earlier lists); only insert a `joint()` across queue
-                // switches or after a folded Wait/Value.
-                if sync_pending || next_queue != last_queue {
-                    parts.push(order.len());
-                } else {
+            Job::Run(next_queue, more, mut then) => {
+                // preserve the same queue and sync boundary rules.
+                let split = sync_pending || next_queue != last_queue;
+                let cut = order.len();
+                let offset = lists.len();
+                if !split {
                     crate::host::note_same_queue_joint_skipped();
                 }
                 last_queue = next_queue;
                 sync_pending = false;
                 merged_runs += 1;
-                order.extend(then.into_iter().map(|i| i + lists.len()));
+                if split && parts.is_empty() && parts.capacity() == 0
+                    && then.capacity() > 0 && !reference_mode
+                {
+                    order.extend(then.iter().map(|&i| i + offset));
+                    then.clear();
+                    then.push(cut);
+                    parts = then;
+                } else {
+                    if split {
+                        parts.push(cut);
+                    }
+                    order.extend(then.into_iter().map(|i| i + offset));
+                }
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
@@ -1369,6 +1377,43 @@ mod tests {
     }
 
 
+
+    /// verify two consecutive cross-queue joins retain ordered split points.
+    #[test]
+    fn joinable_real_jobs_three_queues_exact() {
+        let host = crate::host::host().expect("D3D12 host required");
+        let first = host.new_list().expect("first HostList");
+        let second = host.new_list().expect("second HostList");
+        let third = host.new_list().expect("third HostList");
+        let mut written = 0u64;
+        let src_a = [0x17u8; 32];
+        let src_b = [0x39u8; 32];
+        let mut dst_a = [0u8; 32];
+        let mut dst_b = [0u8; 32];
+        first.defer_write((&mut written as *mut u64).cast(), crate::queue::Written::Value(0x1020_3040_5060_7080), 8);
+        second.defer_fill(dst_a.as_mut_ptr(), src_a.as_ptr(), src_a.len());
+        third.defer_fill(dst_b.as_mut_ptr(), src_b.as_ptr(), src_b.len());
+        first.close();
+        second.close();
+        third.close();
+        let mut job = Job::Run(1, vec![crate::list::Detached::for_joinable_test(first)], vec![0]);
+        let step2 = Job::Run(2, vec![crate::list::Detached::for_joinable_test(second)], vec![0]);
+        let step3 = Job::Run(3, vec![crate::list::Detached::for_joinable_test(third)], vec![0]);
+        assert!(matches!(<Job as Work>::take_along(&mut job, step2), Ok(true)));
+        assert!(matches!(<Job as Work>::take_along(&mut job, step3), Ok(true)));
+        let Job::Joined(queue, lists, order, parts, signals, pending, merged) = job else {
+            panic!("three actual jobs did not combine");
+        };
+        assert_eq!((queue, order.len(), parts.as_slice(), signals.len(), pending, merged),
+            (3, 3, &[1, 2][..], 0, false, 2));
+        host.execute_parts(lists, order, &parts);
+        crate::host::settle_for_fence();
+        assert_eq!(written, 0x1020_3040_5060_7080);
+        assert_eq!(dst_a, src_a);
+        assert_eq!(dst_b, src_b);
+        println!("JOINABLE_REAL_JOB_THREE_QUEUE_EXACT_PASS");
+    }
+
     /// Full Job::take_along A/B on genuine deferred D3D12 host lists.
     #[test]
     fn joinable_real_jobs_ab_benchmark() {
@@ -1430,9 +1475,9 @@ mod tests {
             for seed in [17usize, 73] {
                 let mut ab = Vec::new();
                 let mut aa = Vec::new();
-                for block in 0..8 {
+                for block in 0..16 {
                     let is_ab = block % 2 == 0;
-                    let first_ref = (block / 2 + seed) % 2 == 0;
+                    let first_ref = (block / 2 + (seed ^ (seed >> 3))) % 2 == 0;
                     let first = run_arm(!is_ab || first_ref, shape);
                     let second = run_arm(!is_ab || !first_ref, shape);
                     if is_ab {
@@ -1446,7 +1491,7 @@ mod tests {
                 aa.sort_by(f64::total_cmp);
                 println!(
                     "JOINABLE_REAL_JOB_AB shape={shape} seed={seed} ab_median_pct={:.6} aa_median_pct={:.6} pairs_per_arm=256",
-                    (ab[1] + ab[2]) / 2.0, (aa[1] + aa[2]) / 2.0,
+                    (ab[3] + ab[4]) / 2.0, (aa[3] + aa[4]) / 2.0,
                 );
             }
         }
