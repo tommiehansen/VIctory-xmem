@@ -1,0 +1,17 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "efdee3ad3bfc12b55a064123af17b9910608a50b",
+  "candidate": "f28f67a82f2dda9da20d244cefaa5a728ce39b46",
+  "test_family": "transfer-single-target-waw-exact-v1",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/host.rs": "e8239556c0e2f5d36150353c995b26534d12880e",
+    "patches/vkd3d.patch": "55dabd3b27f7d476a128cb4bb44b6b576a60d4c8",
+    "patches/vkd3d.dxil-spirv.patch": "a7c9753167af577a984585e9850362fb28fbc2db"
+  },
+  "inputs": {
+    "job/windows.ps1": "87b1f0e1938c2eafeee950dc9b3355bd7ebd4b88"
+  },
+  "diagnostic_only": true,
+  "expected_exact_bytes": 32768,
+  "scope": "Host-level D3D12 single target repeated transfer WAW byte oracle; artifact for isolated RADV/VKD3D activation test; WARP alone does not qualify native performance."
+}
