@@ -170,11 +170,17 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             exit: Exit::End,
         })
         .collect();
-    let next_offsets: Vec<Option<usize>> = (0..list.len())
-        .map(|i| list.get(i + 1).map(|n| n.offset))
-        .collect();
-    for (n, ((machine, flow), next)) in list.into_iter().zip(flows).zip(next_offsets).enumerate() {
-        let b = leaders.partition_point(|&l| l <= machine.offset) - 1;
+    let mut instructions = list.into_iter().zip(flows).enumerate().peekable();
+    let mut b = 0;
+    let mut parked_at = 0;
+    while let Some((n, (machine, flow))) = instructions.next() {
+        let next = instructions.peek().map(|(_, (next, _))| next.offset);
+        while leaders.get(b + 1).is_some_and(|&l| l <= machine.offset) {
+            b += 1;
+        }
+        while parked.get(parked_at).is_some_and(|m| m.0 < n) {
+            parked_at += 1;
+        }
         let name = machine.name().ok_or(ShaderError::Unsupported {
             offset: machine.offset,
             what: "unknown opcode",
@@ -182,7 +188,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
         let mut fields = machine.fields(wave64);
         // A move to or from a scalar parked in a VGPR lane (`unspill`): its register
         // codes may be ones the machine word cannot hold.
-        if let Ok(k) = parked.binary_search_by_key(&n, |m| m.0)
+        if let Some(&(_, to_code, from_code)) = parked.get(parked_at).filter(|m| m.0 == n)
             && let Fields::Sop {
                 dst: Some(Operand::Scalar { code: to, .. }),
                 src,
@@ -190,7 +196,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             } = &mut fields
             && let Some(Operand::Scalar { code: from, .. }) = src.first_mut()
         {
-            (*to, *from) = (parked[k].1, parked[k].2);
+            (*to, *from) = (to_code, from_code);
         }
         let fallthrough = || block_at(next.ok_or(isa(machine.offset, "falls off the code"))?);
         // A conditional SOPP branch to fallthrough has no register effects
@@ -202,7 +208,10 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
             blocks[b].exit = Exit::Jump(fallthrough()?);
             continue;
         }
-        let ends = flow != Flow::Next || next.is_none_or(|n| leaders.binary_search(&n).is_ok());
+        let ends = flow != Flow::Next || next.is_none_or(|n| {
+            leaders.get(b + 1).is_some_and(|&l| l <= n)
+                && leaders[b + 1..].binary_search(&n).is_ok()
+        });
         if ends {
             blocks[b].exit = match flow {
                 Flow::Next => Exit::Jump(fallthrough()?),
@@ -715,6 +724,7 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
     for &b in &order {
         current.fill(NONE);
         let block = &mut blocks[b];
+        let mut pred_at = 0;
         for reg in members(&live_in[b]) {
             current[index(reg)] = match block.preds[..] {
                 [] => {
@@ -723,7 +733,7 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
                     v
                 }
                 // A single predecessor comes earlier in reverse postorder.
-                [p] => lookup(&outs[p], reg),
+                [p] => lookup_ordered(&outs[p], reg, &mut pred_at),
                 _ => {
                     let value = new_value();
                     block.phis.push(Phi {
@@ -751,11 +761,15 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
     }
     for block in &mut blocks {
         for phi in &mut block.phis {
-            phi.args = block
-                .preds
-                .iter()
-                .map(|&p| lookup(&outs[p], phi.reg))
-                .collect();
+            phi.args.reserve_exact(block.preds.len());
+        }
+        for &p in &block.preds {
+            let mut at = 0;
+            for phi in &mut block.phis {
+                phi.args.push(lookup_ordered(&outs[p], phi.reg, &mut at));
+            }
+        }
+        for phi in &block.phis {
             debug_assert!(!phi.args.contains(&NONE), "{phi:?}");
         }
     }
@@ -938,21 +952,18 @@ fn walks_with_empty_exec(p: &Program, region: &[usize]) -> bool {
 /// early-out: `s_cbranch_execnz` over a far jump to that end, which is left out as well.
 /// `None` if the program has no such branch.
 pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
-    let mut blocks = p.blocks.clone();
-    let mut any = false;
-    for (b, block) in blocks.iter_mut().enumerate() {
+    let mut blocks = None;
+    for b in 0..p.blocks.len() {
         if let Some((next, skip_target)) = early_out_continuation(p, b)
             && skipped_region(p, b, next, skip_target)
                 .is_some_and(|(region, _)| walks_with_empty_exec(p, &region))
         {
+            let block = &mut blocks.get_or_insert_with(|| p.blocks.clone())[b];
             block.insts.pop();
             block.exit = Exit::Jump(next);
-            any = true;
         }
     }
-    if !any {
-        return None;
-    }
+    let mut blocks = blocks?;
     for block in &mut blocks {
         block.phis.clear();
     }
@@ -1026,8 +1037,14 @@ fn early_out_continuation(p: &Program, b: usize) -> Option<(usize, usize)> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    if !p.blocks.iter().any(|b| matches!(b.exit, Exit::Branch { .. })
+        && b.insts.last().is_some_and(|i| matches!(i.name(), "s_cbranch_execz" | "s_cbranch_execnz")))
+    {
+        return None;
+    }
     let n = p.blocks.len();
     let mut max_val = 0usize;
+    if deep {
     for &(_, v) in &p.inputs {
         if v != NONE {
             max_val = max_val.max(v.0 as usize + 1);
@@ -1046,6 +1063,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 }
             }
         }
+    }
     }
     // Scalars moved from register to register (a scalar the compiler parked in a VGPR lane
     // comes back by such a move, `unspill`) are the value they copy.
@@ -1068,53 +1086,53 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                 .iter()
                 .all(|w| w.1 == NONE || !live.get(w.1.0 as usize).copied().unwrap_or(false))
     };
-    for block in &p.blocks {
-        for inst in &block.insts {
-            if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
-                && inst.reads.len() == inst.writes.len()
-                && inst
-                    .reads
-                    .iter()
-                    .chain(&inst.writes)
-                    .all(|r| matches!(r.0, Reg::S(_)))
-            {
-                for (w, r) in inst.writes.iter().zip(&inst.reads) {
-                    if w.1 != NONE {
-                        copy[w.1.0 as usize] = r.1;
-                    }
-                }
-            }
-        }
-    }
-    let mut changed = true;
-    while changed {
-        changed = false;
+    if deep {
         for block in &p.blocks {
             for inst in &block.insts {
-                if !idle(inst, &live) {
-                    for r in &inst.reads {
-                        let idx = r.1.0 as usize;
-                        if idx < live.len() && !live[idx] {
-                            live[idx] = true;
-                            changed = true;
-                        }
-                    }
-                }
-            }
-            for phi in &block.phis {
-                if phi.value != NONE && live[phi.value.0 as usize] {
-                    for &a in &phi.args {
-                        let idx = a.0 as usize;
-                        if idx < live.len() && !live[idx] {
-                            live[idx] = true;
-                            changed = true;
+                if matches!(inst.name(), "s_mov_b32" | "s_mov_b64")
+                    && inst.reads.len() == inst.writes.len()
+                    && inst
+                        .reads
+                        .iter()
+                        .chain(&inst.writes)
+                        .all(|r| matches!(r.0, Reg::S(_)))
+                {
+                    for (w, r) in inst.writes.iter().zip(&inst.reads) {
+                        if w.1 != NONE {
+                            copy[w.1.0 as usize] = r.1;
                         }
                     }
                 }
             }
         }
-    }
-    if deep {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for block in &p.blocks {
+                for inst in &block.insts {
+                    if !idle(inst, &live) {
+                        for r in &inst.reads {
+                            let idx = r.1.0 as usize;
+                            if idx < live.len() && !live[idx] {
+                                live[idx] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                for phi in &block.phis {
+                    if phi.value != NONE && live[phi.value.0 as usize] {
+                        for &a in &phi.args {
+                            let idx = a.0 as usize;
+                            if idx < live.len() && !live[idx] {
+                                live[idx] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         copy_through_phis(p, &mut copy);
     }
     let root = |v: Value| if deep { follow(&copy, v) } else { v };
@@ -1155,8 +1173,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         // skipped arrive from the region instead, with the same scalars.
         deep || join.preds.iter().all(|&q| q == b || inside[q])
     };
-    let mut blocks = p.blocks.clone();
-    let mut any = false;
+    let mut blocks = None;
     for b in 0..n {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;
@@ -1183,14 +1200,12 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
                     .then_some(not_taken)
             });
         if let Some(next) = next {
-            blocks[b].insts.pop();
-            blocks[b].exit = Exit::Jump(next);
-            any = true;
+            let block = &mut blocks.get_or_insert_with(|| p.blocks.clone())[b];
+            block.insts.pop();
+            block.exit = Exit::Jump(next);
         }
     }
-    if !any {
-        return None;
-    }
+    let mut blocks = blocks?;
     for block in &mut blocks {
         block.phis.clear();
     }
@@ -1298,10 +1313,12 @@ fn members(set: &RegSet) -> impl Iterator<Item = Reg> + '_ {
     })
 }
 
-/// `outs` is sorted by register, and holds every register live out.
-fn lookup(outs: &[(Reg, Value)], reg: Reg) -> Value {
-    outs.binary_search_by_key(&reg, |&(r, _)| r)
-        .map_or(NONE, |i| outs[i].1)
+/// Both requests and predecessor outputs are in register order.
+fn lookup_ordered(outs: &[(Reg, Value)], reg: Reg, at: &mut usize) -> Value {
+    while outs.get(*at).is_some_and(|&(r, _)| r < reg) {
+        *at += 1;
+    }
+    outs.get(*at).filter(|&&(r, _)| r == reg).map_or(NONE, |&(_, v)| v)
 }
 
 pub(crate) fn reverse_postorder(blocks: &[Block]) -> Vec<usize> {
