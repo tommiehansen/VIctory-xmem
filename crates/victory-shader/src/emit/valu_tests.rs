@@ -3282,18 +3282,32 @@ fn bounded_xor_decoded_paired() {
     let blocks = if warp { 1usize } else { 8usize };
     let mut samples = 0usize;
     let mut exact_words = 0usize;
-    for shape in ["mask", "min", "narrow-mask", "narrow-min", "high-bit", "full-range"] {
+    for shape in ["mask", "min", "narrow-mask", "narrow-min", "high-bit", "full-range", "branch", "cross-lane", "oob-min"] {
         let mut body = vec![
             vop1(0x001, 3, sgpr(1)),
             vop2(0x25, 3, vgpr(0), 3),
         ];
-        if shape != "full-range" {
+        if !matches!(shape, "full-range" | "oob-min" | "cross-lane") {
             body.push(vop2(0x1b, 3, 159, 3)); // bound dynamic value to 31
         }
-        let xor_k = if shape == "high-bit" { 0x8000_0000 } else { 7 };
+        if shape == "cross-lane" {
+            // Read lane zero before applying any lane-local bound.
+            body.extend(vop3(0x360, 14, vgpr(3), 0x80, 0));
+            body.push(vop1(0x001, 3, sgpr(14)));
+        }
+        let xor_k = if shape == "high-bit" || shape == "oob-min" { 0x8000_0000 } else { 7 };
         body.extend([vop2(0x1d, 3, 255, 3), xor_k]);
         let limit = if shape.starts_with("narrow") { 15 } else { 31 };
         body.push(vop2(if shape.ends_with("min") { 0x13 } else { 0x1b }, 1, 128 + limit, 3));
+        if shape == "branch" {
+            body.extend([
+                0xBF06_0001, // s_cmp_eq_u32 s1, s0
+                0xBF85_0002, // equal: add 2
+                vop2(0x25, 1, 129, 1),
+                0xBF82_0001,
+                vop2(0x25, 1, 130, 1),
+            ]);
+        }
         body.extend([
             vop1(0x001, 2, sgpr(6)),
             vop2(0x1a, 2, 128 + 5, 2),
@@ -3313,7 +3327,7 @@ fn bounded_xor_decoded_paired() {
         for (seed, value) in [(17u32, 0x1234_5678u32), (131, 0xffff_ffff)] {
             for block in 0..=blocks {
                 let input = value.wrapping_add(block as u32 * 17);
-                let inputs = [0, input, 0, 0];
+                let inputs = [if block % 2 == 0 { input } else { input ^ 1 }, input, 0, 0];
                 let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
                 let mut occurrences = [0usize; 2];
                 for arm in order {
@@ -3341,10 +3355,11 @@ fn bounded_xor_decoded_paired() {
                     assert_eq!(out[0].len(), (groups * 32) as usize);
                     for (i, &got) in out[0].iter().enumerate() {
                         let lane = (i as u32) % 32;
-                        let mut x = input.wrapping_add(lane);
-                        if shape != "full-range" { x &= 31; }
+                        let mut x = input.wrapping_add(if shape == "cross-lane" { 0 } else { lane });
+                        if !matches!(shape, "full-range" | "oob-min" | "cross-lane") { x &= 31; }
                         x ^= xor_k;
                         let x = if shape.ends_with("min") { x.min(u32::from(limit)) } else { x & u32::from(limit) };
+                        let x = if shape == "branch" { x.wrapping_add(if block % 2 == 0 { 2 } else { 1 }) } else { x };
                         let want = x.wrapping_add(i as u32).wrapping_add(1);
                         assert_eq!(got, want, "shape={shape} seed={seed} block={block} arm={arm} i={i}");
                     }
@@ -3358,7 +3373,7 @@ fn bounded_xor_decoded_paired() {
             }
         }
     }
-    assert_eq!(samples, 6 * 2 * blocks * 4);
+    assert_eq!(samples, 9 * 2 * blocks * 4);
     assert_eq!(exact_words, samples * groups as usize * 32);
     println!("XOR_TIMED_EXACT warp={warp} samples={samples} exact_words={exact_words} groups={groups}");
 }
