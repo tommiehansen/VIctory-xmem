@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = 'e7e3350755b911b1d6a9fb68bda6dee3802960ca'
-$root = Join-Path $env:RUNNER_TEMP 'joinable-v7-two-write'
+$source_sha = '480ca11c68f39323b5924009e04a4c8c554c95e6'
+$root = Join-Path $env:RUNNER_TEMP 'joinable-v8-timing'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -15,7 +15,7 @@ if ($LASTEXITCODE -ne 0 -or (git -C $root rev-parse HEAD).Trim() -ne $source_sha
 $check = @{
   'crates/victory-gpu/src/host.rs' = 'f2a8bd3a41a86e42756b5267a66ededef5bb1a83'
   'crates/victory-gpu/src/list.rs' = '897e8662b8d40752cba04d36d2bb2269778356fa'
-  'crates/victory-gpu/src/queue/behind.rs' = '907bd7c999abfb123c6318c287a9cc12d8cad612'
+  'crates/victory-gpu/src/queue/behind.rs' = 'f169f66ad085643cfce9a2d637788c11b2cf2a78'
 }
 foreach ($item in $check.GetEnumerator()) {
   if ((git -C $root hash-object $item.Key).Trim() -ne $item.Value) { throw ('source blob mismatch: ' + $item.Key) }
@@ -40,4 +40,4 @@ try {
   if ($results -notmatch 'test result: ok\. 5 passed; 0 failed') { throw 'expected five real job tests' }
   if ($results -notmatch 'JOINABLE_REAL_JOB_TWO_WRITES_HAZARD_EXACT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_AB_COMPLETE' -or $results -notmatch 'JOINABLE_REAL_JOB_CROSS_QUEUE_EXACT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_DEPENDENT_FILL_REJECT_PASS' -or $results -notmatch 'JOINABLE_REAL_JOB_THREE_QUEUE_EXACT_PASS') { throw 'missing exact test marker' }
 } finally { Pop-Location }
-@('source=e7e3350755b911b1d6a9fb68bda6dee3802960ca', 'base=7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312', 'host=f2a8bd3a41a86e42756b5267a66ededef5bb1a83', 'list=897e8662b8d40752cba04d36d2bb2269778356fa', 'behind=907bd7c999abfb123c6318c287a9cc12d8cad612', 'family=joinable-real-job-two-write-v7') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=480ca11c68f39323b5924009e04a4c8c554c95e6', 'base=7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312', 'host=f2a8bd3a41a86e42756b5267a66ededef5bb1a83', 'list=897e8662b8d40752cba04d36d2bb2269778356fa', 'behind=f169f66ad085643cfce9a2d637788c11b2cf2a78', 'family=joinable-real-job-balanced-v8') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
