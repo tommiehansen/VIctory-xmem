@@ -1,0 +1,29 @@
+name: Vulkan first-buffer WAW exact regression
+
+on:
+  push:
+    branches:
+      - vulkan/multibuffer-first-waw-fixture-efdee-20261210
+
+permissions:
+  contents: read
+
+jobs:
+  native_d3d12_exact:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e9383adbeb20b0b00d696a247ee404a2584308fb
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: vulkan-first-waw-windows
+      - name: Run exact 81920-byte D3D12 transfer regression
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked -p victory-gpu --lib transfer_multibuffer_first_waw_readback -- --ignored --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
