@@ -26,6 +26,8 @@ use crate::pipeline::host::HostPipeline;
 
 #[cfg(feature = "diagnostics")]
 mod tiled;
+#[cfg(feature = "diagnostics")]
+mod compute_footprint;
 
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
@@ -5643,6 +5645,8 @@ impl State {
         self.tiled(list, p, true, false, None);
         let builder = crate::pipeline::is_builder(self.pipeline as This);
         self.flush_builder_barrier(list, builder);
+        #[cfg(feature = "diagnostics")]
+        self.trace_compute_footprint(list, p, flags, [x, y, z], builder);
         unsafe { list.list.Dispatch(x, y, z) };
         if builder {
             self.record_builder_dispatch();
@@ -5669,6 +5673,65 @@ impl State {
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         self.after_dispatch(list, p);
+    }
+
+    // Observes a bounded set of recorded dispatches, never changes ordering.
+    // These are title-side ranges, not a certificate of retained host bindings.
+    #[cfg(feature = "diagnostics")]
+    fn trace_compute_footprint(&self, list: &HostList, p: &HostPipeline, flags: u32, groups: [u32; 3], builder: bool) {
+        use compute_footprint::{Footprint, Range};
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_FOOTPRINT").is_some_and(|v| v == "1")) {
+            return;
+        }
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        if seq >= 256 { return; }
+        let inspect = || -> Option<Footprint> {
+            if builder || flags != 0 || !p.compute || p.stages.len() != 1
+                || groups.contains(&0) || self.builder_unknown || !self.builder_written.is_empty()
+            { return None; }
+            let stage = &p.stages[0];
+            let t = stage.translated();
+            if stage.shader.ambient.is_some() || stage.shader.probe.is_some()
+                || stage.page_param.is_some() || t.stores_by_address
+                || !t.host.root_cbvs.is_empty() || !t.host.root_srvs.is_empty()
+                || !t.host.root_uavs.is_empty() || !t.host.root_indexed_views.is_empty()
+                || t.host.user_data.iter().any(|u| !matches!(u.root, RootType::Constants | RootType::Table))
+                || t.used.is_empty() || t.used.len() > 32
+                || t.tables.groups.iter().any(|g| !g.indexed.is_empty())
+            { return None; }
+            let mut out = Footprint::default();
+            for u in &t.used {
+                if u.root != RootType::Table || u.stride != 0
+                    || !matches!(u.kind, ResourceType::Cbv | ResourceType::Srv | ResourceType::Uav)
+                { return None; }
+                let Root::Table(table) = self.roots_ref(true).get(usize::from(u.slot))? else {
+                    return None;
+                };
+                let at = table.checked_add(u64::from(u.table_offset_dwords / 8) * 32)?;
+                let heap = self.heap_of(at)?;
+                if heap.samplers() || heap.index(at)? >= heap.count() { return None; }
+                // Validate the slot's generation with checked_view. Only explicit
+                // buffer descriptors are considered; counter UAVs are excluded.
+                let view = crate::descriptor::checked_view(at)?;
+                let (address, len) = match (&view, u.kind) {
+                    (View::Constant(a, n), ResourceType::Cbv) => (*a, u64::from(*n)),
+                    (View::Shader(_, Some(_)), ResourceType::Srv)
+                    | (View::Unordered(_, 0, Some(_)), ResourceType::Uav) =>
+                        crate::descriptor::host::buffer_range(&view)?,
+                    _ => return None,
+                };
+                let write = u.kind == ResourceType::Uav && t.writes_uav;
+                out.push(Range::new(address, len, write)?)?;
+            }
+            // Untracked writes are never classified as an independent footprint.
+            if t.writes_uav && !out.has_write() { return None; }
+            Some(out)
+        };
+        let observed = inspect();
+        eprintln!("COMPUTE_FOOTPRINT seq={seq} list={:#x} epoch={} pipeline={:#x} groups={groups:?} observed={observed:?} certificate=false",
+            list as *const _ as usize, list.epoch(), p.pso.as_raw() as usize);
     }
 
     fn after_dispatch(&mut self, list: &HostList, p: &HostPipeline) {
