@@ -105,6 +105,10 @@ pub(super) fn build_valu_cs(body: &[u32]) -> HostShader {
 /// [`build_valu_cs`] with `threads` threads in x (thread index in `v0`
 /// on entry, before `body`) and `lds_bytes` of LDS (a multiple of 512).
 fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
+    build_cs_with_vgprs(body, threads, lds_bytes, 8)
+}
+
+fn build_cs_with_vgprs(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16) -> HostShader {
     let mut words = Vec::new();
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
@@ -122,7 +126,7 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
     let native = NativeProgram {
         stage: HwStage::Cs,
         wave64: false,
-        vgprs: 8,
+        vgprs,
         layout: vec![
             RootParam {
                 root: RootType::Constants,
@@ -3250,5 +3254,95 @@ fn rdna_nan_guard_color16_and_color32_match_integer_path() {
         let a = draw_pixel(&ps32_int, c);
         let b = draw_pixel(&ps32_rdna, c);
         assert_eq!(a, b, "Color32 mismatch for {c:#010x?}: int={a:#010x?}, rdna={b:#010x?}");
+    }
+}
+
+
+#[test]
+fn uniform_m0_relative_read_exact_activation() {
+    // Exercise the real decoded v_movrels_b32 source range, not a proxy shader.
+    for count in [1u16, 7, 8, 9, 32, 33, 64, 128, 129, 252] {
+        let mut body = vec![s_mov_b32(124, 0)]; // m0 = root constant s0
+        let literal = |k: u16| 0x9e37_79b9u32.wrapping_mul(u32::from(k) + 1);
+        for k in 0..count {
+            let reg = (k + 4) as u8;
+            let root = if k == 0 { Some(1) }
+                else if k == count / 2 { Some(2) }
+                else if k == count - 1 { Some(3) }
+                else { None };
+            if let Some(root) = root {
+                body.push(vop1(0x001, reg, sgpr(root)));
+            } else {
+                body.extend([vop1(0x001, reg, 255), literal(k)]);
+            }
+        }
+        body.push(vop1(0x043, 0, vgpr(4))); // v0 = v[4 + m0]
+        let shader = build_cs_with_vgprs(&body, 1, 0, count + 4);
+        let n = u32::from(count);
+        let mut indices = vec![0, 1, n / 2, n / 2 + 1, n - 1, n, n + 1, 0x8000_0000, u32::MAX];
+        indices.sort_unstable();
+        indices.dedup();
+        let cases: Vec<[u32; 4]> = indices.iter().flat_map(|&idx| [
+            [idx, 0x1234_5678, 0xdead_beef, 0x7654_3210],
+            [idx, 0xffff_ffff, 0x8000_0000, 0x0102_0304],
+        ]).collect();
+        let mut checked = 0usize;
+        let warp = crate::envs::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+        let backend_name = if warp { "warp" } else { "hardware" };
+        run_cases_on(&shader, &cases, &[(backend_name, warp)], |backend, _, inputs, result| {
+            let k = inputs[0];
+            let expected = if k >= n { 0 }
+                else if k == 0 { inputs[1] }
+                else if k == n / 2 { inputs[2] }
+                else if k == n - 1 { inputs[3] }
+                else { literal(k as u16) };
+            assert_eq!(result, expected, "{backend}: count={count} m0={k}");
+            checked += 1;
+        });
+        assert_eq!(checked, cases.len(), "incomplete backend for count={count}");
+        println!("UNIFORM_M0_READ_EXACT backend={backend_name} count={count} cases={checked}");
+    }
+}
+
+#[test]
+fn uniform_m0_relative_read_paired_dynamic_exact() {
+    // All candidate source registers depend on runtime root constants.
+    // The test-only thread-local switch selects the original or balanced lowering.
+    let warp = crate::envs::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+    let backend = if warp { "warp" } else { "hardware" };
+    for count in [1u16, 7, 8, 9, 32, 33, 64, 128, 129, 252] {
+        let literal = |k: u16| 0x9e37_79b9u32.wrapping_mul(u32::from(k) + 1);
+        let mut body = vec![s_mov_b32(124, 0)];
+        for k in 0..count {
+            let reg = (k + 4) as u8;
+            let source = 1 + (k % 3) as u8;
+            // v_sub_nc_u32: literal minus dynamic seed register
+            body.extend([vop2(0x26, reg, 255, source), literal(k)]);
+        }
+        body.push(vop1(0x043, 0, vgpr(4)));
+        let n = u32::from(count);
+        let mut indices = vec![0, 1, n / 2, n / 2 + 1, n - 1, n, n + 1, 0x8000_0000, u32::MAX];
+        indices.sort_unstable();
+        indices.dedup();
+        let cases: Vec<[u32; 4]> = indices.iter().flat_map(|&idx| [
+            [idx, 0x1234_5678, 0xdead_beef, 0x7654_3210],
+            [idx, 0xffff_ffff, 0x8000_0000, 0x0102_0304],
+        ]).collect();
+        for (arm, linear) in [("A", true), ("B", false)] {
+            let shader = lower::with_m0_linear_for_test(linear, || {
+                build_cs_with_vgprs(&body, 1, 0, count + 4)
+            });
+            let mut checked = 0usize;
+            run_cases_on(&shader, &cases, &[(backend, warp)], |label, _, inputs, result| {
+                let k = inputs[0];
+                let expected = if k >= n { 0 } else {
+                    literal(k as u16).wrapping_sub(inputs[1 + (k % 3) as usize])
+                };
+                assert_eq!(result, expected, "{label}: arm={arm} count={count} m0={k}");
+                checked += 1;
+            });
+            assert_eq!(checked, cases.len(), "incomplete backend for {arm} count={count}");
+            println!("M0_PAIRED_DYNAMIC_EXACT backend={backend} arm={arm} count={count} cases={checked}");
+        }
     }
 }
