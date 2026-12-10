@@ -3208,6 +3208,107 @@ mod tests {
         println!("HOST_LIST_LATE_PARTS_EXACT: two seeds, four submissions, all copies retired");
     }
 
+    // Exercise title-owned List -> detach -> late submit, not just raw HostList.
+    #[cfg(windows)]
+    #[test]
+    fn detached_title_lists_route_real_recordings() {
+        let host = crate::host::host().expect("host required for title rider");
+        crate::host::settle_for_fence();
+        let _ = host.log_messages();
+        let buffers: Vec<_> = (0..6)
+            .map(|_| host.shared_buffer(256).expect("title rider buffer"))
+            .collect();
+
+        for seed in [0x5eed_1234u32, 0x8765_4321] {
+            for split in [false, true] {
+                let initial = if split {
+                    [seed, 0, 0, 0, 0, 0]
+                } else {
+                    [seed, 0, seed ^ 1, 0, seed ^ 2, 0]
+                };
+                // SAFETY: the previous run retired; mapped buffers remain live.
+                unsafe {
+                    for ((_, ptr), value) in buffers.iter().zip(initial) {
+                        (*ptr as *mut u32).write_volatile(value);
+                    }
+                }
+                let before = crate::host::submissions().0;
+                let mut allocators = Vec::new();
+                let mut lists = Vec::new();
+                for i in 0..3 {
+                    let mut allocator = std::ptr::null();
+                    assert_eq!(
+                        create_allocator(
+                            std::ptr::null(),
+                            0,
+                            &ALLOCATOR_IIDS[0],
+                            &mut allocator,
+                        ),
+                        S_OK,
+                    );
+                    let mut title = std::ptr::null();
+                    assert_eq!(
+                        create_list(
+                            std::ptr::null(),
+                            0,
+                            0,
+                            allocator,
+                            std::ptr::null(),
+                            &LIST_IIDS[1],
+                            &mut title,
+                        ),
+                        S_OK,
+                    );
+                    let recording = host_list(title).expect("real title host recording");
+                    let (src, dst) = if split { (i, i + 1) } else { (2 * i, 2 * i + 1) };
+                    // SAFETY: both mapped resources remain live until retirement.
+                    unsafe {
+                        recording.list.CopyBufferRegion(
+                            &buffers[dst].0,
+                            0,
+                            &buffers[src].0,
+                            0,
+                            4,
+                        );
+                    }
+                    assert_eq!(close(title), S_OK);
+                    allocators.push(allocator);
+                    lists.push(title);
+                }
+                let (detached, order) = detach(&lists);
+                assert_eq!(detached.len(), 3, "all title lists must detach");
+                assert_eq!(order, [0, 1, 2], "recording order must survive detach");
+                if split {
+                    host.execute_parts(detached, order, &[1, 2]);
+                } else {
+                    host.execute_late(detached, order);
+                }
+                let sent = crate::host::submissions().0;
+                assert!(sent > before, "title rider did not submit");
+                crate::host::settle_for_fence();
+                assert!(crate::host::submissions().1 >= sent, "title rider did not retire");
+                let expected = if split {
+                    [seed, seed, seed, seed, 0, 0]
+                } else {
+                    [seed, seed, seed ^ 1, seed ^ 1, seed ^ 2, seed ^ 2]
+                };
+                for (i, ((_, ptr), value)) in buffers.iter().zip(expected).enumerate() {
+                    // SAFETY: each submission retired before mapped readback.
+                    let actual = unsafe { (*ptr as *const u32).read_volatile() };
+                    assert_eq!(actual, value, "split={split} title buffer={i}");
+                }
+                assert_eq!(host.log_messages(), None, "title rider device errors");
+                for title in lists {
+                    assert_eq!(list_release(title), 0);
+                }
+                for allocator in allocators {
+                    assert_eq!(allocator_release(allocator), 0);
+                }
+            }
+        }
+        println!("HOST_LIST_TITLE_RIDER_EXACT: two seeds, four real title List submissions, all retired");
+    }
+
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
         let null = std::ptr::null();
