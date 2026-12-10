@@ -1,18 +1,18 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "652f83c75d1e0aff7b4cfbce47e85fdaf8bbd62c",
-  "candidate": "b37efb9323d3c6c868e1adf4b17dd63fccf0a28b",
-  "test_family": "transfer-waw-texture-war-v1",
+  "baseline": "8a942efc6f2193762f8dc009bd3604f60781c6cf",
+  "candidate": "6a2e1f36a46825f9315cae8f8e83f79f6b2e52db",
+  "test_family": "transfer-waw-tracked-first-v2",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "9f0957720097aaa268dee93ea5e9083f46c0ea86",
-    "patches/vkd3d.patch": "62e93f069ede1bd3907995016e7835cebf25e259"
+    "crates/victory-gpu/src/host.rs": "7d64867f46e6d85377755f44b6974a1194aa6e81",
+    "patches/vkd3d.patch": "55dabd3b27f7d476a128cb4bb44b6b576a60d4c8"
   },
   "inputs": {
-    "job/windows.ps1": "a6d118f1730d28792da6796d909a35c2f25ad586"
+    "job/windows.ps1": "8edc00a811129d0f051d27df04438f23877bb6fd"
   },
   "diagnostic_only": true,
   "expected_exact_bytes": 114688,
   "expected_mixed_exact_words": 1984,
   "expected_texture_war_exact_words": 1984,
-  "scope": "Exact D3D12 direct overlap, mixed renderable and texture overlap/deferred WAR readback diagnostics. WARP does not exercise patched Vulkan backend."
+  "scope": "Exact D3D12 diagnostic with independent copies tracked before deferred texture WAR. WARP does not exercise Vulkan backend."
 }
