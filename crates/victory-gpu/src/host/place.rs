@@ -761,6 +761,88 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    #[ignore = "native device-local scratch allocation census"]
+    fn large_copy_scratch_census() {
+        use super::*;
+        use std::collections::HashSet;
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        const BATCH: usize = 8;
+        const BLOCKS: usize = 8;
+        let host = super::host().expect("required D3D12 device");
+        assert!(crate::card_pool::on(), "small-pool control must be enabled");
+        let mut exact = 0u64;
+        for seed in [17u64, 131] {
+            for bytes in [256 << 10, (256 << 10) + 1, 512 << 10, 1 << 20, 4 << 20] {
+                let bytes: u64 = bytes;
+                let total = bytes * BATCH as u64;
+                for block in 0..BLOCKS {
+                    let list = host.new_list().unwrap();
+                    let (upload, ptr) = host.upload_buffer(total).unwrap();
+                    let readback = host.read_back_buffer(total).unwrap();
+                    let expected = unsafe { std::slice::from_raw_parts_mut(ptr, total as usize) };
+                    for (i, b) in expected.iter_mut().enumerate() {
+                        *b = (i as u64 * 17 ^ (i as u64 >> 9) ^ seed ^ block as u64) as u8;
+                    }
+                    let mut held = Vec::new();
+                    let mut addresses = HashSet::new();
+                    let mut samples = Vec::new();
+                    let before_vram = host.video_memory().map(|m| m[1]);
+                    for item in 0..BATCH {
+                        let before = crate::host::MADE[4].load(Ordering::Relaxed);
+                        let start = Instant::now();
+                        let scratch = list.between(host, bytes).expect("scratch allocation");
+                        let ns = start.elapsed().as_nanos();
+                        let made = crate::host::MADE[4].load(Ordering::Relaxed) - before;
+                        assert!(ns > 0);
+                        assert_eq!(made, u64::from(bytes > 256 << 10));
+                        assert_eq!(unsafe { scratch.GetDesc() }.Width, bytes.next_multiple_of(1 << 16));
+                        assert!(addresses.insert(unsafe { scratch.GetGPUVirtualAddress() }));
+                        let at = item as u64 * bytes;
+                        unsafe {
+                            list.list.CopyBufferRegion(&scratch, 0, &upload, at, bytes);
+                            list.list.ResourceBarrier(&[transition(
+                                &scratch,
+                                D3D12_RESOURCE_STATE_COPY_DEST,
+                                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            )]);
+                            wait_copy_to_copy(host, &list.list, &scratch);
+                            list.list.CopyBufferRegion(&readback, at, &scratch, 0, bytes);
+                        }
+                        samples.push((item, ns, made));
+                        held.push(scratch);
+                    }
+                    list.close();
+                    let submit = Instant::now();
+                    host.execute(&[&list]);
+                    let submit_ns = submit.elapsed().as_nanos();
+                    let after_vram = host.video_memory().map(|m| m[1]);
+                    unsafe {
+                        host.device.GetDeviceRemovedReason().unwrap();
+                        let mut data = std::ptr::null_mut();
+                        readback.Map(0, None, Some(&mut data)).unwrap();
+                        assert!(!data.is_null());
+                        let actual = std::slice::from_raw_parts(data.cast::<u8>(), total as usize);
+                        assert!(actual == expected, "scratch readback seed={seed} size={bytes} block={block}");
+                        readback.Unmap(0, None);
+                    }
+                    exact += total;
+                    for (item, ns, made) in samples {
+                        println!("GPU_S_SCRATCH seed={seed} size={bytes} block={block} item={item} allocation_ns={ns} committed={made}");
+                    }
+                    println!("GPU_S_SCRATCH_BLOCK seed={seed} size={bytes} block={block} submit_ns={submit_ns} vram_before={before_vram:?} vram_after={after_vram:?}");
+                    drop(held);
+                    drop(list);
+                }
+            }
+        }
+        assert_eq!(exact, 805306496);
+        println!("GPU_S_SCRATCH_EXACT {exact}");
+    }
+
     /// What copies with two sides cost to make: buffers of 64 KiB on the card
     /// and in the PC's memory.
     #[test]
