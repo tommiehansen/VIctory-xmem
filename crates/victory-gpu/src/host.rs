@@ -4042,6 +4042,56 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
 /// bytes under an earlier part's declared writes would go missing).
 pub(crate) const JOINS: (usize, usize) = (24, 128);
 
+/// A single positive write needs no sorted/merged range allocation.
+fn single_joinable_write_range(
+    writes: &[(usize, crate::queue::Written, usize)],
+    has_backs: bool,
+) -> Option<(usize, usize)> {
+    if has_backs || writes.len() != 1 {
+        return None;
+    }
+    let (at, _, bytes) = &writes[0];
+    if *bytes == 0 {
+        return None;
+    }
+    Some((*at, *at + *bytes))
+}
+
+#[cfg(test)]
+mod single_joinable_write_tests {
+    use super::{join_ranges, single_joinable_write_range, touches};
+    use crate::queue::Written;
+
+    #[test]
+    fn one_write_matches_merged_oracle() {
+        for (at, len) in [(0, 1), (32, 16), (256, 4096), (0, 0)] {
+            let writes = [(at, Written::Value(0), len)];
+            let direct = single_joinable_write_range(&writes, false);
+            let mut merged = Vec::new();
+            join_ranges(&mut merged, [(at, at + len)]);
+            if len == 0 {
+                assert!(direct.is_none());
+                continue;
+            }
+            assert_eq!(direct, Some(merged[0]));
+            for (start, end) in [(0, 1), (at, at + len), (at + len, at + len + 1)] {
+                assert_eq!(
+                    touches(&[direct.unwrap()], start, end),
+                    touches(&merged, start, end)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn backs_and_multiwrites_remain_on_original_path() {
+        let single = [(64, Written::Value(0), 16)];
+        assert!(single_joinable_write_range(&single, true).is_none());
+        let multiple = [(64, Written::Value(0), 16), (80, Written::Value(0), 16)];
+        assert!(single_joinable_write_range(&multiple, false).is_none());
+    }
+}
+
 /// Whether the part `next` can be prepared together with `ahead`, which goes
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
@@ -4056,6 +4106,14 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         return false;
     }
     let ahead: Vec<&HostList> = ahead.collect();
+    if ahead.len() == 1 {
+        let deferred = ahead[0].deferred();
+        if let Some(range) =
+            single_joinable_write_range(&deferred.writes, !deferred.backs.is_empty())
+        {
+            return blocked_by(&[range], next, false).is_none();
+        }
+    }
     let mut written: Vec<(usize, usize)> = Vec::new();
     for list in &ahead {
         let deferred = list.deferred();
