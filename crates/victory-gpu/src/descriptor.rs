@@ -165,6 +165,13 @@ fn mirror(handle: u64) {
         }
         return;
     }
+    // The host is published only after pending replay; the registry guard keeps it alive.
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            host.mirror(index, handle, false);
+        }
+        return;
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
