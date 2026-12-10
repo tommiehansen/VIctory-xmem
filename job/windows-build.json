@@ -1,0 +1,17 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "efdee3ad3bfc12b55a064123af17b9910608a50b",
+  "candidate": "e9383adbeb20b0b00d696a247ee404a2584308fb",
+  "test_family": "transfer-first-waw-canonical-v1",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/host.rs": "b9a2298d691b67f3b49cd22effae998d7573800b",
+    "patches/vkd3d.patch": "5432928275f5a99a50b7e69156e8b661a3605bc4",
+    "patches/vkd3d.dxil-spirv.patch": "a7c9753167af577a984585e9850362fb28fbc2db"
+  },
+  "inputs": {
+    "job/windows.ps1": "5c9eeeb527d2904166c69a7907df5e250536887e"
+  },
+  "diagnostic_only": true,
+  "expected_exact_bytes": 81920,
+  "scope": "Exact D3D12 readback fixture. Windows WARP does not exercise Vulkan backend."
+}
