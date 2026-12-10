@@ -3282,6 +3282,7 @@ fn bounded_xor_decoded_paired() {
     let blocks = if warp { 1usize } else { 8usize };
     let mut samples = 0usize;
     let mut exact_words = 0usize;
+    let mut unsupported_wave32 = false;
     for shape in ["mask", "min", "narrow-mask", "narrow-min", "high-bit", "full-range", "branch", "cross-lane", "oob-min"] {
         let mut body = vec![
             vop1(0x001, 3, sgpr(1)),
@@ -3323,7 +3324,17 @@ fn bounded_xor_decoded_paired() {
             assert!(changed, "missing decoded XOR activation: {shape}");
         }
         println!("XOR_ACTIVATION shape={shape} changed={changed}");
-        let pipelines = shaders.each_ref().map(|shader| host.compute_pipeline(shader).unwrap_or_else(|e| panic!("XOR PSO {shape}: {e}")));
+        let pipelines = shaders.each_ref().map(|shader| host.compute_pipeline(shader));
+        // WARP's four-lane device cannot execute a required wave32 shader.
+        // Both arms still lower; the exact wave32 dispatch is mandatory on native hardware.
+        if warp && shape == "cross-lane" && pipelines.iter().all(|r| {
+            matches!(r, Err(e) if e.to_string().contains("Shader wants wave lane count of 32 but maximum wave lane count for device is 4"))
+        }) {
+            unsupported_wave32 = true;
+            println!("XOR_WARP_CAPABILITY shape=cross-lane required=32 maximum=4 native_required=true");
+            continue;
+        }
+        let pipelines = pipelines.map(|r| r.unwrap_or_else(|e| panic!("XOR PSO {shape}: {e}")));
         for (seed, value) in [(17u32, 0x1234_5678u32), (131, 0xffff_ffff)] {
             for block in 0..=blocks {
                 let input = value.wrapping_add(block as u32 * 17);
@@ -3373,7 +3384,8 @@ fn bounded_xor_decoded_paired() {
             }
         }
     }
-    assert_eq!(samples, 9 * 2 * blocks * 4);
+    assert!(!unsupported_wave32 || warp);
+    assert_eq!(samples, (9 - usize::from(unsupported_wave32)) * 2 * blocks * 4);
     assert_eq!(exact_words, samples * groups as usize * 32);
     println!("XOR_TIMED_EXACT warp={warp} samples={samples} exact_words={exact_words} groups={groups}");
 }
