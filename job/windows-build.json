@@ -1,0 +1,17 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "efdee3ad3bfc12b55a064123af17b9910608a50b",
+  "candidate": "6bd8893c63028ab5f3e1ef12626146b0fdc12cf4",
+  "test_family": "uniform-m0-read-exact-v1",
+  "fixture_blobs": {
+    "crates/victory-shader/src/emit/valu_tests.rs": "b7c94434ff989e9d85d7502f95ca2e8490969894",
+    "patches/vkd3d.patch": "55dabd3b27f7d476a128cb4bb44b6b576a60d4c8",
+    "patches/vkd3d.dxil-spirv.patch": "a7c9753167af577a984585e9850362fb28fbc2db"
+  },
+  "inputs": {
+    "job/windows.ps1": "543be25e8babd37a8db11196e77812710af1be5b"
+  },
+  "diagnostic_only": true,
+  "expected_cases": 100,
+  "scope": "Decoded baseline v_movrels_b32 exact source reads; 6 widths, two input seeds, unsigned out of range; explicit WARP backend, no optimization or performance claim."
+}
