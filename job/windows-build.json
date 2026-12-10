@@ -1,18 +1,18 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "efdee3ad3bfc12b55a064123af17b9910608a50b",
-  "candidate": "82a7fb90291a536f2baf6dbe6ea90250f7022bb7",
-  "test_family": "m0-balanced-read-exact-v1",
+  "baseline": "7ea84bb15bdf35a1c13de07e5eb8ddbabe06c312",
+  "candidate": "b9ca652c788c21a0b50b9f4af3ec8e8fd4aa260a",
+  "test_family": "m0-paired-dynamic-exact-v1",
   "fixture_blobs": {
-    "crates/victory-shader/src/emit/valu_tests.rs": "f9eacfc42b3fb001ac427f30215968d725c70ffa",
-    "crates/victory-shader/src/emit/lower.rs": "a49eca5a55a2cbfd05d92baa552ea3dfab59a0b2",
+    "crates/victory-shader/src/emit/valu_tests.rs": "e50f952a490ad3be1e68a457ceca5e8c860c509f",
+    "crates/victory-shader/src/emit/lower.rs": "fb6516292f3624b32f8b58f8be9f1f42a8abaedd",
     "patches/vkd3d.patch": "55dabd3b27f7d476a128cb4bb44b6b576a60d4c8",
     "patches/vkd3d.dxil-spirv.patch": "a7c9753167af577a984585e9850362fb28fbc2db"
   },
   "inputs": {
-    "job/windows.ps1": "aa0fc13905ed78fbd7a18245a47a54dcbdc65126"
+    "job/windows.ps1": "5c4821b0e6d26225e7f2e5e58beee4b48671d27b"
   },
   "diagnostic_only": true,
-  "expected_cases": 172,
-  "scope": "Decoded balanced relative VGPR source read: ten widths including 1/7 and odd 9/33/129, two input seeds, unsigned out of range; explicit WARP backend, no performance claim."
+  "expected_cases": 344,
+  "scope": "Same-binary decoded original/balanced source read with dynamic values, 10 widths, two seeds and unsigned out-of-range controls. Exact correctness only."
 }
