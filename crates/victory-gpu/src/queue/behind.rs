@@ -782,12 +782,21 @@ impl Work for Job {
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
-                let runs: Vec<&crate::host::HostList> =
-                    order.iter().map(|&i| more[i].host()).collect();
-                if count >= most
-                    || lists.1.len() + runs.len() > most_lists
-                    || !crate::host::joinable(hosts(), &runs)
-                {
+                if count >= most || lists.1.len() + order.len() > most_lists {
+                    return Err(next);
+                }
+                #[cfg(test)]
+                let reference_mode = crate::host::joinable_reference_enabled_for_test();
+                #[cfg(not(test))]
+                let reference_mode = false;
+                let can_join = if order.len() == 1 && !reference_mode {
+                    crate::host::joinable(hosts(), &[more[order[0]].host()])
+                } else {
+                    let runs: Vec<&crate::host::HostList> =
+                        order.iter().map(|&i| more[i].host()).collect();
+                    crate::host::joinable(hosts(), &runs)
+                };
+                if !can_join {
                     return Err(next);
                 }
             }
@@ -1400,7 +1409,7 @@ mod tests {
             )
         };
         let run_arm = |reference: bool, shape: usize| {
-            const PAIRS: usize = 96;
+            const PAIRS: usize = 256;
             let prepared: Vec<_> = (0..PAIRS).map(|_| make_pair(shape)).collect();
             let mut completed = Vec::with_capacity(PAIRS);
             crate::host::joinable_test_reference_mode(reference);
@@ -1436,7 +1445,7 @@ mod tests {
                 ab.sort_by(f64::total_cmp);
                 aa.sort_by(f64::total_cmp);
                 println!(
-                    "JOINABLE_REAL_JOB_AB shape={shape} seed={seed} ab_median_pct={:.6} aa_median_pct={:.6} pairs_per_arm=96",
+                    "JOINABLE_REAL_JOB_AB shape={shape} seed={seed} ab_median_pct={:.6} aa_median_pct={:.6} pairs_per_arm=256",
                     (ab[1] + ab[2]) / 2.0, (aa[1] + aa[2]) / 2.0,
                 );
             }

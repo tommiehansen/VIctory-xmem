@@ -4109,6 +4109,10 @@ pub(crate) fn joinable_test_reference_mode(enabled: bool) {
     JOINABLE_REFERENCE_FOR_TEST.with(|value| value.set(enabled));
 }
 #[cfg(test)]
+pub(crate) fn joinable_reference_enabled_for_test() -> bool {
+    JOINABLE_REFERENCE_FOR_TEST.with(|value| value.get())
+}
+#[cfg(test)]
 fn joinable_reference_for_test<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
     if next.iter().any(|l| {
         l.deferred()
