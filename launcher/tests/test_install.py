@@ -64,6 +64,14 @@ class InstallTests(unittest.TestCase):
         cmd = distrobox_install_command("development", script)
         self.assertEqual(cmd.argv[:6], ("distrobox", "enter", "--no-tty", "development", "--", "sudo"))
 
+    def test_apt_mesa_packages_match_setup(self) -> None:
+        text = (REPO_ROOT / "setup.sh").read_text(encoding="utf-8")
+        expected = next(line.split("Debian/Ubuntu:", 1)[1].strip().rstrip('"').split()
+                        for line in text.splitlines() if 'echo "  Debian/Ubuntu:' in line)
+        pkgs, unknown = packages_for("apt", [], ["xcb-randr", "xcb-dri3", "xcb-present", "xcb-sync", "xcb-xfixes"])
+        self.assertEqual(unknown, [])
+        self.assertEqual(set(pkgs), set(expected))
+
     def test_clone_command(self) -> None:
         cmd = clone_command(Path("/home/u/Games"), "VIctory-xmem")
         self.assertEqual(cmd.argv[-1], "/home/u/Games/VIctory-xmem")
