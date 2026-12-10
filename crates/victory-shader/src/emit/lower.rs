@@ -4624,10 +4624,12 @@ impl<'a> Lower<'a> {
             if !seen.insert((v, direct)) {
                 continue;
             }
-            for (bi, b) in self.x.p.blocks.iter().enumerate() {
+            for (bi, phi_uses, inst_uses) in self.proof_use_blocks(v) {
+                let b = &self.x.p.blocks[bi];
                 // A join passes each incoming value through whole: followed too.
                 if crate::envs::var_os("VICTORY_WHY_D1").is_some() {
-                    for p in b.phis.iter().filter(|p| p.args.contains(&v)) {
+                    for &(_, pi) in phi_uses {
+                        let p = &b.phis[pi];
                         let from: Vec<usize> = p
                             .args
                             .iter()
@@ -4651,7 +4653,8 @@ impl<'a> Lower<'a> {
                 // brings `v` ([`Self::edge_unread`], proven): a register the compiler reuses
                 // keeps the dword on a path whose reads it skips (P.4: `s_mov_b32 s65, 0`
                 // on that path, and the reads behind `s_and_b32 s65, s65, exec`).
-                for p in b.phis.iter().filter(|p| p.args.contains(&v)) {
+                for &(_, pi) in phi_uses {
+                    let p = &b.phis[pi];
                     let unread =
                         p.args
                             .iter()
@@ -4678,7 +4681,8 @@ impl<'a> Lower<'a> {
                         todo.push((p.value, false));
                     }
                 }
-                for (ii, i) in b.insts.iter().enumerate() {
+                for &(_, ii) in inst_uses {
+                    let i = &b.insts[ii];
                     let at: Vec<usize> =
                         (0..i.reads.len()).filter(|&k| i.reads[k].1 == v).collect();
                     if at.is_empty() {
@@ -4831,13 +4835,16 @@ impl<'a> Lower<'a> {
         let mut tainted: HashSet<Value> = vals.iter().copied().collect();
         let mut todo: Vec<Value> = vals.to_vec();
         while let Some(v) = todo.pop() {
-            for b in &self.x.p.blocks {
-                for p in b.phis.iter().filter(|p| p.args.contains(&v)) {
+            for (bi, phi_uses, inst_uses) in self.proof_use_blocks(v) {
+                let b = &self.x.p.blocks[bi];
+                for &(_, pi) in phi_uses {
+                    let p = &b.phis[pi];
                     if tainted.insert(p.value) {
                         todo.push(p.value);
                     }
                 }
-                for i in &b.insts {
+                for &(_, ii) in inst_uses {
+                    let i = &b.insts[ii];
                     let at: Vec<usize> =
                         (0..i.reads.len()).filter(|&k| i.reads[k].1 == v).collect();
                     if at.is_empty() {
@@ -9510,6 +9517,28 @@ impl<'a> Lower<'a> {
             let mut all = edge.clone();
             all.push((st.reach[r], true));
             !st.bools.meet_seen(&all, &mut meets)
+        })
+    }
+
+    // Merge ordered use sites without scanning unrelated blocks. Keep all phis
+    // of a block together before its instructions, including diagnostic order.
+    fn proof_use_blocks(&self, v: Value) -> impl Iterator<Item = (usize, &[(usize, usize)], &[(usize, usize)])> + '_ {
+        let mut phis = self.idx.phi_uses.get(&v).map(Vec::as_slice).unwrap_or_default();
+        let mut insts = self.idx.inst_uses.get(&v).map(Vec::as_slice).unwrap_or_default();
+        std::iter::from_fn(move || {
+            let b = match (phis.first(), insts.first()) {
+                (Some(p), Some(i)) => p.0.min(i.0),
+                (Some(p), None) => p.0,
+                (None, Some(i)) => i.0,
+                (None, None) => return None,
+            };
+            let np = phis.partition_point(|p| p.0 == b);
+            let ni = insts.partition_point(|i| i.0 == b);
+            let (p, rest_p) = phis.split_at(np);
+            let (i, rest_i) = insts.split_at(ni);
+            phis = rest_p;
+            insts = rest_i;
+            Some((b, p, i))
         })
     }
 
