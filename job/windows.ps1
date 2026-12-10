@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = '3b32812956dbff13c448c4075868b13950e0fac3'
-$root = Join-Path $env:RUNNER_TEMP 'joinable-v11-timing'
+$source_sha = '5115891158cde5ee753edaf0479967f082c5f022'
+$root = Join-Path $env:RUNNER_TEMP 'joinable-v12-timing'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -13,9 +13,9 @@ if ($LASTEXITCODE -ne 0) { throw 'source fetch failed' }
 git -C $root checkout --detach FETCH_HEAD
 if ($LASTEXITCODE -ne 0 -or (git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source SHA mismatch' }
 $check = @{
-  'crates/victory-gpu/src/host.rs' = '40bf4799b45d613e60966e4c5c5630fdebdbc79f'
-  'crates/victory-gpu/src/list.rs' = '897e8662b8d40752cba04d36d2bb2269778356fa'
-  'crates/victory-gpu/src/queue/behind.rs' = 'd83d196c4b3881abff426cb8ffd5da9bce72b075'
+  'crates/victory-gpu/src/host.rs' = 'edaa9aec9f588b6c909f23983ef305c16a52397d'
+  'crates/victory-gpu/src/list.rs' = '23f30cdf249841b500c6610fbdc552ca71ebcf81'
+  'crates/victory-gpu/src/queue/behind.rs' = '35362addea300f9f9a99a17a2660e921fdd4924f'
 }
 foreach ($item in $check.GetEnumerator()) {
   if ((git -C $root hash-object $item.Key).Trim() -ne $item.Value) { throw ('source blob mismatch: ' + $item.Key) }
@@ -43,4 +43,4 @@ try {
   if ($results -notmatch 'JOINABLE_V10_BOUNDARY_PASS cases=4') { throw 'missing V10 boundary checks' }
   if ($results -notmatch 'JOINABLE_V11_BOUNDARY_PASS cases=14') { throw 'missing V11 boundary checks' }
 } finally { Pop-Location }
-@('source=3b32812956dbff13c448c4075868b13950e0fac3', 'base=6d35379e9622b490ffcd1ff6b77da212c4554aa5', 'host=40bf4799b45d613e60966e4c5c5630fdebdbc79f', 'list=897e8662b8d40752cba04d36d2bb2269778356fa', 'behind=d83d196c4b3881abff426cb8ffd5da9bce72b075', 'family=joinable-real-job-balanced-v11') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=5115891158cde5ee753edaf0479967f082c5f022', 'base=fd3fb8f369c5a43ed9776654340a38454c40a28b', 'host=edaa9aec9f588b6c909f23983ef305c16a52397d', 'list=23f30cdf249841b500c6610fbdc552ca71ebcf81', 'behind=35362addea300f9f9a99a17a2660e921fdd4924f', 'family=joinable-real-job-balanced-v12') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
