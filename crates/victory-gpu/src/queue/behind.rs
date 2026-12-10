@@ -782,12 +782,17 @@ impl Work for Job {
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
-                let runs: Vec<&crate::host::HostList> =
-                    order.iter().map(|&i| more[i].host()).collect();
-                if count >= most
-                    || lists.1.len() + runs.len() > most_lists
-                    || !crate::host::joinable(hosts(), &runs)
-                {
+                if count >= most || lists.1.len() + order.len() > most_lists {
+                    return Err(next);
+                }
+                let can_join = if order.len() == 1 {
+                    crate::host::joinable(hosts(), &[more[order[0]].host()])
+                } else {
+                    let runs: Vec<&crate::host::HostList> =
+                        order.iter().map(|&i| more[i].host()).collect();
+                    crate::host::joinable(hosts(), &runs)
+                };
+                if !can_join {
                     return Err(next);
                 }
             }
@@ -816,22 +821,30 @@ impl Work for Job {
         };
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(next_queue, more, then) => {
-                // Consecutive `ExecuteCommandLists` on the same title queue
-                // with no folded Wait/Value in between have no implicit GPU
-                // barrier in D3D12 (and each `HostList` resets `ran`/`dirty`
-                // to `ALL_WORK`, so title barriers in `more` still wait for
-                // earlier lists); only insert a `joint()` across queue
-                // switches or after a folded Wait/Value.
-                if sync_pending || next_queue != last_queue {
-                    parts.push(order.len());
-                } else {
+            Job::Run(next_queue, more, mut then) => {
+                // preserve the same queue and sync boundary rules.
+                let split = sync_pending || next_queue != last_queue;
+                let cut = order.len();
+                let offset = lists.len();
+                if !split {
                     crate::host::note_same_queue_joint_skipped();
                 }
                 last_queue = next_queue;
                 sync_pending = false;
                 merged_runs += 1;
-                order.extend(then.into_iter().map(|i| i + lists.len()));
+                if split && parts.is_empty() && parts.capacity() == 0
+                    && then.capacity() > 0
+                {
+                    order.extend(then.iter().map(|&i| i + offset));
+                    then.clear();
+                    then.push(cut);
+                    parts = then;
+                } else {
+                    if split {
+                        parts.push(cut);
+                    }
+                    order.extend(then.into_iter().map(|i| i + offset));
+                }
                 lists.extend(more);
                 STATS[JOINED].fetch_add(1, Relaxed);
             }
