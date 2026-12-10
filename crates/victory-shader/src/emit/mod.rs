@@ -3018,9 +3018,13 @@ mod tests {
 
     /// The triangle with its far corners at `reach` - 1.
     fn triangle_mesh_to(prim: u32, reach: f32) -> Result<HostShader, ShaderError> {
+        triangle_mesh_variant(prim, reach, 32, false)
+    }
+
+    fn triangle_mesh_variant(prim: u32, reach: f32, vertices: u32, dynamic: bool) -> Result<HostShader, ShaderError> {
         // (the second corner's y comes out as 2 x its lane bit: half of it)
         let [x, y] = [reach.to_bits(), (reach / 2.0).to_bits()];
-        let words = [
+        let mut words = vec![
             0xD765_0001u32, // v_mbcnt_lo_u32_b32 v1, -1, 0
             0x0001_00C1,
             0x3604_0281, // v_and_b32 v2, 1, v1
@@ -3043,6 +3047,17 @@ mod tests {
             0x0706_0504,
             0xBF81_0000, // s_endpgm
         ];
+        if dynamic {
+            let at = words.iter().position(|&w| w == 0xF800_0941).unwrap();
+            // The low corner varies with lane bit 4; odd lanes cull.
+            words.splice(at..at, [
+                0x3610_0290, // v_and_b32 v8, 16, v1
+                0x3812_1308, // v_or_b32 v9, v8, v9
+                0x3610_0281, // v_and_b32 v8, 1, v1
+                0x3410_109F, // v_lshlrev_b32 v8, 31, v8
+                0x3812_1308, // v_or_b32 v9, v8, v9
+            ]);
+        }
         let native = NativeProgram {
             stage: HwStage::Ms,
             wave64: false,
@@ -3053,7 +3068,7 @@ mod tests {
                 outputs: vec![],
                 clip_cntl: 0,
                 threads: 32,
-                max_vertices: 32,
+                max_vertices: vertices,
                 max_primitives: 32,
                 topology: 2,
                 lds_bytes: 0,
@@ -3186,6 +3201,119 @@ mod tests {
         if ran == 0 {
             eprintln!("no device with mesh shaders; skipped");
         }
+    }
+
+
+    #[cfg(windows)]
+    fn mesh_packed_cull_fixture(warp: bool, timed: bool) {
+        use super::host::{Draw, Host, Root};
+        use super::lower::MESH_PACKED_CULL_HERE;
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS7,
+            D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_SHADER_VISIBILITY_MESH,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Host::new(warp).expect("required SM6.6 device");
+        let adapter = host.adapter_name().expect("adapter name");
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+        let queried = unsafe { host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut options).cast(), size_of_val(&options) as u32,
+        ) };
+        if queried.is_err() || options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+            assert!(warp, "physical mesh tier required");
+            println!("MESH_CULL_WARP_UNSUPPORTED adapter={adapter}");
+            return;
+        }
+        println!("MESH_CULL_ADAPTER warp={warp} name={adapter}");
+        let ps = constant_color();
+        let shader_pair = |vertices, prim, dynamic| {
+            MESH_PACKED_CULL_HERE.set(false);
+            let base = triangle_mesh_variant(prim, 4.0, vertices, dynamic).unwrap();
+            MESH_PACKED_CULL_HERE.set(true);
+            let candidate = triangle_mesh_variant(prim, 4.0, vertices, dynamic).unwrap();
+            (base, candidate)
+        };
+        let draw = |groups, size| Draw {
+            roots: vec![(0, Root::Constants(vec![0]))],
+            textures: &[], samplers: &[], vertices: &[], stride: 0, size, mesh_groups: groups,
+        };
+        let mut cells = 0;
+        for vertices in [16u32, 24, 32] {
+            for (name, prim, dynamic, visible) in [
+                ("valid", TRIANGLE, false, true),
+                ("edge", TRIANGLE | EDGE_FLAGS, true, true),
+                ("dynamic", TRIANGLE, true, true),
+                ("cull", TRIANGLE | CULL, true, false),
+                ("oob0", vertices | (1 << 10) | (2 << 20), true, false),
+                ("oob1", (vertices << 10) | (2 << 20), true, false),
+                ("oob2", (1 << 10) | (vertices << 20), true, false),
+                ("bit30", TRIANGLE | (1 << 30), true, true),
+            ] {
+                let (base, candidate) = shader_pair(vertices, prim, dynamic);
+                if vertices == 24 { assert_eq!(base.dxil, candidate.dxil, "fallback changed"); }
+                let root = host.root_signature_for(&[(&base, D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+                let a = host.mesh_pipeline_with(&root, &base.dxil, &ps).unwrap();
+                let b = host.mesh_pipeline_with(&root, &candidate.dxil, &ps).unwrap();
+                let a = host.draw(&root, &a, &draw(1, (16,16))).unwrap();
+                let b = host.draw(&root, &b, &draw(1, (16,16))).unwrap();
+                let expected = if visible { [1.0,0.5,0.25,1.0] } else { [0.0;4] };
+                assert_eq!(a.len(),256);
+                assert!(a.iter().all(|p| *p==expected), "{vertices}/{name} baseline");
+                assert_eq!(a,b,"{vertices}/{name} candidate");
+                println!("MESH_CULL_EXACT vertices={vertices} case={name} warp={warp} pixels=256 dxil_equal={}",base.dxil==candidate.dxil);
+                cells+=1;
+            }
+        }
+        assert_eq!(cells,24);
+        println!("MESH_CULL_EXACT_COMPLETE warp={warp} cells={cells} pixels={}",cells*256);
+        if !timed { return; }
+        for (name, vertices, groups, dynamic, target) in [
+            ("target16",16,4096,true,true),
+            ("target32",32,4096,true,true),
+            ("target32-large",32,16384,true,true),
+            ("control24",24,4096,true,false),
+            ("control-constant",32,4096,false,false),
+        ] {
+            let (base,candidate)=shader_pair(vertices,TRIANGLE|EDGE_FLAGS,dynamic);
+            let root=host.root_signature_for(&[(&base,D3D12_SHADER_VISIBILITY_MESH)]).unwrap();
+            let a=host.mesh_pipeline_with(&root,&base.dxil,&ps).unwrap();
+            let b=host.mesh_pipeline_with(&root,&candidate.dxil,&ps).unwrap();
+            let measure=|pso:&_| {
+                let (pixels,ns)=host.draw_timed(&root,pso,&draw(groups,(1,1))).unwrap();
+                assert_eq!(pixels,vec![[1.0,0.5,0.25,1.0]]);
+                assert!(ns>0);
+                ns
+            };
+            for _ in 0..2 { measure(&a); measure(&b); }
+            println!("MESH_CULL_SHAPE name={name} target={target} groups={groups} dxil_equal={}",base.dxil==candidate.dxil);
+            for pair in 0..24 {
+                let (base_ns,candidate_ns)=if pair%2==0 {
+                    (measure(&a),measure(&b))
+                } else {
+                    let b=measure(&b); let a=measure(&a); (a,b)
+                };
+                println!("MESH_CULL_PAIR name={name} pair={pair} base_ns={base_ns} candidate_ns={candidate_ns}");
+                if pair%3==0 {
+                    let a0=measure(&a); let a1=measure(&a);
+                    println!("MESH_CULL_AA name={name} pair={} a0_ns={a0} a1_ns={a1}",pair/3);
+                }
+            }
+        }
+        println!("MESH_CULL_TIMING_COMPLETE shapes=5 ab=120 aa=40");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "explicit mesh cull WARP correctness control"]
+    fn mesh_packed_cull_warp() {
+        mesh_packed_cull_fixture(true,false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "physical mesh raster and timestamp qualification"]
+    fn mesh_packed_cull_physical() {
+        mesh_packed_cull_fixture(false,true);
     }
 
     /// A pixel shader interpolating at sample positions (PERSP_SAMPLE

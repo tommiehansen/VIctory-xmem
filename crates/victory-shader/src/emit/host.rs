@@ -817,6 +817,27 @@ impl Host {
         d: &Draw,
         sample_count: u32,
     ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_samples_impl(root, pso, d, sample_count, false).map(|(pixels, _)| pixels)
+    }
+
+    pub(crate) fn draw_timed(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Draw,
+    ) -> Result<(Vec<[f32; 4]>, u64), String> {
+        self.draw_samples_impl(root, pso, d, 1, true)
+            .and_then(|(pixels, ns)| ns.map(|n| (pixels, n)).ok_or_else(|| "missing timestamp".into()))
+    }
+
+    fn draw_samples_impl(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Draw,
+        sample_count: u32,
+        timed: bool,
+    ) -> Result<(Vec<[f32; 4]>, Option<u64>), String> {
         let dev = &self.device;
         let (w, h) = d.size;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
@@ -1066,11 +1087,27 @@ impl Host {
                     }]),
                 );
             }
+            let stamp = if timed {
+                let mut heap: Option<ID3D12QueryHeap> = None;
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
+                }, &mut heap).map_err(err)?;
+                let heap = heap.ok_or_else(|| "no timestamp heap".to_string())?;
+                let back = make(D3D12_HEAP_TYPE_READBACK, &buf_desc(16), D3D12_RESOURCE_STATE_COPY_DEST, None)?;
+                let hz = queue.GetTimestampFrequency().map_err(err)?;
+                if hz == 0 { return Err("zero timestamp frequency".into()); }
+                list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                Some((heap, back, hz))
+            } else { None };
             if d.mesh_groups > 0 {
                 let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
                 list6.DispatchMesh(d.mesh_groups, 1, 1);
             } else {
                 list.DrawInstanced(3, 1, 0, 0);
+            }
+            if let Some((heap, back, _)) = &stamp {
+                list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, back, 0);
             }
             let copy_source = if let Some(resolved) = &resolved {
                 list.ResourceBarrier(&[transition(
@@ -1151,8 +1188,17 @@ impl Host {
                 out.extend_from_slice(row);
             }
             readback.Unmap(0, None);
+            let ns = if let Some((_, back, hz)) = stamp {
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).map_err(err)?;
+                let begin = *p.cast::<u64>();
+                let end = *p.cast::<u64>().add(1);
+                back.Unmap(0, None);
+                if end <= begin { return Err(format!("invalid GPU interval {begin}..{end}")); }
+                Some(((end - begin) as u128 * 1_000_000_000 / hz as u128) as u64)
+            } else { None };
             drop(keep);
-            Ok(out)
+            Ok((out, ns))
         }
     }
 }

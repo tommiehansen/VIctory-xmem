@@ -173,6 +173,11 @@ pub(crate) struct Parts<'a> {
 /// leaves the load's dwords missing, and whether the program then needs them rests on
 /// the lane analyses; this refusal is about values the translation would get wrong,
 /// so it does not rely on them (29 Nov, card #31).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MESH_PACKED_CULL_HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
 const IMAGE_DWORD1_BEYOND_WIDTH: Why = "an image descriptor's dword 1 read beyond its width bits";
 
 /// An image's synthesized dwords 2 to 4 reaching a use not proven to pass only through
@@ -19996,7 +20001,11 @@ impl<'a> Lower<'a> {
             let bad = self.s.m.bin(c, Bin::And, x, bad_mask);
             let culled = self.s.m.cmp(c, pred::NE, bad, z);
             // Zero the packed indices once before extracting the three corners.
-            let x = self.s.m.select(c, culled, z, x);
+            #[cfg(test)]
+            let packed = MESH_PACKED_CULL_HERE.get();
+            #[cfg(not(test))]
+            let packed = true;
+            let x = if packed { self.s.m.select(c, culled, z, x) } else { x };
             let mask = self.s.m.i32(n - 1);
             let mut indices = [z; 3];
             for (k, slot) in indices.iter_mut().enumerate() {
@@ -20008,7 +20017,7 @@ impl<'a> Lower<'a> {
                 };
                 *slot = self.s.m.bin(c, Bin::And, i, mask);
             }
-            indices
+            if packed { indices } else { indices.map(|i| self.s.m.select(c, culled, z, i)) }
         } else {
             let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
             let mask = self.s.m.i32(0x1FF);
