@@ -734,6 +734,18 @@ impl Layout {
         row_pitch: usize,
         depth_pitch: usize,
     ) -> Result<(), Error> {
+        self.walk_impl::<DETILE, true>(src, dst, mip, slice, row_pitch, depth_pitch)
+    }
+
+    fn walk_impl<const DETILE: bool, const LOCAL: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        mip: u32,
+        slice: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
         let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
         let depth = m.depth;
         let first = if self.desc.dimension == Dimension::Tex3d {
@@ -778,6 +790,9 @@ impl Layout {
         };
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
+        }
+        if LOCAL && DETILE && self.detile_4kb_bc(src, dst, m, first, row_pitch) {
+            return Ok(());
         }
         // The row and slice add whole blocks to every column and XOR the same
         // bits into each block offset, so the same runs repeat on every row,
@@ -852,6 +867,78 @@ impl Layout {
             }
         }
         Ok(())
+    }
+
+    // full thin 4 KiB standard BC tiles: reuse one intra-tile copy plan
+    // and consume a source tile while it is hot in L1.
+    fn detile_4kb_bc(&self, src: &[u8], dst: &mut [u8], m: &Mip, slice: u32, row_pitch: usize) -> bool {
+        if self.desc.swizzle != Swizzle::SW_4KB_S || self.desc.dimension != Dimension::Tex2d
+            || self.desc.block != 4 || self.desc.samples != 1 || self.thick || self.xor != 0
+            || m.tail.is_some() || m.depth != 1
+            || !matches!(self.desc.element_bytes, 8 | 16) {
+            return false;
+        }
+        let [bw, bh, _] = self.block;
+        if bw == 0 || bh == 0 || bw > 64 || bh > 64 || self.alignment != 4096
+            || !m.width.is_multiple_of(bw) || !m.height.is_multiple_of(bh)
+            || !m.pitch.is_multiple_of(bw) || m.pitch < m.width {
+            return false;
+        }
+        let Some(flips) = &self.flips else { return false };
+        if flips[0][bw.trailing_zeros() as usize..].iter().any(|&v| v != 0)
+            || flips[1][bh.trailing_zeros() as usize..].iter().any(|&v| v != 0)
+            || flips[2].iter().any(|&v| v != 0) {
+            return false;
+        }
+        let n = self.desc.element_bytes as usize;
+        let mut cols = [0usize; 64];
+        let mut rows = [0usize; 64];
+        for x in 0..bw { cols[x as usize] = flip(&flips[0], x) as usize; }
+        for y in 0..bh { rows[y as usize] = flip(&flips[1], y) as usize; }
+        // use the largest power-of-two contiguous chunk that is valid for
+        // every column and row; otherwise fall back before modifying output.
+        let chunk = [32usize, 16, 8].into_iter().find(|&c| {
+            c >= n && c.is_multiple_of(n) && (bw as usize * n).is_multiple_of(c)
+                && rows[..bh as usize].iter().all(|&y| y.is_multiple_of(c))
+                && cols[..bw as usize].chunks_exact(c/n).all(|run| {
+                    run[0].is_multiple_of(c) && run.iter().enumerate().all(|(i,&v)| v == run[0] + i*n)
+                })
+        });
+        let Some(chunk) = chunk else { return false };
+        let base = (u64::from(slice) * self.slice_size + m.offset) as usize;
+        let pitch_tiles = (m.pitch / bw) as usize;
+        let width_tiles = (m.width / bw) as usize;
+        let height_tiles = (m.height / bh) as usize;
+        let Some(end) = (height_tiles - 1).checked_mul(pitch_tiles).and_then(|v| v.checked_add(width_tiles))
+            .and_then(|v| v.checked_mul(4096)).and_then(|v| v.checked_add(base)) else { return false };
+        if end > src.len() { return false; }
+        match chunk {
+            8 => detile_local::<8>(src, dst, base, pitch_tiles, width_tiles, height_tiles, bw as usize*n, bh as usize, row_pitch, n, &cols, &rows),
+            16 => detile_local::<16>(src, dst, base, pitch_tiles, width_tiles, height_tiles, bw as usize*n, bh as usize, row_pitch, n, &cols, &rows),
+            32 => detile_local::<32>(src, dst, base, pitch_tiles, width_tiles, height_tiles, bw as usize*n, bh as usize, row_pitch, n, &cols, &rows),
+            _ => return false,
+        }
+        true
+    }
+}
+
+fn detile_local<const N: usize>(src: &[u8], dst: &mut [u8], base: usize, pitch_tiles: usize, width_tiles: usize, height_tiles: usize, tile_row_bytes: usize, tile_rows: usize, row_pitch: usize, element_bytes: usize, cols: &[usize; 64], rows: &[usize; 64]) {
+    let chunks = tile_row_bytes / N;
+    let mut offsets = [0usize; 64];
+    for i in 0..chunks { offsets[i] = cols[i * (N/element_bytes)] / N; }
+    for by in 0..height_tiles {
+        for bx in 0..width_tiles {
+            let at = base + (by*pitch_tiles + bx)*4096;
+            let tile = src[at..at+4096].as_chunks::<N>().0;
+            for y in 0..tile_rows {
+                let out = (by*tile_rows+y)*row_pitch + bx*tile_row_bytes;
+                let output = dst[out..out+tile_row_bytes].as_chunks_mut::<N>().0;
+                let row = rows[y]/N;
+                for (d, &x) in output.iter_mut().zip(&offsets[..chunks]) {
+                    *d = tile[x ^ row];
+                }
+            }
+        }
     }
 }
 
@@ -1066,6 +1153,74 @@ mod tests {
         samples: 1,
         swizzle: Swizzle::SW_4KB_S,
     };
+
+    #[test]
+    fn tile_local_4kb_bc_exact() {
+        for pipes in [Pipes::SERIES_X, Pipes::SERIES_S] {
+            for n in [8, 16] {
+                for (w,h) in [(256,256),(1024,512),(2048,2048),(4096,1024),(257,253)] {
+                    let mut d=desc(w,h,3,n,Swizzle::SW_4KB_S);
+                    d.block=4; d.depth=2;
+                    let l=Layout::for_gpu(&d,pipes,0).unwrap();
+                    let tiled:Vec<u8>=(0..l.size).map(|i| (i.wrapping_mul(0x9e3779b97f4a7c15) >> 31) as u8).collect();
+                    for mip in 0..d.mips {
+                        let m=&l.mips[mip as usize];
+                        let pitch=m.width as usize*n as usize+17;
+                        let mut a=vec![0x5a;pitch*m.height as usize];
+                        let mut b=a.clone(); let mut oracle=a.clone();
+                        for slice in 0..2 {
+                            l.walk_impl::<true,false>(&tiled,&mut a,mip,slice,pitch,0).unwrap();
+                            l.walk_impl::<true,true>(&tiled,&mut b,mip,slice,pitch,0).unwrap();
+                            for y in 0..m.height { for x in 0..m.width {
+                                let off=l.offset(mip,x,y,slice).unwrap() as usize;
+                                let dst=y as usize*pitch+x as usize*n as usize;
+                                oracle[dst..dst+n as usize].copy_from_slice(&tiled[off..off+n as usize]);
+                            }}
+                            assert_eq!(a,b,"{w}x{h} {n} mip={mip} slice={slice}");
+                            assert_eq!(oracle,b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn tile_local_4kb_bc_paired() {
+        use std::{hint::black_box,time::Instant};
+        for n in [8,16] {
+            for (w,h) in [(256,256),(512,512),(1024,1024),(2048,2048),(4096,4096),(2048,1024),(2050,2040)] {
+                for seed in [11u64,29] {
+                    let mut d=desc(w,h,1,n,Swizzle::SW_4KB_S); d.block=4;
+                    let l=Layout::new(&d).unwrap();
+                    let tiled:Vec<u8>=(0..l.size).map(|i| ((i^seed).wrapping_mul(0x9e3779b97f4a7c15)>>31) as u8).collect();
+                    let m=&l.mips[0]; let pitch=m.width as usize*n as usize+16;
+                    let mut a=vec![0x5a;pitch*m.height as usize];
+                    let mut b=a.clone();
+                    let admitted=l.detile_4kb_bc(&tiled,&mut b,m,0,pitch);
+                    l.walk_impl::<true,false>(&tiled,&mut a,0,0,pitch,0).unwrap();
+                    l.walk_impl::<true,true>(&tiled,&mut b,0,0,pitch,0).unwrap();
+                    assert_eq!(a,b);
+                    let loops=(8*1024*1024 / (a.len().max(1))).clamp(2,128);
+                    for pair in 0..12 {
+                        let mut times=[0f64;3];
+                        // alternate A/A and A/B within each paired block.
+                        for arm in if pair%2==0 {[0,1,2]} else {[2,1,0]} {
+                            let started=Instant::now();
+                            for _ in 0..loops {
+                                if arm==2 { l.walk_impl::<true,true>(black_box(&tiled),black_box(&mut b),0,0,pitch,0).unwrap(); }
+                                else { l.walk_impl::<true,false>(black_box(&tiled),black_box(&mut a),0,0,pitch,0).unwrap(); }
+                            }
+                            times[arm]=started.elapsed().as_secs_f64()*1e6/loops as f64;
+                        }
+                        assert_eq!(a,b);
+                        println!("PAIR,{n},{w},{h},{seed},{admitted},{pair},{:.6},{:.6},{:.6}",times[0],times[1],times[2]);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn bc_formats_accept_single_sample_layouts() {
