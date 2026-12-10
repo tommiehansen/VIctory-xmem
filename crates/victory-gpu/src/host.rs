@@ -1259,6 +1259,8 @@ mod tests {
         use super::*;
         use windows::core::Interface;
         const BYTES: usize = 4096;
+        // probe whether larger committed buffers preserve separate tracked vk buffers
+        const ALLOCATION_BYTES: u64 = 64 * 1024 * 1024;
         let host = super::host().expect("required D3D12 device");
         let device = &host.device;
         let mut exact = 0usize;
@@ -1284,7 +1286,7 @@ mod tests {
                         };
                         let desc = D3D12_RESOURCE_DESC {
                             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                            Width: BYTES as u64,
+                            Width: ALLOCATION_BYTES,
                             Height: 1,
                             DepthOrArraySize: 1,
                             MipLevels: 1,
@@ -1339,6 +1341,7 @@ mod tests {
         }
         assert_eq!(exact, 81920);
         println!("MULTIBUFFER_FIRST_WAW_EXACT {exact}");
+        println!("WAW_LARGE_BUFFER_EXACT {exact} allocation_bytes={ALLOCATION_BYTES}");
     }
 
 
