@@ -4100,6 +4100,49 @@ pub(crate) const JOINS: (usize, usize) = (24, 128);
 /// before it and has not been sent: nothing done on the CPU for it reads what
 /// those give their shaders, write back or write when they are done, and it
 /// changes no title memory that they read ([`Step::Copy`], [`Step::Run`]).
+#[cfg(test)]
+thread_local! {
+    static JOINABLE_REFERENCE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+pub(crate) fn joinable_test_reference_mode(enabled: bool) {
+    JOINABLE_REFERENCE_FOR_TEST.with(|value| value.set(enabled));
+}
+#[cfg(test)]
+pub(crate) fn joinable_reference_enabled_for_test() -> bool {
+    JOINABLE_REFERENCE_FOR_TEST.with(|value| value.get())
+}
+#[cfg(test)]
+fn joinable_reference_for_test<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+    if next.iter().any(|l| {
+        l.deferred()
+            .copies
+            .iter()
+            .any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))
+    }) {
+        return false;
+    }
+    let ahead: Vec<&HostList> = ahead.collect();
+    let mut written: Vec<(usize, usize)> = Vec::new();
+    for list in &ahead {
+        let deferred = list.deferred();
+        written.extend(
+            deferred
+                .writes
+                .iter()
+                .map(|&(at, _, bytes)| (at, at + bytes)),
+        );
+        written.extend(
+            deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| {
+                (at, at + rows.saturating_sub(1) * pitch + row)
+            }),
+        );
+    }
+    let mut joined = Vec::new();
+    join_ranges(&mut joined, written);
+    blocked_by(&joined, next, false).is_none()
+}
+
 #[inline]
 fn joinable_precheck(next: &[&HostList]) -> bool {
     !next.iter().any(|l| {
@@ -4145,6 +4188,10 @@ fn joinable_single_range(range: (usize, usize), next: &[&HostList]) -> bool {
 }
 
 pub(crate) fn joinable<'a>(mut ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
+    #[cfg(test)]
+    if JOINABLE_REFERENCE_FOR_TEST.with(|value| value.get()) {
+        return joinable_reference_for_test(ahead, next);
+    }
     let Some(first) = ahead.next() else {
         return joinable_precheck(next);
     };

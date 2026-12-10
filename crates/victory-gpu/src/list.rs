@@ -294,6 +294,11 @@ impl Detached {
         &self.host
     }
 
+    #[cfg(test)]
+    pub(crate) fn for_joinable_test(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: Vec::new(), _state: None }
+    }
+
     /// Releases this list's dynamic descriptor slots once its GPU submission
     /// has completed, without waiting for the lag its host list is reset
     /// after (`crate::host::BURY_LAG`): the slots ran out at ~10k draws a frame.
