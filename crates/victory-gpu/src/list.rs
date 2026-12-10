@@ -3247,15 +3247,11 @@ mod tests {
                         S_OK,
                     );
                     let mut title = std::ptr::null();
+                    // force direct HostList only in this test; production uses thin recording.
                     assert_eq!(
-                        create_list(
-                            std::ptr::null(),
-                            0,
-                            0,
-                            allocator,
-                            std::ptr::null(),
-                            &LIST_IIDS[1],
-                            &mut title,
+                        object::hand_out(
+                            LIST, boxed(0, std::ptr::null(), false),
+                            &LIST_IIDS[1], &LIST_IIDS, &mut title
                         ),
                         S_OK,
                     );
