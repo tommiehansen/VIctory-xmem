@@ -7,15 +7,15 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export VICTORY_WARP=1 VICTORY_D3D12_WARP=1
-pin=82a7fb90291a536f2baf6dbe6ea90250f7022bb7
+pin=b9ca652c788c21a0b50b9f4af3ec8e8fd4aa260a
 dir="$(cygpath -u "$RUNNER_TEMP")/uniform-m0-read"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-shader/src/emit/valu_tests.rs)" = f9eacfc42b3fb001ac427f30215968d725c70ffa
-test "$(git -C "$dir" hash-object crates/victory-shader/src/emit/lower.rs)" = a49eca5a55a2cbfd05d92baa552ea3dfab59a0b2
+test "$(git -C "$dir" hash-object crates/victory-shader/src/emit/valu_tests.rs)" = e50f952a490ad3be1e68a457ceca5e8c860c509f
+test "$(git -C "$dir" hash-object crates/victory-shader/src/emit/lower.rs)" = fb6516292f3624b32f8b58f8be9f1f42a8abaedd
 test "$(git -C "$dir" hash-object patches/vkd3d.patch)" = 55dabd3b27f7d476a128cb4bb44b6b576a60d4c8
 test "$(git -C "$dir" hash-object patches/vkd3d.dxil-spirv.patch)" = a7c9753167af577a984585e9850362fb28fbc2db
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/diagnostic.source"; sha256sum crates/victory-shader/src/emit/valu_tests.rs crates/victory-shader/src/emit/lower.rs patches/vkd3d.patch patches/vkd3d.dxil-spirv.patch > "$out/source.sha256")
@@ -25,13 +25,15 @@ python -c 'import json,sys; [print(x.get("message",{}).get("rendered") or "") fo
 test "$status" -eq 0
 exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="victory_shader"]; assert len(xs)==1,xs; print(xs[0])' "$out/diagnostic.build.json")"
 cp "$exe" "$out/diagnostic.exe"
-"$out/diagnostic.exe" --exact emit::valu_tests::uniform_m0_relative_read_exact_activation --nocapture --test-threads=1 | tee "$out/diagnostic.warp.log"
+"$out/diagnostic.exe" --exact emit::valu_tests::uniform_m0_relative_read_paired_dynamic_exact --nocapture --test-threads=1 | tee "$out/diagnostic.warp.log"
 for shape in 1:10 7:18 8:18 9:18 32:18 33:18 64:18 128:18 129:18 252:18; do
   count="${shape%:*}"
   cases="${shape#*:}"
-  grep -Fq "UNIFORM_M0_READ_EXACT backend=warp count=$count cases=$cases" "$out/diagnostic.warp.log"
+  for arm in A B; do
+    grep -Fq "M0_PAIRED_DYNAMIC_EXACT backend=warp arm=$arm count=$count cases=$cases" "$out/diagnostic.warp.log"
+  done
 done
-[[ $(grep -c 'UNIFORM_M0_READ_EXACT backend=warp' "$out/diagnostic.warp.log") -eq 10 ]]
+[[ $(grep -c 'M0_PAIRED_DYNAMIC_EXACT backend=warp' "$out/diagnostic.warp.log") -eq 20 ]]
 grep -q 'test result: ok. 1 passed; 0 failed' "$out/diagnostic.warp.log"
 rustc -Vv > "$out/toolchain.txt"
 '@
