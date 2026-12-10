@@ -109,7 +109,14 @@ fn build_cs(body: &[u32], threads: u32, lds_bytes: u32) -> HostShader {
 }
 
 fn build_cs_with_vgprs(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16) -> HostShader {
+    build_cs_with_output(body, threads, lds_bytes, vgprs, false)
+}
+
+fn build_cs_with_output(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16, group_output: bool) -> HostShader {
     let mut words = Vec::new();
+    if group_output {
+        words.push(s_mov_b32(6, 5)); // preserve group id before descriptor setup
+    }
     // s[4:5] = descriptor table address (heap index 0 -> byte offset 0).
     words.push(s_mov_b32(5, 0x80)); // inline constant 0
     words.extend_from_slice(&s_load_dwordx4(8, 4));
@@ -119,7 +126,13 @@ fn build_cs_with_vgprs(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16) -
         words.push(vop1(0x001, i + 1, sgpr(i))); // v_mov_b32
     }
     words.extend_from_slice(body);
-    words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    if group_output {
+        // v1 is result; v2 is disjoint byte offset (offen).
+        words.extend([0x38 << 26 | 0x1C << 18 | 1 << 12,
+            0x80 << 24 | 2 << 16 | 1 << 8 | 2]);
+    } else {
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+    }
     words.push(S_ENDPGM);
 
     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -156,7 +169,7 @@ fn build_cs_with_vgprs(body: &[u32], threads: u32, lds_bytes: u32, vgprs: u16) -
             slot: 1,
         }],
         io: StageIo::Cs(ComputeIo {
-            rsrc2: (5 << 1) | ((lds_bytes / 512) << 15), // 5 user SGPRs: s0..s4
+            rsrc2: (5 << 1) | (u32::from(group_output) << 7) | ((lds_bytes / 512) << 15),
             threads: [threads, 1, 1],
         }),
         code,
@@ -3349,4 +3362,102 @@ fn uniform_m0_relative_read_paired_dynamic_exact() {
             println!("M0_PAIRED_DYNAMIC_EXACT backend={backend} arm={arm} count={count} cases={checked}");
         }
     }
+}
+
+
+#[test]
+#[ignore = "physical paired M0 relative-read qualification"]
+fn uniform_m0_relative_read_paired_timed() {
+    // Primary targets: 32,64,128,252 live relative VGPRs.
+    // 1,7 are unchanged controls; 8,9 are threshold controls.
+    // In-range and unsigned OOB cases are retained for every width and seed.
+    // Physical timing: paired ABBA/BAAB, eight blocks, full exact readback.
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let warp = crate::envs::var("VICTORY_WARP").is_ok_and(|v| v == "1");
+    let host = Host::new(warp).expect("required compute device");
+    let groups = if warp { 16u32 } else { 1024u32 };
+    let blocks = if warp { 1usize } else { 8usize };
+    let mut samples = 0usize;
+    let mut exact_words = 0usize;
+    for count in [1u16, 7, 8, 9, 32, 64, 128, 252] {
+        let literal = |k: u16| 0x9e37_79b9u32.wrapping_mul(u32::from(k) + 1);
+        let mut body = vec![s_mov_b32(124, 0)];
+        for reg in 1..=3u8 {
+            body.push(vop1(0x001, reg, sgpr(reg)));
+            body.push(vop2(0x25, reg, vgpr(0), reg)); // vary seed by lane
+        }
+        for k in 0..count {
+            let reg = (k + 4) as u8;
+            body.extend([vop2(0x26, reg, 255, 1 + (k % 3) as u8), literal(k)]);
+        }
+        body.push(vop1(0x043, 1, vgpr(4)));
+        body.push(vop1(0x001, 2, sgpr(6)));
+        body.push(vop2(0x1a, 2, 128 + 5, 2));
+        body.push(vop2(0x25, 2, vgpr(0), 2));
+        // Add the output index plus one to detect unwritten OOB zero results.
+        body.push(vop2(0x25, 1, vgpr(2), 1));
+        body.push(vop2(0x25, 1, 129, 1));
+        body.push(vop2(0x1a, 2, 128 + 2, 2));
+        let shaders = [true, false].map(|linear| lower::with_m0_linear_for_test(linear, || {
+            build_cs_with_output(&body, 32, 0, count + 4, true)
+        }));
+        let pipelines = shaders.each_ref().map(|shader| host.compute_pipeline(shader).expect("M0 pipeline"));
+        for (seed, constants) in [
+            (17u32, [0x1234_5678u32, 0xdead_beef, 0x7654_3210]),
+            (131u32, [0xffff_ffffu32, 0x8000_0000, 0x0102_0304]),
+        ] {
+            for oob in [false, true] {
+                for block in 0..=blocks {
+                    // Same inputs across all four arms; vary valid indices between blocks.
+                    let index = if oob {
+                        if block % 2 == 0 { u32::MAX } else { u32::from(count) }
+                    } else { (seed + block as u32 * 17) % u32::from(count) };
+                    let inputs = [index, constants[0], constants[1], constants[2]];
+                    let order = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                    let mut occurrences = [0usize; 2];
+                    for arm in order {
+                        occurrences[arm] += 1;
+                        let shader = &shaders[arm];
+                        let (root, pso) = &pipelines[arm];
+                        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                        for u in &shader.user_data {
+                            ud[u.index as usize] = match (u.root, u.slot) {
+                                (RootType::Constants, 0) => inputs[u.dword as usize],
+                                (RootType::Table, 1) => 0,
+                                other => panic!("unexpected user data {other:?}"),
+                            };
+                        }
+                        let d = Dispatch {
+                            roots: vec![(0, Root::Constants(ud))],
+                            views: &[View::RawUav(groups * 32)],
+                            samplers: &[],
+                            groups: [groups, 1, 1],
+                        };
+                        let (out, stamps) = if warp {
+                            (host.dispatch(root, pso, &d).expect("WARP dispatch"), [0; 3])
+                        } else { host.dispatch_timed(root, pso, &d).expect("native timed dispatch") };
+                        assert_eq!(out.len(), 1);
+                        assert_eq!(out[0].len(), (groups * 32) as usize);
+                        for (i, &got) in out[0].iter().enumerate() {
+                            let lane = (i as u32) % 32;
+                            let value = if oob { 0 } else {
+                                literal(index as u16).wrapping_sub(constants[(index % 3) as usize].wrapping_add(lane))
+                            };
+                            let want = value.wrapping_add(i as u32).wrapping_add(1);
+                            assert_eq!(got, want, "count={count} seed={seed} oob={oob} block={block} arm={arm} i={i}");
+                        }
+                        if block != 0 {
+                            samples += 1;
+                            exact_words += out[0].len();
+                            let [start, end, frequency] = stamps;
+                            println!("M0_TIMED_SAMPLE warp={warp} count={count} seed={seed} oob={oob} block={block} arm={arm} occurrence={} start={start} end={end} frequency={frequency} exact_words={}", occurrences[arm], out[0].len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(samples, 8 * 2 * 2 * blocks * 4);
+    assert_eq!(exact_words, samples * groups as usize * 32);
+    println!("M0_TIMED_EXACT warp={warp} samples={samples} exact_words={exact_words} groups={groups}");
 }
