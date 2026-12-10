@@ -1269,6 +1269,60 @@ mod tests {
         );
     }
 
+    /// Use the real host-list deferred copy/write steps, not adapters.
+    #[test]
+    fn joinable_real_lists_block_copy_after_write() {
+        let host = super::host().expect("D3D12 host required for joinable qualification");
+        let first = host.new_list().expect("first host list");
+        let second = host.new_list().expect("second host list");
+        let fill = [0x35u8; 32];
+        let mut filled = [0u8; 32];
+        let mut written = 0u64;
+        let mut copied = [0u8; 8];
+        first.defer_fill(filled.as_mut_ptr(), fill.as_ptr(), fill.len());
+        first.defer_write(
+            (&mut written as *mut u64).cast(),
+            crate::queue::Written::Value(0x0123_4567_89ab_cdef),
+            8,
+        );
+        assert!(super::joinable(std::iter::once(&first), &[&second]));
+        second.defer_copy(copied.as_mut_ptr(), (&written as *const u64).cast(), 8);
+        assert!(!super::joinable(std::iter::once(&first), &[&second]));
+        first.close();
+        second.close();
+        host.execute(&[&first]);
+        host.execute(&[&second]);
+        assert_eq!(filled, fill);
+        assert_eq!(written, 0x0123_4567_89ab_cdef);
+        assert_eq!(copied, written.to_ne_bytes());
+    }
+
+    /// Keep a real D3D12 readback resource until deferred submission retires.
+    #[test]
+    fn joinable_real_lists_keep_readback_and_fill() {
+        let host = super::host().expect("D3D12 host required for joinable qualification");
+        let first = host.new_list().expect("readback host list");
+        let second = host.new_list().expect("fill host list");
+        let (buffer, mapped) = host.shared_buffer(512).expect("mapped readback buffer");
+        let mut output = [0u8; 32];
+        let input = [0x6du8; 16];
+        let mut filled = [0u8; 16];
+        // two rows in a 256-byte pitch; drop the resource handle into the list
+        unsafe {
+            std::ptr::copy_nonoverlapping(input.as_ptr(), mapped, input.len());
+            std::ptr::copy_nonoverlapping(input.as_ptr(), mapped.add(256), input.len());
+        }
+        first.defer_read_back(buffer, output.as_mut_ptr(), [16, 2, 16]);
+        second.defer_fill(filled.as_mut_ptr(), input.as_ptr(), input.len());
+        assert!(super::joinable(std::iter::once(&first), &[&second]));
+        first.close();
+        second.close();
+        host.execute(&[&first, &second]);
+        assert_eq!(&output[..16], &input);
+        assert_eq!(&output[16..], &input);
+        assert_eq!(filled, input);
+    }
+
     /// Three parts in one call, each copying what the one before copied,
     /// with joints between them: the last copy holds the first value.
     #[test]
