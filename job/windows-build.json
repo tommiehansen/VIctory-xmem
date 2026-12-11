@@ -1,18 +1,18 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "d99c39159f435b395a8e101c39eed83e4626fff7",
-  "test_family": "sgm-index-demand-raster-v1",
+  "candidate": "132967b5ac78b9ff512c46ee4268a4e291bdf32f",
+  "test_family": "sgm-index-demand-indirect-raster-v1",
   "fixture_blobs": {
     "crates/victory-gpu/src/draw.rs": "44a89e517feb89ee9bc5843b843853c84ffbca9b",
     "crates/victory-gpu/src/pipeline.rs": "12f1a2534fae7ef063a6385e7a6725689f588e5c",
     "crates/victory-gpu/src/pipeline/make.rs": "82a6d3c993ff960213be1146852aeef612891216",
-    "crates/victory-gpu/src/um.rs": "945436bb379209ba0aec4cbcec3c3aaee2152f5f",
+    "crates/victory-gpu/src/um.rs": "809a2dd69a2b7e19631d5c5eaaa670c11cea0840",
     "crates/victory-gpu/src/um/lazy.rs": "4a78c8580c852d16f553d1c574c3f070af937987"
   },
   "inputs": {
-    "job/windows.ps1": "1b6a82b5bb11d935498d4dec6b0ddb1bf08f30a6"
+    "job/windows.ps1": "b9cdbb43f13537e14361d48aa092905f081712e4"
   },
   "diagnostic_only": true,
-  "scope": "Exact interval check and export of native actual State::draw_indexed raster fixture for physical AMD; no WARP raster activation claim."
+  "scope": "Release compile and interval unit correctness; export actual direct and indexed ExecuteIndirect synthetic raster fixtures for physical AMD. No WARP raster qualification."
 }
