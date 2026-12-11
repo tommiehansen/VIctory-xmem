@@ -5766,10 +5766,34 @@ impl<'a> Lower<'a> {
             lo = sum;
         }
         let (iu, align) = (self.s.m.undef(i32t), self.s.m.i32(4));
+        // share only when every requested dword is proven in one page.
+        // instrumentation keeps its original per-chunk address and event order.
+        let shared_view = if count > 4
+            && super::cluster_guest_loads()
+            && !self.s.pixel && !self.sick && !self.loop_probe && self.fault_tag.is_none()
+            && !crate::spill::is_spilled(self.x.native)
+            && {
+                let (bits, residue) = self.s.m.low_bits_of(lo, 8);
+                one_guest_page(bits, residue, offset, u32::from(count))
+            }
+        {
+            let (lo, hi) = self.address_plus(lo, hi, offset);
+            Some(self.memory_view(lo, hi, None, false, nonuniform, usize::from(count.div_ceil(4))))
+        } else {
+            None
+        };
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
-            let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, 1);
+            let (h, byte) = if let Some((h, start)) = shared_view {
+                let byte = if first == 0 { start } else {
+                    let add = self.s.m.i32(4 * u32::from(first));
+                    self.s.m.bin(self.cur, Bin::Add, start, add)
+                };
+                (h, byte)
+            } else {
+                let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
+                self.memory_view(lo, hi, None, false, nonuniform, 1)
+            };
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -20809,6 +20833,94 @@ mod tests {
             let [old, grouped] = counts(low, &loads);
             assert_eq!(old.0, 2);
             assert_eq!(old, grouped, "a rejected cluster must leave the DXIL identical");
+        }
+    }
+
+    #[test]
+    fn wide_smem_uses_one_proven_page_view() {
+        use crate::emit::{TEST_CLUSTER_GUEST_LOADS, TEST_UNIFORM_GUEST_LOADS};
+        use crate::resource::{Address, MEMORY, Resources};
+
+        let lower_smem = |words: Vec<u32>,
+                          layout: Vec<RootParam>,
+                          uniform_flag: bool,
+                          cluster_flag: bool,
+                          wave64: bool| {
+            let code = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64,
+                vgprs: 16,
+                layout,
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [1, 1, 1],
+                }),
+                code,
+            };
+            let p = ir::build(&native.code, wave64, 16).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let mut res = Resources::default();
+            for (b, block) in p.blocks.iter().enumerate() {
+                for (i, inst) in block.insts.iter().enumerate() {
+                    if inst.name().starts_with("s_load_dword") {
+                        res.scalar.push((
+                            (b, i),
+                            Address {
+                                param: MEMORY,
+                                offset: 0,
+                                dynamic: None,
+                                dynamic2: None,
+                            },
+                        ));
+                    }
+                }
+            }
+            assert!(!res.scalar.is_empty());
+            TEST_UNIFORM_GUEST_LOADS.set(Some(uniform_flag));
+            TEST_CLUSTER_GUEST_LOADS.set(Some(cluster_flag));
+            let lowered = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                res: &res,
+                io: &io,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            });
+            TEST_UNIFORM_GUEST_LOADS.set(None);
+            TEST_CLUSTER_GUEST_LOADS.set(None);
+            let lowered = lowered.unwrap();
+            (lowered.nonuniform_handles, lowered.dxil)
+        };
+
+        for (opcode, words, chunks) in [(0xF40C_0302u32, 8u32, 2u32), (0xF410_0202, 16, 4)] {
+            for wave64 in [false, true] {
+                for (low, shared) in [(4096, true), (65536 - words * 4, true),
+                    (65536 - words * 4 + 4, false), (65535, false), (u32::MAX - words * 4 + 1, true),
+                    (u32::MAX - words * 4 + 5, false)]
+                {
+                    let code = vec![0xBE84_03FF, low, 0xBE85_0384, opcode, 0xFA00_0000, S_ENDPGM];
+                    let off = lower_smem(code.clone(), vec![], false, false, wave64);
+                    let on = lower_smem(code, vec![], false, true, wave64);
+                    assert_eq!(off.0, chunks, "base handles {low:#x}");
+                    if shared {
+                        assert_eq!(on.0, 1, "shared handles {low:#x}");
+                    } else {
+                        assert_eq!(off, on, "refused range must preserve DXIL {low:#x}");
+                    }
+                }
+            }
+        }
+        // x1, x2 and x4 remain on the same one-chunk lowering.
+        for opcode in [0xF400_0202u32, 0xF404_0202, 0xF408_0202] {
+            let code = vec![0xBE84_03FF, 4096, 0xBE85_0384, opcode, 0xFA00_0000, S_ENDPGM];
+            assert_eq!(lower_smem(code.clone(), vec![], false, false, false),
+                       lower_smem(code, vec![], false, true, false));
         }
     }
 
