@@ -1,0 +1,41 @@
+name: Dev31 Tsharp overflow diagnostics validation
+on:
+  push:
+    branches:
+      - ci-windows/dev31-tsharp-profile-20261211-01
+
+permissions:
+  contents: read
+
+jobs:
+  records_exact:
+    name: Windows Tsharp diagnostics tests and release compile
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Confirm exact source parent
+        shell: pwsh
+        run: |
+          $source = (git rev-parse HEAD^).Trim()
+          if ($source -ne "b011aed1fafec1cb423618d1db20c66e45123877") { throw "unexpected source parent: $source" }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dev31-tsharp-profile
+      - name: Validate opt-in diagnostics on actual Windows
+        shell: pwsh
+        env:
+          VICTORY_TSHARP_PROFILE: "1"
+        run: |
+          cargo test --locked -p victory-gpu --lib --features diagnostics records::tests:: -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate ordinary release build
+        shell: pwsh
+        run: |
+          cargo check --locked --release -p victory-gpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
