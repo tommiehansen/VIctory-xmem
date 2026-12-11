@@ -1,0 +1,16 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
+  "candidate": "ee5ec2c578868c0b1794fb2a84041fb5105b45fe",
+  "test_family": "immutable-send-source-timed-v1",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/host/send.rs": "4a97271da2db89d3bf0cb2d02c51da279bdd701a"
+  },
+  "inputs": {
+    "job/windows.ps1": "7357199652dc6b75c4b2f5ca7f74d43304d7143a"
+  },
+  "diagnostic_only": true,
+  "expected_cases": 576,
+  "expected_readback_bytes": 320864256,
+  "scope": "Actual send source copy/compare/off exact WARP readback; native CPU and synchronized wall timing separately; no GPU timing claim."
+}
