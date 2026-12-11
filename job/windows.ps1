@@ -5,8 +5,8 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=4a7fde5ea28c8eee564abe33904a23b32c40ccdf
-dir="$(cygpath -u "$RUNNER_TEMP")/sgm-memory-reuse-source"
+pin=b7f1e6c98ea3e15078cf0acae8a11d16c231fdde
+dir="$(cygpath -u "$RUNNER_TEMP")/sgm-memory-reuse-full-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
@@ -14,7 +14,15 @@ git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = b3de01fc793d4c6b6a320f443d45c425adab12ac
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/upload_pool.rs)" = 10d947c629d03bfc4b8764ac22f49a0f956de7de
-(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/host/upload_pool.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/waits.rs)" = cc79089328cb72a5dde5665fdc4fd67be9a488d7
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/indirect/batch.rs)" = 3ff49f38db521a8502dad086f5dfb857469989fb
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/hwrt.rs)" = 3ad043afc8edcb41939c703646d52ffdc642605f
+(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/host/upload_pool.rs crates/victory-gpu/src/waits.rs crates/victory-gpu/src/indirect/batch.rs crates/victory-gpu/src/hwrt.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
+
+# 1. Exact upstream debug MSVC unit test suite for victory-gpu
+(cd "$dir"; cargo test --locked -p victory-gpu --lib -- --test-threads=1 2>&1 | tee "$out/full-victory-gpu-debug.log")
+
+# 2. Release diagnostics binary + targeted WARP tests (identical to Bazzite producer format)
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
 python -c 'import json,sys; [print(x.get("message",{}).get("rendered") or "") for l in open(sys.argv[1],encoding="utf-8") if (x:=json.loads(l)).get("reason")=="compiler-message"]' "$out/build.json"

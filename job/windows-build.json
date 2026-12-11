@@ -1,15 +1,18 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "f202962206f2358774eabf53eaac09efaf7dfd40",
-  "candidate": "4a7fde5ea28c8eee564abe33904a23b32c40ccdf",
-  "test_family": "semantic-gpu-memory-upload-reuse-v1",
+  "candidate": "b7f1e6c98ea3e15078cf0acae8a11d16c231fdde",
+  "test_family": "semantic-gpu-memory-upload-reuse-full-ci-v1",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "b3de01fc793d4c6b6a320f443d45c425adab12ac",
-    "crates/victory-gpu/src/host/upload_pool.rs": "10d947c629d03bfc4b8764ac22f49a0f956de7de"
+    "crates/victory-gpu/src/host/upload_pool.rs": "10d947c629d03bfc4b8764ac22f49a0f956de7de",
+    "crates/victory-gpu/src/waits.rs": "cc79089328cb72a5dde5665fdc4fd67be9a488d7",
+    "crates/victory-gpu/src/indirect/batch.rs": "3ff49f38db521a8502dad086f5dfb857469989fb",
+    "crates/victory-gpu/src/hwrt.rs": "3ad043afc8edcb41939c703646d52ffdc642605f"
   },
   "inputs": {
-    "job/windows.ps1": "30fe4fd96fb11da26358737023b236dfe8ea280b"
+    "job/windows.ps1": "53f554793767f376bfeea07fee9b54becedc419c"
   },
   "diagnostic_only": false,
-  "scope": "Semantic GPU Memory Upload Reuse: 5 unit tests plus physical RX 9060 XT test binary export."
+  "scope": "Full upstream MSVC victory-gpu unit suite + 5 upload_pool unit tests on b7f1e6c."
 }
