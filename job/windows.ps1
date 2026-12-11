@@ -4,16 +4,18 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
-export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-demand-target}")"
-pin=a0f4fc2c86722d98b38b7f6acb72b6ce7a9a9ace
-dir="$(cygpath -u "$RUNNER_TEMP")/sgm-demand-source"
+export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-index-helper-target}")"
+pin=aba4357dbfadf55bcb2f4a860e92a1c753895677
+dir="$(cygpath -u "$RUNNER_TEMP")/sgm-index-helper-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/um.rs)" = 873a55319bf503aa145b53577de63473e765fa34
-(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/um.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/um.rs)" = 676de78b555776383907b349837641052b4e3111
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/draw.rs)" = 24dd05aa3e0e4ad62d7b4d712c2ef01ddfa1caff
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/um/lazy.rs)" = 4a78c8580c852d16f553d1c574c3f070af937987
+(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/um.rs crates/victory-gpu/src/draw.rs crates/victory-gpu/src/um/lazy.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
 python -c 'import json,sys; [print(x.get("message",{}).get("rendered") or "") for l in open(sys.argv[1],encoding="utf-8") if (x:=json.loads(l)).get("reason")=="compiler-message"]' "$out/build.json"
@@ -21,7 +23,10 @@ test "$status" -eq 0
 exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="victory_gpu"]; assert len(xs)==1,xs; print(xs[0])' "$out/build.json")"
 cp "$exe" "$out/gpu-tests.exe"
 "$out/gpu-tests.exe" --list > "$out/tests.txt"
-grep -Fx 'um::tests::sgm_wc_demand_consumer_exact: test' "$out/tests.txt"
+grep -Fx 'um::tests::sgm_index_demand_helper_exact: test' "$out/tests.txt"
+grep -Fx 'draw::bounded_index_demand_range_is_exact_or_full: test' "$out/tests.txt"
+"$out/gpu-tests.exe" --exact draw::bounded_index_demand_range_is_exact_or_full --nocapture --test-threads=1 2>&1 | tee "$out/index-range.log"
+grep -F '1 passed; 0 failed' "$out/index-range.log"
 sha256sum "$out/gpu-tests.exe" | awk '{print $1}' > "$out/exe.sha256"
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
