@@ -6048,6 +6048,34 @@ impl Host {
     }
 }
 
+// keep one refresh per staging, preserving its earliest position.
+fn pre_refresh_unique<T>(items: Vec<std::sync::Arc<T>>) -> Vec<std::sync::Arc<T>> {
+    if items.len() <= 1 {
+        return items;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    items
+        .into_iter()
+        .filter(|item| seen.insert(std::sync::Arc::as_ptr(item) as usize))
+        .collect()
+}
+
+// allow independent workers only for disjoint title-memory ranges.
+fn pre_refresh_nonoverlap(ranges: impl IntoIterator<Item = (usize, usize)>) -> bool {
+    let mut spans = Vec::new();
+    for (at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let Some(end) = at.checked_add(len) else {
+            return false;
+        };
+        spans.push((at, end));
+    }
+    spans.sort_unstable_by_key(|&(at, _)| at);
+    spans.windows(2).all(|pair| pair[0].1 <= pair[1].0)
+}
+
 impl HostList {
     pub(crate) fn queries(&self) -> &crate::query::OnList {
         &self.queries
@@ -7731,15 +7759,37 @@ impl HostList {
                 })
                 .collect()
         };
-        let ready: Vec<std::sync::Arc<crate::texture::Staging>> = stagings
-            .into_iter()
-            .filter(|staging| {
-                let (at, len) = staging.memory();
-                !in_flight_writes_touch(at, at.saturating_add(len))
-            })
-            .collect();
-        for staging in ready {
-            staging.refresh_background();
+        let ready: Vec<std::sync::Arc<crate::texture::Staging>> =
+            pre_refresh_unique(stagings)
+                .into_iter()
+                .filter(|staging| {
+                    let (at, len) = staging.memory();
+                    !in_flight_writes_touch(at, at.saturating_add(len))
+                })
+                .collect();
+        let total = ready
+            .iter()
+            .fold(0usize, |total, s| total.saturating_add(s.memory().1));
+        if ready.len() >= 4
+            && total >= 4 << 20
+            && pre_refresh_nonoverlap(ready.iter().map(|s| s.memory()))
+        {
+            // two workers only, with dynamic dispatch for uneven textures.
+            let ready = std::sync::Arc::new(ready);
+            let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            crate::shadow::wide_each(2, move |_| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= ready.len() {
+                        break;
+                    }
+                    ready[i].refresh_background();
+                }
+            });
+        } else {
+            for staging in ready {
+                staging.refresh_background();
+            }
         }
     }
 
@@ -11824,5 +11874,34 @@ mod batch {
         assert!(allocator_remake_allowed(&state, 1100, 2));
         assert!(allocator_remake_allowed(&state, 1150, 2));
         assert!(!allocator_remake_allowed(&state, 1199, 2));
+    }
+}
+
+#[cfg(test)]
+mod pre_refresh_parallel_tests {
+    use super::{pre_refresh_nonoverlap, pre_refresh_unique};
+    use std::sync::Arc;
+
+    #[test]
+    fn pre_refresh_dedup_keeps_first_identity_and_order() {
+        let a = Arc::new(7usize);
+        let b = Arc::new(8usize);
+        let c = Arc::new(9usize);
+        let unique = pre_refresh_unique(vec![a.clone(), b.clone(), a.clone(), c.clone(), b.clone()]);
+        assert_eq!(unique.len(), 3);
+        assert!(Arc::ptr_eq(&unique[0], &a));
+        assert!(Arc::ptr_eq(&unique[1], &b));
+        assert!(Arc::ptr_eq(&unique[2], &c));
+        assert!(pre_refresh_unique::<usize>(vec![]).is_empty());
+        assert_eq!(pre_refresh_unique(vec![a]).len(), 1);
+    }
+
+    #[test]
+    fn pre_refresh_parallel_requires_disjoint_spans() {
+        assert!(pre_refresh_nonoverlap([(100, 100), (200, 1), (10, 20)]));
+        assert!(pre_refresh_nonoverlap([(100, 0), (100, 100), (110, 0)]));
+        assert!(!pre_refresh_nonoverlap([(100, 100), (199, 1)]));
+        assert!(!pre_refresh_nonoverlap([(200, 16), (198, 10)]));
+        assert!(!pre_refresh_nonoverlap([(usize::MAX - 4, 10)]));
     }
 }
