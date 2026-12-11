@@ -8492,7 +8492,8 @@ void main(){output.Store(at*4,input.Load(0));}
     };
     let (output,out)=host.shared_buffer(4096).expect("GPU readback");
     for case in ["warm","mixed","mutation","epoch","null","rebind"] {
-        let run=|candidate:bool|{
+        let run=|candidate:bool, batched_null:bool|{
+            assert!(!batched_null || case=="null");
             ROOT_TABLE_BASELINE.set(!candidate);
             ROOT_TABLE_HITS.set(0);
             let mut state=State::default();
@@ -8506,11 +8507,20 @@ void main(){output.Store(at*4,input.Load(0));}
                 list.list.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
             }
             let mut ns=0u128;
+            // Time one continuous preparation batch, separate from dispatch.
+            if batched_null {
+                state.set_view(true,0,0);
+                let began=std::time::Instant::now();
+                for _ in 0..256 {
+                    assert!(state.root_srv_table(&list,None,0,true,false));
+                }
+                ns=began.elapsed().as_nanos();
+            }
             let mut expected=Vec::new();
             for i in 0..256usize {
                 let side=match case{"mixed"=>(i/16)%2,"mutation"=>i%2,_=>0};
                 let address=(case!="null").then_some(addresses[side]);
-                if i==0 || case=="mutation" || case=="mixed"&&i%16==0 {
+                if !batched_null && (i==0 || case=="mutation" || case=="mixed"&&i%16==0) {
                     state.set_view(true,0,address.unwrap_or(0));
                 }
                 if case=="epoch"&&i%16==0 {list.changed_something();}
@@ -8521,9 +8531,11 @@ void main(){output.Store(at*4,input.Load(0));}
                     }
                     state.sent.begin(true);
                 }
-                let began=std::time::Instant::now();
-                assert!(state.root_srv_table(&list,address,0,true,false));
-                ns+=began.elapsed().as_nanos();
+                if !batched_null {
+                    let began=std::time::Instant::now();
+                    assert!(state.root_srv_table(&list,address,0,true,false));
+                    ns+=began.elapsed().as_nanos();
+                }
                 unsafe{
                     list.list.SetComputeRoot32BitConstant(2,i as u32,0);
                     list.list.Dispatch(1,1,1);
@@ -8541,10 +8553,13 @@ void main(){output.Store(at*4,input.Load(0));}
             state.tables_done();
             (ns,hits)
         };
-        let baseline=run(false);
-        let candidate=run(true);
+        let baseline=run(false,false);
+        let candidate=run(true,false);
         println!("ROOT_TABLE_CURRENT_EXACT kind=table case={case} baseline_hits={} candidate_hits={}",baseline.1,candidate.1);
         if std::env::var("VICTORY_ROOT_TABLE_PHYSICAL").as_deref()==Ok("1") {
+            if case=="null" {
+                println!("ROOT_TABLE_CURRENT_TIMING kind=table case=null mode=batched_preparation calls=256 independent_interleaved_readbacks=1");
+            }
             for block in 0..12 {
                 let order=match block%4 {
                     0=>[0,1,1,0,2,3],1=>[1,0,0,1,3,2],
@@ -8556,7 +8571,12 @@ void main(){output.Store(at*4,input.Load(0));}
                     // Independent fenced runs; keep every individual readback and
                     // activation assertion. Aggregate eight samples to reduce jitter.
                     for _ in 0..8 {
-                        let result=run(arm==1);
+                        let original=run(arm==1,false);
+                        let result=if case=="null" {
+                            let batched=run(arm==1,true);
+                            assert_eq!(batched.1,original.1);
+                            batched
+                        }else{original};
                         ns[i]+=result.0;
                         hits[i]+=result.1;
                     }
@@ -8616,7 +8636,8 @@ void main(){
     };
     let (output,out)=host.shared_buffer(4096).expect("GPU readback");
     for case in ["warm","mixed","mutation","epoch","null","rebind","write_upgrade"] {
-        let run=|candidate:bool|{
+        let run=|candidate:bool, batched_null:bool|{
+            assert!(!batched_null || case=="null");
             ROOT_TABLE_BASELINE.set(!candidate);
             ROOT_TABLE_HITS.set(0);
             let mut state=State::default();
@@ -8630,12 +8651,21 @@ void main(){
                 list.list.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
             }
             let mut ns=0u128;
+            // Time one continuous preparation batch, separate from dispatch.
+            if batched_null {
+                state.set_view(true,0,0);
+                let began=std::time::Instant::now();
+                for _ in 0..256 {
+                    assert!(state.root_uav(&list,None,0,true,true));
+                }
+                ns=began.elapsed().as_nanos();
+            }
             let mut expected=Vec::new();
             let mut written=Vec::new();
             for i in 0..256usize {
                 let side=match case{"mixed"=>(i/16)%2,"mutation"=>i%2,_=>0};
                 let address=(case!="null").then_some(addresses[side]);
-                if i==0 || case=="mutation" || case=="mixed"&&i%16==0 {
+                if !batched_null && (i==0 || case=="mutation" || case=="mixed"&&i%16==0) {
                     state.set_view(true,0,address.unwrap_or(0));
                 }
                 if case=="epoch"&&i%16==0 {list.changed_something();}
@@ -8646,9 +8676,11 @@ void main(){
                     }
                     state.sent.begin(true);
                 }
-                let began=std::time::Instant::now();
-                assert!(state.root_uav(&list,address,0,true,case!="write_upgrade" || i>=128));
-                ns+=began.elapsed().as_nanos();
+                if !batched_null {
+                    let began=std::time::Instant::now();
+                    assert!(state.root_uav(&list,address,0,true,case!="write_upgrade" || i>=128));
+                    ns+=began.elapsed().as_nanos();
+                }
                 unsafe{
                     list.list.SetComputeRoot32BitConstant(2,i as u32,0);
                     list.list.SetComputeRoot32BitConstant(2,0,1);
@@ -8698,10 +8730,13 @@ void main(){
             state.tables_done();
             (ns,hits)
         };
-        let baseline=run(false);
-        let candidate=run(true);
+        let baseline=run(false,false);
+        let candidate=run(true,false);
         println!("ROOT_TABLE_CURRENT_EXACT kind=uav case={case} baseline_hits={} candidate_hits={}",baseline.1,candidate.1);
         if std::env::var("VICTORY_ROOT_TABLE_PHYSICAL").as_deref()==Ok("1") {
+            if case=="null" {
+                println!("ROOT_TABLE_CURRENT_TIMING kind=uav case=null mode=batched_preparation calls=256 independent_interleaved_readbacks=1");
+            }
             for block in 0..12 {
                 let order=match block%4 {
                     0=>[0,1,1,0,2,3],1=>[1,0,0,1,3,2],
@@ -8713,7 +8748,12 @@ void main(){
                     // Independent fenced runs; keep every individual readback and
                     // activation assertion. Aggregate eight samples to reduce jitter.
                     for _ in 0..8 {
-                        let result=run(arm==1);
+                        let original=run(arm==1,false);
+                        let result=if case=="null" {
+                            let batched=run(arm==1,true);
+                            assert_eq!(batched.1,original.1);
+                            batched
+                        }else{original};
                         ns[i]+=result.0;
                         hits[i]+=result.1;
                     }
