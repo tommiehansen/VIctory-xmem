@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "18443a79268e2850ba78573e6d590dab8ecf812a",
-  "test_family": "sgm-event-snapshot-warp-v1",
+  "candidate": "a0b70dbaed846f1cdabe0c45672ab48b07449182",
+  "test_family": "sgm-snapshot-delayed-warp-v1",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "55dcc897a3ed5140a23f40dcf847bdf4d9d42d0b",
-    "crates/victory-gpu/src/host/event_snapshot.rs": "a40e0dc156e6ee53d02c40af82bb2cacce20809e"
+    "crates/victory-gpu/src/host/event_snapshot.rs": "0df7cc79f63993530e5733dffb0385ec362f5194"
   },
   "inputs": {
-    "job/windows.ps1": "13496c727f81ea030d972c8611a22cb9c007feb7"
+    "job/windows.ps1": "cef6bf5b7157fae30695759ef21e1045fb92c784"
   },
   "diagnostic_only": true,
-  "scope": "Exact compile, charge budget, WARP immutable snapshot readback and recording lifetime; no performance or production activation claim."
+  "scope": "Five isolated exact diagnostics; WARP native delayed lifetime and replay, discarded recordings, completion predicate, prior budget and readback. No engine scheduler or physical GPU qualification."
 }
