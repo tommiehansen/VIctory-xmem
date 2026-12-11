@@ -35,22 +35,30 @@ fn compatible(first: &Op, next: &Op, n: usize) -> bool {
         }
 }
 
-pub(super) fn apply(physical: &mut Physical, ops: Vec<Op>) -> bool {
-    let mut ops = ops.into_iter().peekable();
-    let mut groups: Vec<(Vec<Op>, Mode)> = Vec::new();
-    while let Some(first) = ops.next() {
-        let kind = mode(physical, &first);
-        let mut group = vec![first];
-        while ops
-            .peek()
-            .is_some_and(|p| mode(physical, p) == kind && compatible(&group[0], p, group.len()))
-        {
-            group.push(ops.next().unwrap());
+fn group_runs(physical: &Physical, ops: &mut [Op]) -> Vec<(std::ops::Range<usize>, Mode)> {
+    let mut groups: Vec<(std::ops::Range<usize>, Mode)> = Vec::new();
+    for i in 0..ops.len() {
+        let kind = mode(physical, &ops[i]);
+        if kind == Mode::Empty || kind == Mode::Unchanged {
+            // The existing view owns unchanged sections; release the unused request.
+            ops[i].slice = None;
+            continue;
         }
-        if kind != Mode::Empty && kind != Mode::Unchanged {
-            groups.push((group, kind));
+        if let Some((range, previous)) = groups.last_mut()
+            && range.end == i
+            && *previous == kind
+            && compatible(&ops[range.start], &ops[i], i - range.start)
+        {
+            range.end += 1;
+        } else {
+            groups.push((i..i + 1, kind));
         }
     }
+    groups
+}
+
+pub(super) fn apply(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    let groups = group_runs(physical, &mut ops);
     if groups.is_empty() {
         return true;
     }
@@ -60,7 +68,7 @@ pub(super) fn apply(physical: &mut Physical, ops: Vec<Op>) -> bool {
     let unmap_ranges: Vec<(usize, usize)> = groups
         .iter()
         .filter(|&(_, kind)| *kind != Mode::Open)
-        .map(|(group, _)| (group[0].at, group.len() * PAGE))
+        .map(|(range, _)| (ops[range.start].at, range.len() * PAGE))
         .collect();
     if !unmap_ranges.is_empty() {
         victory_gpu::title_memory_unmapping_batch(&unmap_ranges);
@@ -72,7 +80,8 @@ pub(super) fn apply(physical: &mut Physical, ops: Vec<Op>) -> bool {
     let mut total_pages = 0u64;
     let mut total_runs = 0u64;
     let mut total_replacements = 0u64;
-    for (group, kind) in &groups {
+    for (range, kind) in &groups {
+        let group = &ops[range.clone()];
         let base = group[0].at;
         let len = group.len() * PAGE;
         let Some(first) = &group[0].slice else {
