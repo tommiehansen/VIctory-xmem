@@ -2720,6 +2720,7 @@ impl State {
             // SAFETY: an open list; the view names a live host buffer.
             if !unchanged {
                 unsafe { l.IASetIndexBuffer(Some(&view)) };
+                list.mark_indexed();
                 #[cfg(test)]
                 PR_SHADOW_IA_CALLS.set((PR_SHADOW_IA_CALLS.get().0,PR_SHADOW_IA_CALLS.get().1+1));
             }
@@ -8772,6 +8773,7 @@ float4 ps(V v):SV_Target{return v.col;}
                 let began=std::time::Instant::now();
                 assert!(state.prepare_ia(&list,1 | (1 << second_slot),true));
                 ns+=began.elapsed().as_nanos();
+                assert!(list.had_indexed(),"indexed-list tracking lost");
                 if candidate{
                     if multi { assert!(state.vertex_set.is_none(),"multi-slot fallback must not allocate"); }
                     else { assert!(matches!(&state.vertex_set,Some(VertexBinding::ShadowSingle(_))),"inline shadow path not admitted"); }
