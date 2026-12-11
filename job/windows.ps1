@@ -6,8 +6,8 @@ $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $payload | Out-Null
 rustup toolchain install 1.98.1 --profile minimal
 $arms = @(
-    @{ name='remap-baseline'; sha='8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451'; blob='466d49376f58ad91840a87acf786f7e97bdcd46c' },
-    @{ name='remap-candidate'; sha='9cfb1e23dda5fae408fc946850649ae16c4323f2'; blob='1b2ce82f3074543be108858980cf4d50f0d8c870' }
+    @{ name='remap-baseline'; sha='fb940ae57d36031be7447fbb34c1a6cfa7e3c5e4'; blob='ad8f04e344a3b2e2cf440850775aad4c1249e979' },
+    @{ name='remap-candidate'; sha='a4e0026168d9892668982eb7fdfdb2676f22fb5b'; blob='a2f51e1928494ae5951cc865de9c95be83796e31' }
 )
 foreach ($arm in $arms) {
     $root = Join-Path $env:RUNNER_TEMP ("remap-" + $arm.name)
@@ -17,7 +17,7 @@ foreach ($arm in $arms) {
     git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git $arm.sha
     git -C $root checkout --detach FETCH_HEAD
     if ((git -C $root rev-parse HEAD).Trim() -ne $arm.sha) { throw 'source mismatch' }
-    if ((git -C $root rev-parse HEAD:crates/victory-hle/src/modules/xmem/bind.rs).Trim() -ne $arm.blob) { throw 'bind source mismatch' }
+    if ((git -C $root rev-parse HEAD:crates/victory-hle/src/modules/xmem.rs).Trim() -ne $arm.blob) { throw 'xmem source mismatch' }
     Push-Location $root
     try {
         python (Join-Path $job 'patch.py') $job remap

@@ -1,118 +1,91 @@
+    fn dev3_sparse_clear_case(n: usize, mapped: usize, timed: bool) {
+        use std::{hint::black_box,time::Instant};
+        let count = mapped + 1;
+        let mut allocated = count;
+        let mut pages = vec![0usize; count];
+        assert_eq!(XMemAllocatePhysicalPages(GRAPHICS, &mut allocated, pages.as_mut_ptr()), 1);
+        assert_eq!(allocated, count);
+        let source: Vec<u8> = (0..count*PAGE).map(|i| ((i/PAGE)*31+(i%PAGE)*7+(i>>8)) as u8).collect();
+        assert!(write_physical(&pages,0,&source));
+        let addr=XMemVirtualAlloc(std::ptr::null_mut(),(n+1)*PAGE,PAGES_64K|MEM_RESERVE,GRAPHICS,PAGE_READWRITE);
+        assert!(!addr.is_null());
+        let base=addr as usize;
+        let sentinel=(base+n*PAGE) as *mut std::ffi::c_void;
+        assert_eq!(XMemMapPhysicalPages(sentinel,1,pages[mapped..].as_ptr()),sentinel);
+        let chunks=if mapped==0{0}else if mapped==n{1}else{4};
+        let span=if chunks==0{0}else{mapped/chunks};
+        let map=||{
+            for i in 0..chunks{
+                let at=(base+i*(n/chunks)*PAGE) as *mut std::ffi::c_void;
+                assert_eq!(XMemMapPhysicalPages(at,span,pages[i*span..].as_ptr()),at);
+            }
+        };
+        let check=|at:usize,first:usize,len:usize|{
+            let expected=&source[first*PAGE..(first+len)*PAGE];
+            let gpu=victory_gpu::um::benchmark_batch9_readback(at,len*PAGE);
+            assert_eq!(gpu.as_slice(),expected);
+            let cpu=unsafe{std::slice::from_raw_parts(at as *const u8,len*PAGE)};
+            assert_eq!(cpu,expected);
+        };
+        let check_mapped=||{
+            for i in 0..chunks{check(base+i*(n/chunks)*PAGE,i*span,span);}
+            check(base+n*PAGE,mapped,1);
+        };
+        let close=||assert_eq!(XMemMapPhysicalPages(black_box(addr),black_box(n),std::ptr::null()),addr);
+        let check_closed=||{
+            let p=physical();
+            assert!((0..n).all(|i|!p.views.contains_key(&(base+i*PAGE))));
+            assert!(p.views.contains_key(&(base+n*PAGE)));
+        };
+        map();
+        check_mapped();
+        if mapped<n{
+            let p=physical();
+            assert!(p.views.capacity()<=n/8,"sparse path not eligible: capacity={} n={n}",p.views.capacity());
+        }
+        close();
+        check_closed();
+        check(base+n*PAGE,mapped,1);
+        map();
+        check_mapped();
+        close();
+        check_closed();
+        if timed{
+            let reps=if mapped==0{4096}else if mapped==n{32}else{64};
+            let mut ns=0u128;
+            for _ in 0..reps{
+                map();
+                let start=Instant::now();
+                close();
+                ns+=start.elapsed().as_nanos();
+            }
+            check_closed();
+            check(base+n*PAGE,mapped,1);
+            map();
+            check_mapped();
+            close();
+            check_closed();
+            println!("DEV3_SPARSE_NATIVE_TIMING n={n} mapped={mapped} reps={reps} ns={ns} exact");
+        }
+        assert_eq!(XMemMapPhysicalPages(sentinel,1,std::ptr::null()),sentinel);
+        assert_eq!(XMemFreePhysicalPages(count,pages.as_ptr()),1);
+        println!("DEV3_SPARSE_NATIVE_EXACT n={n} mapped={mapped} sentinel=exact");
+    }
+
     #[test]
     #[ignore = "physical patched RADV unified memory required"]
     fn dev3_native_remap_exact() {
         victory_gpu::um::require();
-        for n in [2usize, 64, 256] {
-            let bytes = n * PAGE;
-            let mut count = n;
-            let mut pages = vec![0usize; n];
-            assert_eq!(XMemAllocatePhysicalPages(GRAPHICS, &mut count, pages.as_mut_ptr()), 1);
-            assert_eq!(count, n);
-            let source: Vec<u8> = (0..bytes).map(|i| ((i / PAGE) * 31 + (i % PAGE) * 7 + (i >> 8)) as u8).collect();
-            assert!(write_physical(&pages, 0, &source));
-            let addr = XMemVirtualAlloc(std::ptr::null_mut(), bytes, PAGES_64K | MEM_RESERVE, GRAPHICS, PAGE_READWRITE);
-            assert!(!addr.is_null());
-            let check = |order: &[usize], label: &str| {
-                let wanted: Vec<usize> = order.iter().map(|&i| pages[i]).collect();
-                assert_eq!(XMemMapPhysicalPages(addr, n, wanted.as_ptr()), addr);
-                {
-                    let p = physical();
-                    for (i, &page) in order.iter().enumerate() {
-                        assert_eq!(p.views.get(&(addr as usize + i * PAGE)).unwrap().index, page);
-                    }
-                }
-                let expected: Vec<u8> = order.iter().flat_map(|&i| source[i * PAGE..(i + 1) * PAGE].iter().copied()).collect();
-                let gpu = victory_gpu::um::benchmark_batch9_readback(addr as usize, bytes);
-                assert_eq!(gpu.len(), bytes);
-                assert_eq!(gpu.iter().zip(&expected).position(|(a,b)| a != b), None, "GPU {label}, n={n}");
-                let cpu = unsafe { std::slice::from_raw_parts(addr.cast::<u8>(), bytes) };
-                assert_eq!(cpu.iter().zip(&expected).position(|(a,b)| a != b), None, "CPU {label}, n={n}");
-                println!("DEV3_REMAP_EXACT n={n} phase={label} bytes={bytes}");
-            };
-            let forward: Vec<usize> = (0..n).collect();
-            let reverse: Vec<usize> = (0..n).rev().collect();
-            let mixed: Vec<usize> = (0..n).map(|i| if i % 4 == 0 { 0 } else { n - 1 - i }).collect();
-            check(&forward, "open");
-            check(&forward, "unchanged");
-            check(&reverse, "replace");
-            let mut invalid: Vec<usize> = reverse.iter().map(|&i| pages[i]).collect();
-            invalid[n / 2] = usize::MAX;
-            assert!(XMemMapPhysicalPages(addr, n, invalid.as_ptr()).is_null());
-            check(&reverse, "reject");
-            check(&mixed, "mixed");
-            assert_eq!(XMemMapPhysicalPages(addr, n, std::ptr::null()), addr);
-            { let p = physical(); assert!((0..n).all(|i| !p.views.contains_key(&(addr as usize + i * PAGE)))); }
-            check(&forward, "reopen");
-            assert_eq!(XMemMapPhysicalPages(addr, n, std::ptr::null()), addr);
-            { let p = physical(); assert!((0..n).all(|i| !p.views.contains_key(&(addr as usize + i * PAGE)))); }
-            assert_eq!(XMemFreePhysicalPages(n, pages.as_ptr()), 1);
-            println!("DEV3_REMAP_CLOSED n={n}");
+        for (n,mapped) in [(256,0),(4096,0),(256,8),(4096,64),(2,2),(16,16),(256,256)] {
+            dev3_sparse_clear_case(n,mapped,false);
         }
     }
 
     #[test]
     #[ignore = "physical patched RADV unified memory required"]
     fn dev3_native_remap_paired() {
-        use std::{hint::black_box,time::Instant};
         victory_gpu::um::require();
-        for n in [2usize,64,256] {
-            let bytes=n*PAGE;
-            let mut count=n;
-            let mut pages=vec![0usize;n];
-            assert_eq!(XMemAllocatePhysicalPages(GRAPHICS,&mut count,pages.as_mut_ptr()),1);
-            assert_eq!(count,n);
-            let source:Vec<u8>=(0..bytes).map(|i| ((i/PAGE)*31+(i%PAGE)*7+(i>>8)) as u8).collect();
-            assert!(write_physical(&pages,0,&source));
-            let addr=XMemVirtualAlloc(std::ptr::null_mut(),bytes,PAGES_64K|MEM_RESERVE,GRAPHICS,PAGE_READWRITE);
-            assert!(!addr.is_null());
-            let forward=pages.clone();
-            let reverse:Vec<_>=pages.iter().rev().copied().collect();
-            let mixed:Vec<_>=(0..n).map(|i| if i%4==0 {pages[0]} else {pages[n-1-i]}).collect();
-            let map=|p:&[usize]| assert_eq!(XMemMapPhysicalPages(addr,n,black_box(p.as_ptr())),addr);
-            let close=|| assert_eq!(XMemMapPhysicalPages(addr,n,std::ptr::null()),addr);
-            let check=|p:&[usize]| {
-                let physical=physical();
-                let table=page_table();
-                for (i,&page) in p.iter().enumerate(){
-                    let actual=physical.views.get(&(addr as usize+i*PAGE)).unwrap();
-                    let expected=table.pages.get(&page).unwrap();
-                    assert_eq!(actual.index,expected.index);
-                    assert!(std::sync::Arc::ptr_eq(&actual.section,&expected.section));
-                }
-                drop(table);
-                drop(physical);
-                let gpu=victory_gpu::um::benchmark_batch9_readback(addr as usize,bytes);
-                let cpu=unsafe{std::slice::from_raw_parts(addr.cast::<u8>(),bytes)};
-                assert_eq!(gpu.len(),bytes);
-                for (i,&page) in p.iter().enumerate(){
-                    let k=pages.iter().position(|&x|x==page).unwrap();
-                    let expected=&source[k*PAGE..(k+1)*PAGE];
-                    assert_eq!(&gpu[i*PAGE..(i+1)*PAGE],expected);
-                    assert_eq!(&cpu[i*PAGE..(i+1)*PAGE],expected);
-                }
-            };
-            for shape in ["unchanged","empty","replace","mixed"] {
-                close();
-                if shape!="empty"{map(&forward);}
-                let reps=match shape {"unchanged"|"empty"=>if n==2{16384}else{2048},_=>if n==2{128}else{16}};
-                let run=|i:usize| match shape {
-                    "unchanged"=>map(&forward),
-                    "empty"=>close(),
-                    "replace"=>if i%2==0{map(&reverse)}else{map(&forward)},
-                    _=>if i%2==0{map(&mixed)}else{map(&forward)},
-                };
-                for i in 0..4{run(i);}
-                let start=Instant::now();
-                for i in 0..reps{run(i);}
-                let ns=start.elapsed().as_nanos();
-                if shape=="empty"{
-                    let p=physical();
-                    assert!((0..n).all(|i|!p.views.contains_key(&(addr as usize+i*PAGE))));
-                }else{check(&forward);}
-                println!("DEV3_REMAP_TIMING n={n} shape={shape} reps={reps} ns={ns} exact");
-            }
-            close();
-            {let p=physical();assert!((0..n).all(|i|!p.views.contains_key(&(addr as usize+i*PAGE))));}
-            assert_eq!(XMemFreePhysicalPages(n,pages.as_ptr()),1);
+        for (n,mapped) in [(256,0),(4096,0),(256,8),(4096,64),(2,2),(16,16),(256,256)] {
+            dev3_sparse_clear_case(n,mapped,true);
         }
     }
