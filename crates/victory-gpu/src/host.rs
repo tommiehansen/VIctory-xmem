@@ -4993,6 +4993,13 @@ impl Host {
     /// now; the submission's lists follow it on the queue). `None` if there
     /// is nothing to do.
     fn card_before(&self) -> Option<CardPlan> {
+        self.card_before_with(send::take)
+    }
+
+    fn card_before_with(
+        &self,
+        take: impl FnOnce(&Host, &[(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)]) -> Option<send::Own>,
+    ) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let dirty = crate::shadow::card_dirty();
         gathering.end();
@@ -5001,7 +5008,7 @@ impl Host {
         }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
-        let own = send::take(self, &dirty);
+        let own = take(self, &dirty);
         taking.end();
         let kept = CARD_LISTS.lock().unwrap_or_else(|e| e.into_inner()).pop();
         let Some(sync) = kept.or_else(|| self.make_prelude()) else {
@@ -5052,6 +5059,23 @@ impl Host {
             fail(format_args!(
                 "host copies in the card's memory could not be brought up to date ({e})"
             ));
+        }
+        // Allocation failure leaves the copy reading mutable CPU staging.
+        // Complete that copy before the caller can prepare another generation.
+        if own.is_none() {
+            let completed = unsafe {
+                (|| -> windows::core::Result<bool> {
+                    let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                    self.queue.Signal(&fence, 1)?;
+                    fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())?;
+                    Ok(fence_completion_proven(
+                        fence.GetCompletedValue(), 1, self.device.GetDeviceRemovedReason().is_ok(),
+                    ))
+                })()
+            };
+            if !matches!(completed, Ok(true)) {
+                fail(format_args!("card staging fallback completion unproven ({completed:?})"));
+            }
         }
         Some(CardPlan {
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),

@@ -739,6 +739,22 @@ mod tests {
     #[test]
     #[ignore = "requires isolated native D3D12; actual CardPlan capture and retirement"]
     fn production_card_plan_delayed_generations_exact() {
+        card_plan_generations(false, false);
+    }
+
+    #[test]
+    #[ignore = "requires isolated native D3D12; raw immutable fallback"]
+    fn production_card_plan_raw_fallback_exact() {
+        card_plan_generations(true, false);
+    }
+
+    #[test]
+    #[ignore = "requires isolated native D3D12; allocation failure fallback"]
+    fn production_card_plan_allocation_failure_exact() {
+        card_plan_generations(false, true);
+    }
+
+    fn card_plan_generations(raw: bool, allocation_failure: bool) {
         use windows::core::Interface;
         use std::time::{Duration, Instant};
 
@@ -765,20 +781,41 @@ mod tests {
         unsafe { host.queue.Wait(&gate, 1).unwrap(); }
         shadow.placed_copy(at, &first);
         shadow.resend(0, n);
-        let one = host.card_before().unwrap_or_else(|| std::process::abort());
+        let release = allocation_failure.then(|| {
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                unsafe { if gate.Signal(1).is_err() { std::process::abort(); } }
+            })
+        });
+        let capture = || {
+            if allocation_failure {
+                host.card_before_with(|_, _| None)
+            } else if raw {
+                host.card_before_with(|host, dirty| super::super::send::take_with(host, dirty, false))
+            } else {
+                host.card_before()
+            }.unwrap_or_else(|| std::process::abort())
+        };
+        let one = capture();
+        let fallback_waited = !allocation_failure || unsafe { gate.GetCompletedValue() } == 1;
+        if let Some(release) = release { release.join().unwrap(); }
         unsafe { host.queue.ExecuteCommandLists(&[Some(native[0].clone())]); }
         shadow.placed_copy(at, &second);
         shadow.resend(4096, 8192);
         shadow.resend(32768, 32772);
-        let two = host.card_before().unwrap_or_else(|| std::process::abort());
+        let two = capture();
         unsafe {
             host.queue.ExecuteCommandLists(&[Some(native[1].clone())]);
             if host.queue.Signal(&done, 1).is_err() { std::process::abort(); }
         }
         std::thread::sleep(Duration::from_millis(20));
-        let pending = unsafe { done.GetCompletedValue() } == 0;
+        let pending = allocation_failure || unsafe { done.GetCompletedValue() } == 0;
         let owned = one.sends.is_some() && two.sends.is_some();
-        unsafe { if gate.Signal(1).is_err() { std::process::abort(); } }
+        let ownership = if allocation_failure { one.sends.is_none() && two.sends.is_none() } else { owned };
+        if !allocation_failure {
+            unsafe { if gate.Signal(1).is_err() { std::process::abort(); } }
+        }
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let completed = unsafe { done.GetCompletedValue() };
@@ -799,9 +836,13 @@ mod tests {
             let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), 2 * n);
             let exact = bytes[..n] == first[..] && bytes[n..] == second[..];
             back.Unmap(0, None);
-            assert!(pending && owned && exact, "actual CardPlan must own both exact generations");
+            assert!(pending && ownership && fallback_waited && exact, "CardPlan must preserve both exact generations");
         }
         for list in &lists { list.reset(); }
-        println!("SGM_CORE_CARDPLAN_EXACT generations=2 bytes={} sparse_ranges=2 owned=1 delayed=1", 2 * n);
+        if raw || allocation_failure {
+            println!("SGM_CORE_CARDPLAN_FALLBACK_EXACT generations=2 bytes={} raw={raw} allocation_failure={allocation_failure} owned={owned} waited={fallback_waited}", 2 * n);
+        } else {
+            println!("SGM_CORE_CARDPLAN_EXACT generations=2 bytes={} sparse_ranges=2 owned=1 delayed=1", 2 * n);
+        }
     }
 }
