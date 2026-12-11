@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = '57ed620f8f9eae903729d7dc8ad066c6ce89bb6d'
+$base = 'df8f0c4f08f7480e5e428d7adff36727ea30c6ad'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-firstlane-raster-oracle'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -10,7 +10,7 @@ git -C $root config core.autocrlf false
 git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git $base
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
-$fixture = 'a709a540270ac325a1a19e87a791f7bc1f8a481a'
+$fixture = '943794a8b48b8ab8c851a11a00c0187d0e748e7c'
 if ((git -C $root rev-parse 'HEAD:crates/victory-shader/src/emit/mod.rs').Trim() -ne $fixture) { throw 'fixture mismatch' }
 Push-Location $root
 try {
