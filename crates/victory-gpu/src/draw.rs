@@ -8811,10 +8811,27 @@ float4 ps(V v):SV_Target{return v.col;}
             (ns,calls)
         };
         run(false);run(true);
-        for pair in 0..16 {
-            let (b,c)=if pair%2==0{(run(false),run(true))}
-                else{let c=run(true);(run(false),c)};
-            println!("PR_SHADOW_IA case={name} pair={pair} baseline_ns={} candidate_ns={} base_calls={:?} candidate_calls={:?}",b.0,c.0,b.1,c.1);
+        if std::env::var_os("VICTORY_SHADOW_IA_PHYSICAL").is_some() {
+            for block in 0..12 {
+                let order = match block % 4 {
+                    0 => [0,1,1,0,2,3],
+                    1 => [1,0,0,1,3,2],
+                    2 => [2,3,0,1,1,0],
+                    _ => [3,2,1,0,0,1],
+                };
+                let mut ns = [0u128;6];
+                let mut calls = [(0usize,0usize);6];
+                for (i,arm) in order.into_iter().enumerate() {
+                    (ns[i],calls[i]) = run(arm == 1);
+                }
+                println!("SHADOW_IA_PHYSICAL_BLOCK case={name} block={block} order={order:?} ns={ns:?} calls={calls:?} exact=1");
+            }
+        } else {
+            for pair in 0..16 {
+                let (b,c)=if pair%2==0{(run(false),run(true))}
+                    else{let c=run(true);(run(false),c)};
+                println!("PR_SHADOW_IA case={name} pair={pair} baseline_ns={} candidate_ns={} base_calls={:?} candidate_calls={:?}",b.0,c.0,b.1,c.1);
+            }
         }
     }
     }
