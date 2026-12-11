@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = '278f5f1783215860efa7552a10751be6e192fa2d'
+$base = '8c4186f9cbb1d0db3e32dc07ba585fec8ec2a2fe'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-wide-cbv-current'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -11,9 +11,10 @@ git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-x
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
 $expected = @{
+	'crates/victory-shader/src/emit/bitcode.rs' = '2ffd753ff4a8876987928482021ebaccd730fbdc'
 	'crates/victory-shader/src/emit/valu_tests.rs' = '526c8699629ddddfd1a0db7d7bc990c9f52ee179'
 	'crates/victory-shader/src/emit/mod.rs' = '0ce74475205c95ae07ce703a5aa773b0c4f89b2c'
-	'crates/victory-shader/src/emit/lower.rs' = 'bbe48709080be3fc6bfa2fa7757ba1aa764f15fc'
+	'crates/victory-shader/src/emit/lower.rs' = '46a6a3cd3314006f4f6517ce8b0107bbfb354723'
 }
 foreach ($p in $expected.Keys) {
 	if ((git -C $root rev-parse "HEAD:$p").Trim() -ne $expected[$p]) { throw "fixture mismatch: $p" }
