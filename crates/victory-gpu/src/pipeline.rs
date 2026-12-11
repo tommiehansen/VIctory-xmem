@@ -1268,6 +1268,55 @@ mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
 
+    #[cfg(windows)]
+    #[test]
+    fn legacy_store_classification_census() {
+        use victory_shader::{NativeProgram, HwStage};
+        use victory_shader::native::{StageIo, ComputeIo};
+        use victory_shader::gfx10::decode;
+        let program = |words: &[u32]| NativeProgram {
+            stage: HwStage::Cs, wave64: false, vgprs: 8,
+            layout: vec![], used: vec![],
+            io: StageIo::Cs(ComputeIo { rsrc2: 2, threads: [1,1,1] }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let classify = |p: &NativeProgram| (stores(p), stores_any_uav(p), stores_by_address(p));
+        let cases: [(&str, &[u32], (bool,bool,bool)); 5] = [
+            ("read_only", &[0x7E02_0287, 0xBF81_0000], (false,false,false)),
+            ("buffer_store", &[0xE070_1000, 0x8004_0200, 0xBF81_0000], (true,true,false)),
+            ("buffer_atomic", &[0xE0C8_0000, 0x8002_0100, 0xBF81_0000], (true,true,false)),
+            ("indirect_jump", &[0xBE80_1D00, 0xBF81_0000], (true,true,false)),
+            ("truncated", &[0xE070_1000], (true,true,true)),
+        ];
+        for (name, words, expected) in cases {
+            let p = program(words);
+            let got = classify(&p);
+            if name == "indirect_jump" {
+                // report actual decoding instead of accepting an unverified opcode
+                let decoded = decode(&p.code).expect("indirect opcode decode");
+                assert!(decoded.iter().any(|i| matches!(i.name(), Some("s_setpc_b64" | "s_swappc_b64"))), "{decoded:?}");
+            }
+            assert_eq!(got, expected, "{name}");
+            println!("STORE_CENSUS case={name} flags={got:?}");
+        }
+        // actual legacy functions, not a replacement classifier; timings here
+        // are diagnostic only and never used as physical qualification
+        for n in [64usize, 256, 1024, 4096] {
+            let mut words = vec![0x7E02_0287; n];
+            words.push(0xBF81_0000);
+            let p = program(&words);
+            assert_eq!(classify(&p), (false,false,false));
+            let loops = 128;
+            for _ in 0..8 { std::hint::black_box(classify(&p)); }
+            let start = std::time::Instant::now();
+            for _ in 0..loops { std::hint::black_box(classify(std::hint::black_box(&p))); }
+            let ns = start.elapsed().as_nanos();
+            println!("STORE_CENSUS_BASELINE instructions={} loops={loops} ns={ns}", n+1);
+        }
+        println!("STORE_CENSUS_COMPLETE cases=5 sizes=4");
+    }
+
+
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)
             .shaders
