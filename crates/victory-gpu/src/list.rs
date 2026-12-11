@@ -3344,6 +3344,123 @@ mod tests {
 }
 
 
+
+#[cfg(all(test, windows))]
+fn detach_parts_linear(lists: &[This]) -> Parts {
+    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
+    // The lists taken: where its one host list is (entry, place), or none
+    // for a list of several parts.
+    let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
+            match at {
+                Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
+                _ => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| {
+                        tracing::warn!("a list named twice by a submission that waits for memory values runs once")
+                    });
+                }
+            }
+            continue;
+        }
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(host) = detach_host(list) else {
+            continue;
+        };
+        let earlier = std::mem::take(&mut list.earlier);
+        let gate = std::mem::take(&mut list.gate);
+        let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
+        let state = std::mem::replace(
+            &mut *list.state.lock().unwrap_or_else(|e| e.into_inner()),
+            spare_state(),
+        );
+        let single = earlier.is_empty() && gate.is_empty();
+        let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
+            .into_iter()
+            .map(|part| {
+                (
+                    part.waits,
+                    Detached {
+                        host: part.host,
+                        _uploads: Vec::new(),
+                        _state: None,
+                    },
+                )
+            })
+            .collect();
+        pieces.push((
+            gate,
+            Detached {
+                host,
+                _uploads: uploads,
+                _state: Some(state),
+            },
+        ));
+        let mut last = None;
+        for (waits, detached) in pieces {
+            if !waits.is_empty() {
+                parts.push((waits, Vec::new(), Vec::new()));
+            }
+            let entry = parts.len() - 1;
+            let (_, taken, order) = &mut parts[entry];
+            let place = taken.len();
+            order.push(place);
+            taken.push(detached);
+            last = Some((entry, place));
+        }
+        seen.push((this, if single { last } else { None }));
+    }
+    // (The first entry is empty if the first list begins with a wait.)
+    parts.retain(|(_, taken, _)| !taken.is_empty());
+    parts
+}
+
+#[cfg(all(test, windows))]
+fn detach_linear(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    let mut taken: Vec<(This, Detached)> = Vec::new();
+    let mut order = Vec::new();
+    for &this in lists {
+        if this.is_null() {
+            continue;
+        }
+        if let Some(i) = taken.iter().position(|(t, _)| *t == this) {
+            order.push(i);
+            continue;
+        }
+        let list = this.cast_mut().cast::<List>();
+        // SAFETY: one of our lists, closed and submitted: nothing records
+        // into it until the title resets it.
+        let (host, uploads, state) = unsafe {
+            let Some(host) = detach_host(&mut *list) else {
+                continue;
+            };
+            let uploads =
+                std::mem::take(&mut *(*list).uploads.lock().unwrap_or_else(|e| e.into_inner()));
+            let state = std::mem::replace(
+                &mut *(*list).state.lock().unwrap_or_else(|e| e.into_inner()),
+                spare_state(),
+            );
+            (host, uploads, state)
+        };
+        order.push(taken.len());
+        taken.push((
+            this,
+            Detached {
+                host,
+                _uploads: uploads,
+                _state: Some(state),
+            },
+        ));
+    }
+    (taken.into_iter().map(|(_, d)| d).collect(), order)
+}
+
 #[cfg(all(test, windows))]
 mod submission_membership_baseline_tests {
 	use super::*;
@@ -3405,6 +3522,82 @@ mod submission_membership_baseline_tests {
 					"SUBMISSION_MEMBERSHIP_BASELINE scenario={scenario} unique={count} total={} duplicates={duplicates} nulls={nulls} detach_ns={elapsed} parts_ns={cut_elapsed} exact=1",
 					submitted.len()
 				);
+			}
+		}
+		for object in objects {
+			assert_eq!(release(object), 0);
+		}
+		assert_eq!(release(allocator), 0);
+	}
+
+	#[test]
+	#[ignore = "physical interleaved real host submission baseline/candidate A/B and A/A"]
+	fn real_detach_interleaved_ab_aa() {
+		let null = std::ptr::null();
+		let mut allocator = null;
+		assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+		assert!(crate::host::host().is_some(), "real D3D12 host required");
+		let release = |object: This| crate::object::release(object);
+		let mut objects: Vec<This> = Vec::new();
+		for _ in 0..128 {
+			let mut object = null;
+			assert_eq!(object::hand_out(LIST, boxed(0, null, false), &LIST_IIDS[1], &LIST_IIDS, &mut object), S_OK);
+			assert!(host_list_held(object).is_some(), "thin recording is not valid benchmark");
+			assert_eq!(close(object), S_OK);
+			objects.push(object);
+		}
+		for count in [1usize, 2, 4, 8, 16, 32, 64, 128] {
+			for scenario in ["unique", "half_repeated", "all_repeated", "null_mixed"] {
+				let mut submitted = objects[..count].to_vec();
+				match scenario {
+					"half_repeated" => submitted.extend(objects[..count].iter().step_by(2).copied()),
+					"all_repeated" => submitted.extend_from_slice(&objects[..count]),
+					"null_mixed" => submitted.extend(std::iter::repeat_n(null, count)),
+					_ => {}
+				};
+				let expected: Vec<usize> = (0..count).chain(match scenario {
+					"half_repeated" => (0..count).step_by(2).collect::<Vec<_>>(),
+					"all_repeated" => (0..count).collect::<Vec<_>>(),
+					_ => Vec::new(),
+				}).collect();
+				for path in ["detach", "parts"] {
+					for block in 0..13 {
+						let family = if block < 10 { "ab" } else { "aa" };
+						for leg in 0..4 {
+							let candidate = family == "ab" && (leg == 1 || leg == 2);
+							let started = Instant::now();
+							let (detached, order) = match (path, candidate) {
+								("detach", true) => detach(&submitted),
+								("detach", false) => detach_linear(&submitted),
+								("parts", true) => {
+									let mut parts = detach_parts(&submitted);
+									assert_eq!(parts.len(), 1);
+									let (_, taken, order) = parts.pop().unwrap();
+									(taken, order)
+								}
+								("parts", false) => {
+									let mut parts = detach_parts_linear(&submitted);
+									assert_eq!(parts.len(), 1);
+									let (_, taken, order) = parts.pop().unwrap();
+									(taken, order)
+								}
+								_ => unreachable!(),
+							};
+							let elapsed = started.elapsed().as_nanos();
+							assert_eq!(order, expected, "path={path}, scenario={scenario}, count={count}");
+							assert_eq!(detached.len(), count);
+							recycle(detached, &order);
+							for &object in &objects[..count] {
+								assert_eq!(reset(object, allocator, null), S_OK);
+								assert_eq!(close(object), S_OK);
+							}
+							assert!(elapsed > 0);
+							println!(
+								"SUBMISSION_REAL_PAIR path={path} scenario={scenario} count={count} block={block} family={family} leg={leg} candidate={candidate} ns={elapsed} exact=1"
+							);
+						}
+					}
+				}
 			}
 		}
 		for object in objects {
