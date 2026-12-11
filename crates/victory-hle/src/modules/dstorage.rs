@@ -2681,6 +2681,70 @@ mod tests {
         });
     }
 
+    // census only: use the real admission and status paths, without changing their order
+    #[test]
+    fn status_critical_admission_census() {
+        let mut cases = 0;
+        for oldest in [false, true] {
+            for same_lane in [false, true] {
+                for workers in 1..=6 {
+                    let mut l = lanes(100);
+                    l.oldest = oldest;
+                    l.lanes.insert(0, Lane::new(0, 64));
+                    l.lanes.insert(1, Lane::new(0, 64));
+                    let array = status_array(3).cast::<Instance<StatusArray>>();
+                    // occupy 60 bytes; next compressed request cannot fit
+                    read(&mut l, 0, ZLIB, 60);
+                    status_in(&mut l, 0, array, 0);
+                    assert_eq!(l.submit(0, false), 1);
+                    let running = l.start().unwrap();
+                    read(&mut l, 0, ZLIB, 60);
+                    status_in(&mut l, 0, array, 1);
+                    l.submit(0, false);
+                    let other = if same_lane { 0 } else { 1 };
+                    read(&mut l, other, 0, 16);
+                    status_in(&mut l, other, array, 2);
+                    l.submit(other, false);
+                    // pin the real scheduler's fair lane ordering for this control
+                    if !oldest {
+                        l.lanes.get_mut(&1).unwrap().clock = l.lanes[&0].clock + 1;
+                    }
+                    assert_eq!(l.staged, 60);
+                    assert_eq!(result(array.cast(), 0), E_PENDING);
+                    let mut refused = 0;
+                    for _ in 1..workers {
+                        assert!(l.start().is_none());
+                        refused += 1;
+                    }
+                    assert_eq!(l.refused, refused);
+                    assert!(l.lanes[&other].reads.iter().any(|(_, r)|
+                        staging_bytes(&r.request) == 0));
+                    assert_eq!(result(array.cast(), 2), E_PENDING);
+                    l.finish(&running, Ok(()));
+                    assert_eq!(result(array.cast(), 0), S_OK);
+                    let blocked = l.start().unwrap();
+                    assert_eq!(blocked.lane, 0);
+                    assert_eq!(blocked.staging, 60);
+                    let raw = l.start().unwrap();
+                    assert_eq!(raw.lane, other);
+                    assert_eq!(raw.staging, 0);
+                    l.finish(&raw, Ok(()));
+                    assert_eq!(result(array.cast(), 1), E_PENDING);
+                    assert_eq!(result(array.cast(), 2), if same_lane { E_PENDING } else { S_OK });
+                    l.finish(&blocked, Err(INVALID_DATA));
+                    assert_eq!(result(array.cast(), 1), INVALID_DATA);
+                    assert_eq!(result(array.cast(), 2), S_OK);
+                    assert_eq!(l.staged, 0);
+                    assert!(l.start().is_none());
+                    cases += 1;
+                    println!("DSTORAGE_ADMISSION_CENSUS oldest={oldest} same_lane={same_lane} workers={workers} refused={refused}");
+                }
+            }
+        }
+        assert_eq!(cases, 24);
+        println!("DSTORAGE_ADMISSION_COMPLETE cases={cases}");
+    }
+
     #[test]
     fn staging_bounds_compressed_bytes_in_flight() {
         let mut l = lanes(100);
