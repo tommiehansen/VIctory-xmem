@@ -2245,3 +2245,89 @@ fn raster_wave64_mask_count_and_scc_exact() {
     }
     println!("DR1038_MASK_PASS dispatches=44 lane_pairs=2816");
 }
+
+
+/// Depth extrema of a sparse EXEC mask, including an empty half and an empty wave.
+#[test]
+#[ignore = "requires actual wave32 and wave64 hardware dispatch"]
+fn raster_wave64_masked_depth_extrema_exact() {
+    let mut words = vec![
+        0x340A_0000, // v_lshlrev_b32 v5, s0, v0
+        0x4A0A_0AFF, 0x3F80_0000, // v_add_nc_u32 v5, 0x3f800000, v5
+        0xD501_0006, 0x0009_0280, // v_cndmask_b32 v6, 0, 1, s[2:3]
+        0x7D84_0C81, // v_cmp_eq_u32 vcc, 1, v6
+        0xBE90_246A, // s_and_saveexec_b64 s[16:17], vcc
+    ];
+    // same reduction tree as the recognized Wave64 float-min fixture in wave.rs
+    for (op, ident, dst) in [(0x0fu32, 0x7F80_0000, 14u32), (0x10, 0xFF80_0000, 15)] {
+        let vop = |w: u32| (w & 0x01FF_FFFF) | op << 25;
+        words.extend([
+            0xBE86_03FF, ident, // s_mov_b32 s6, identity
+            0xBE8C_3880, // s_orn1_saveexec_b64 s[12:13], 0
+            0xD501_0001, 0x0032_0A06, // v_cndmask_b32 v1, s6, v5, s[12:13]
+            vop(0x1E02_02E9), 0xDE54_C101,
+            vop(0x1E02_02E9), 0x9360_1201,
+            vop(0x1E02_02E9), 0x0009_2401,
+            vop(0x1E02_02FA), 0xFF09_4001,
+            0xD778_0002, 0x0201_0101,
+            vop(0x1E02_0302),
+            0xD760_0007, 0x0201_4101,
+            vop(0x1E02_0207),
+            0x7E00_0501 | dst << 17, // v_readfirstlane_b32 s14/s15, v1
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        ]);
+    }
+    words.extend([
+        0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+        0x7E04_020E, // v_mov_b32 v2, s14
+        0x7E06_020F, // v_mov_b32 v3, s15
+        0x3402_0083, // v_lshlrev_b32 v1, 3, v0
+        0x38 << 26 | 0x1D << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 2 << 8 | 1, // buffer_store_dwordx2 v[2:3], v1, s[8:11], 0 offen
+    ]);
+    let native = native(&words);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let insts: Vec<_> = p.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+    for name in ["v_min_f32", "v_max_f32"] {
+        assert_eq!(insts.iter().filter(|i| i.name() == name).count(), 6, "{name}");
+    }
+    let masks = [
+        (0u32, 0u32), (1, 0), (0, 1), (0x8000_0000, 0),
+        (0, 0x8000_0000), (u32::MAX, 0), (0, u32::MAX),
+        (u32::MAX, u32::MAX), (0xAAAA_AAAA, 0x5555_5555),
+        (0x8000_0001, 3), (0x80, 0x4000_0000),
+    ];
+    for host_wave in [32, 64] {
+        let (wave, shader) = lowered_sized(&native, &p, &HashSet::new(), host_wave, false)
+            .expect("exact depth reduction lowering");
+        assert_eq!(wave, Some(host_wave), "host wave size");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+        }
+        for shift in [0u32, 12, 17] {
+            for (lo, hi) in masks.into_iter().chain(masks.into_iter().rev()) {
+                let mask = u64::from(lo) | u64::from(hi) << 32;
+                // All depth values are positive finite floats, so their unsigned bits have
+                // the same ordering as their float values. Empty masks retain the identities.
+                let mut min = f32::INFINITY.to_bits();
+                let mut max = f32::NEG_INFINITY.to_bits();
+                for lane in 0..64u32 {
+                    if mask & (1u64 << lane) != 0 {
+                        let bits = 0x3F80_0000 + (lane << shift);
+                        min = min.min(bits);
+                        max = if max == f32::NEG_INFINITY.to_bits() { bits } else { max.max(bits) };
+                    }
+                }
+                let out = dispatched_words(&shader, &[shift, 0, lo, hi], 128)
+                    .expect("physical GPU execution required");
+                assert_eq!(out.len(), 128);
+                for (lane, pair) in out.chunks_exact(2).enumerate() {
+                    assert_eq!(pair, &[min, max],
+                        "host_wave={host_wave} shift={shift} lane={lane} mask={hi:08x}{lo:08x}");
+                }
+                println!("DR1038_DEPTH_EXACT host_wave={host_wave} shift={shift} lo={lo:08x} hi={hi:08x} min={min:08x} max={max:08x} lanes=64");
+            }
+        }
+    }
+    println!("DR1038_DEPTH_PASS dispatches=132 lane_pairs=8448");
+}
