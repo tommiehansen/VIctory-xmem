@@ -5927,6 +5927,14 @@ impl Drop for PlacedMaker {
     }
 }
 
+#[cfg(all(windows, test))]
+std::thread_local! {
+    static PLACED_TEST_AFTER_MISS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static PLACED_TEST_BEFORE_CREATE: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -5954,6 +5962,10 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     }
     // A maker publishes both target registration and the placed entry before
     // another maker at this address proceeds. A hit never takes this turn.
+    #[cfg(test)]
+    if let Some(hook) = PLACED_TEST_AFTER_MISS.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
     let maker = PlacedMaker::acquire(address);
     {
         let map = crate::texture::action_memory::read_timed(shard, 0);
@@ -5963,6 +5975,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     }
     let mut out = std::ptr::null();
     let backing = Backing::Viewed(address as *mut u8);
+    #[cfg(test)]
+    PLACED_TEST_BEFORE_CREATE.with(|n| n.set(n.get() + 1));
     let made = hand_out_at(d, backing, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
     if made != S_OK {
         return None;
@@ -8882,5 +8896,103 @@ float4 lit() : SV_Target { return 1.0; }
         // Explicit override always wins.
         assert_eq!(room_percent_for_mode(Some(80), budget_20g, true), 80);
         assert_eq!(room_cap_percent_for_mode(Some(88), budget_20g, true), 88);
+    }
+}
+
+#[cfg(all(windows, test))]
+mod placed_single_flight_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    #[test]
+    #[ignore = "isolated placed target registration regression"]
+    fn duplicate_miss_preserves_target_registration() {
+        // A private viewed UAV texture; creating the Resource does not create its GPU copy.
+        let memory = unsafe {
+            VirtualAlloc(std::ptr::null(), 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert!(!memory.is_null());
+        let address = memory as u64;
+        let key = [3u32, 0, 0, 0, 16, 0, 16, (1 << 16) | 1, 28, 1, 0, 0, 4, 0];
+        let mut equivalent = key;
+        equivalent[1] = 0x12345678;
+        equivalent[13] = 0x87654321;
+        let spawn = |desc: [u32; 14]| {
+            let (miss_tx, miss_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                PLACED_TEST_AFTER_MISS.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        miss_tx.send(()).unwrap();
+                        go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }));
+                });
+                let placed = texture_at(address, &desc).expect("placed resource");
+                (placed, PLACED_TEST_BEFORE_CREATE.with(|n| n.get()))
+            });
+            (thread, miss_rx, go_tx)
+        };
+        let (first_worker, first_miss, first_go) = spawn(key);
+        let (second_worker, second_miss, second_go) = spawn(equivalent);
+        // Both actual production lookups have missed the same normalized key.
+        first_miss.recv_timeout(Duration::from_secs(10)).unwrap();
+        second_miss.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(placed_shard(address).read().unwrap().get(&(address, key)).is_none());
+        first_go.send(()).unwrap();
+        let (first, created) = first_worker.join().unwrap();
+        assert_eq!(created, 1);
+        let pointer = first.this() as usize;
+        assert_eq!(TARGETS_AT.lock().unwrap().get(&address).copied(), Some(pointer));
+        // The second call already missed but must recheck after admission.
+        second_go.send(()).unwrap();
+        let (second, created) = second_worker.join().unwrap();
+        assert_eq!(created, 0);
+        assert_eq!(second.this() as usize, pointer);
+        assert_eq!(placed_shard(address).read().unwrap().get(&(address, key)).copied(),
+            Some(pointer));
+        assert_eq!(TARGETS_AT.lock().unwrap().get(&address).copied(), Some(pointer),
+            "the winning live texture must retain its target registration");
+        println!("PLACED_SINGLE_FLIGHT normalized_equal=1 same_live_pointer=1 target_before=1 target_after=1 creates=1");
+        drop(first);
+        drop(second);
+        let removed = placed_shard(address).write().unwrap().remove(&(address, key)).unwrap();
+        assert_eq!(removed, pointer);
+        PLACED_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        drop(Placed(removed));
+        assert_ne!(unsafe { VirtualFree(memory, 0, MEM_RELEASE) }, 0);
+    }
+    #[test]
+    fn unrelated_address_and_unwind_release() {
+        let address = u64::MAX - 0x10000;
+        let other = address - 0x10000;
+        let guard = PlacedMaker::acquire(address);
+        let (tx, rx) = mpsc::channel();
+        let other_worker = std::thread::spawn(move || {
+            let _guard = PlacedMaker::acquire(other);
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(Duration::from_secs(5)).expect("unrelated address blocked");
+        other_worker.join().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _guard = PlacedMaker::acquire(address);
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(30)).is_err());
+        let panic = std::panic::catch_unwind(move || {
+            let _guard = guard;
+            panic!("test reservation unwind");
+        });
+        assert!(panic.is_err());
+        rx.recv_timeout(Duration::from_secs(5)).expect("reservation lost on unwind");
+        waiter.join().unwrap();
+        let map = PLACED_MAKING.lock().unwrap();
+        assert!(!map.contains_key(&address));
+        assert!(!map.contains_key(&other));
+        println!("PLACED_ADMISSION unrelated=1 unwind=1");
     }
 }
