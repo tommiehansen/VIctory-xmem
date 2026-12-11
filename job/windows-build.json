@@ -1,18 +1,18 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "20ec1dd5824a653572d76e67a3f4a3dc360061a7",
-  "test_family": "sgm-index-demand-raster-prewarm-v2",
+  "candidate": "4bc9f8a488c52ce2ee896ecd87b575e5e785460d",
+  "test_family": "sgm-index-demand-critical-path-v3",
   "fixture_blobs": {
     "crates/victory-gpu/src/draw.rs": "44a89e517feb89ee9bc5843b843853c84ffbca9b",
     "crates/victory-gpu/src/pipeline.rs": "12f1a2534fae7ef063a6385e7a6725689f588e5c",
     "crates/victory-gpu/src/pipeline/make.rs": "82a6d3c993ff960213be1146852aeef612891216",
-    "crates/victory-gpu/src/um.rs": "fd1ef5bd481813d2ee41efc99c444ba4396baed5",
+    "crates/victory-gpu/src/um.rs": "4972d777f0a3e7d2cfbce0bae80a86abb3a19e28",
     "crates/victory-gpu/src/um/lazy.rs": "4a78c8580c852d16f553d1c574c3f070af937987"
   },
   "inputs": {
-    "job/windows.ps1": "e06b9d960dcfb0dcc27f38f51addf587ad76e370"
+    "job/windows.ps1": "b9c96b14c11cd14cb6a303df19ffc16ad77e72d6"
   },
   "diagnostic_only": true,
-  "scope": "Compile exact corrected prewarm raster fixture and verify interval unit gate. Native placement cold/warm timing requires physical AMD; no WARP raster qualification."
+  "scope": "Compile exact opt-in no-forced-placement-wait fixture; interval unit correctness. Physical raster qualification via Bazzite."
 }
