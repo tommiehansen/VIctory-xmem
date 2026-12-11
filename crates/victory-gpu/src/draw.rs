@@ -8491,7 +8491,7 @@ void main(){output.Store(at*4,input.Load(0));}
         (root,pso)
     };
     let (output,out)=host.shared_buffer(4096).expect("GPU readback");
-    for case in ["warm","mixed","mutation","epoch","null","rebind"] {
+    for case in ["warm","mixed","mutation","epoch","null","rebind","deferred_copy"] {
         let run=|candidate:bool, batched_null:bool|{
             assert!(!batched_null || case=="null");
             ROOT_TABLE_BASELINE.set(!candidate);
@@ -8505,6 +8505,16 @@ void main(){output.Store(at*4,input.Load(0));}
                 list.list.SetComputeRootSignature(&root);
                 list.list.SetPipelineState(&pso);
                 list.list.SetComputeRootUnorderedAccessView(1,output.GetGPUVirtualAddress());
+            }
+            if case=="deferred_copy" {
+                // Use the real deferred-copy invalidation, not a synthetic epoch bump.
+                unsafe { (addresses[0] as *mut u32).write(words[0]); }
+                state.set_view(true,0,addresses[0]);
+                assert!(state.root_srv_table(&list,Some(addresses[0]),0,true,false));
+                assert_eq!(ROOT_TABLE_HITS.get(),0);
+                let before=list.epoch();
+                list.defer_copy(addresses[0] as *mut u8,addresses[1] as *const u8,4);
+                assert_ne!(list.epoch(),before);
             }
             let mut ns=0u128;
             // Time one continuous preparation batch, separate from dispatch.
@@ -8540,11 +8550,11 @@ void main(){output.Store(at*4,input.Load(0));}
                     list.list.SetComputeRoot32BitConstant(2,i as u32,0);
                     list.list.Dispatch(1,1,1);
                 }
-                expected.push(if case=="null"{0}else{words[side]});
+                expected.push(if case=="null"{0}else if case=="deferred_copy"{words[1]}else{words[side]});
             }
             let hits=ROOT_TABLE_HITS.get();
             let wanted=if candidate&&!cfg!(feature="diagnostics"){
-                match case{"warm"|"null"=>1,"mixed"|"epoch"|"rebind"=>16,_=>256}
+                match case{"warm"|"null"|"deferred_copy"=>1,"mixed"|"epoch"|"rebind"=>16,_=>256}
             }else{256};
             let hits=if batched_null {
                 let expected_hits=if candidate&&!cfg!(feature="diagnostics"){16383}else{0};
@@ -8559,10 +8569,18 @@ void main(){output.Store(at*4,input.Load(0));}
             assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u32>(),256)},expected.as_slice(),"{case}");
             assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
             state.tables_done();
+            if case=="deferred_copy" {
+                assert_eq!(unsafe{(addresses[0] as *const u32).read()},words[1]);
+                unsafe{(addresses[0] as *mut u32).write(words[0]);}
+            }
             (ns,hits)
         };
         let baseline=run(false,false);
         let candidate=run(true,false);
+        if case=="deferred_copy" {
+            println!("ROOT_TABLE_DEFERRED_COPY_EXACT baseline_hits={} candidate_hits={}",baseline.1,candidate.1);
+            continue;
+        }
         println!("ROOT_TABLE_CURRENT_EXACT kind=table case={case} baseline_hits={} candidate_hits={}",baseline.1,candidate.1);
         if case=="null" {
             let batched_baseline=run(false,true);
