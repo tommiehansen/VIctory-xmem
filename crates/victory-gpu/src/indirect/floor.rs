@@ -2776,3 +2776,231 @@ fn dxil_listing() {
         }
     }
 }
+
+
+#[test]
+#[ignore = "physical nonempty mesh recording screen; exact render readback"]
+fn mesh_interface_recording_ab_aa() {
+    use std::time::Instant;
+    let card = Card::new().expect("hardware adapter and pinned DXC required");
+    assert_ne!(card.mesh_tier, 0, "mesh support required");
+    println!("MESH_INTERFACE_ADAPTER {}", card.name);
+    let ps = card
+        .dxc
+        .compile(&format!("#define EMPTY 0\n{MESH}"), "ps", "ps_6_0")
+        .expect("pixel shader");
+    let pipeline = |empty: bool, head: &str| {
+        let source = format!("{head}#define EMPTY {}\n{MESH}", u32::from(empty));
+        let ms = card
+            .dxc
+            .compile(&source, "ms", "ms_6_5")
+            .expect("mesh shader");
+        // SAFETY: plain object creation; the stream points at live code and
+        // a root signature that outlives the call.
+        unsafe {
+            let root: ID3D12RootSignature = card.device.CreateRootSignature(0, &ms).unwrap();
+            let mut blend = D3D12_BLEND_DESC::default();
+            blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
+            let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+            formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let mut stream = MeshStream {
+                root: Sub {
+                    kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
+                    value: root.as_raw(),
+                },
+                ms: Sub {
+                    kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
+                    value: bytecode(&ms),
+                },
+                ps: Sub {
+                    kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,
+                    value: bytecode(&ps),
+                },
+                blend: Sub {
+                    kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,
+                    value: blend,
+                },
+                raster: Sub {
+                    kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,
+                    value: D3D12_RASTERIZER_DESC {
+                        FillMode: D3D12_FILL_MODE_SOLID,
+                        CullMode: D3D12_CULL_MODE_NONE,
+                        DepthClipEnable: true.into(),
+                        ..Default::default()
+                    },
+                },
+                depth: Sub {
+                    kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,
+                    value: D3D12_DEPTH_STENCIL_DESC::default(),
+                },
+                targets: Sub {
+                    kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,
+                    value: D3D12_RT_FORMAT_ARRAY {
+                        RTFormats: formats,
+                        NumRenderTargets: 1,
+                    },
+                },
+                mask: Sub {
+                    kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,
+                    value: u32::MAX,
+                },
+                samples: Sub {
+                    kind: D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,
+                    value: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                },
+            };
+            let device2: ID3D12Device2 = card.device.cast().unwrap();
+            let pso: ID3D12PipelineState = device2
+                .CreatePipelineState(&D3D12_PIPELINE_STATE_STREAM_DESC {
+                    SizeInBytes: size_of::<MeshStream>(),
+                    pPipelineStateSubobjectStream: (&raw mut stream).cast(),
+                })
+                .unwrap();
+            (root, pso)
+        }
+    };
+
+    let (root, pso) = pipeline(false, "");
+    let (target, _rtvs, rtv) = unsafe {
+        let mut target: Option<ID3D12Resource> = None;
+        card.device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: u64::from(SIDE),
+                    Height: SIDE,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut target,
+            )
+            .unwrap();
+        let rtvs: ID3D12DescriptorHeap = card
+            .device
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                NumDescriptors: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        let rtv = rtvs.GetCPUDescriptorHandleForHeapStart();
+        let target = target.unwrap();
+        card.device.CreateRenderTargetView(&target, None, rtv);
+
+        (target, rtvs, rtv)
+    };
+    let bytes = (SIDE * SIDE * 4) as usize;
+    let back = buffer(&card.device, bytes as u64, D3D12_HEAP_TYPE_READBACK, false);
+    let list = &card.lists[0];
+    let base: ID3D12GraphicsCommandList = list.cast().unwrap();
+    // Exactly one retained typed interface, including across allocator/list resets.
+    let cached: ID3D12GraphicsCommandList6 = base.cast().unwrap();
+    let mut reference: Option<Vec<u8>> = None;
+    let mut trial = |candidate: bool, count: u32| -> u64 {
+        // SAFETY: this test is exclusive; previous GPU work is fenced before
+        // resetting and reading back; all referenced objects outlive execution.
+        unsafe {
+            card.allocator.Reset().unwrap();
+            base.Reset(&card.allocator, None).unwrap();
+            base.SetGraphicsRootSignature(&root);
+            base.SetPipelineState(&pso);
+            base.OMSetRenderTargets(1, Some(&rtv), false, None);
+            base.ClearRenderTargetView(rtv, &[0.0; 4], None);
+            base.RSSetViewports(&[D3D12_VIEWPORT {
+                Width: SIDE as f32, Height: SIDE as f32, MaxDepth: 1.0,
+                ..Default::default()
+            }]);
+            base.RSSetScissorRects(&[RECT {
+                left: 0, top: 0, right: SIDE as i32, bottom: SIDE as i32,
+            }]);
+            let started = Instant::now();
+            if candidate {
+                for _ in 0..count {
+                    cached.DispatchMesh(1, 1, 1);
+                }
+            } else {
+                for _ in 0..count {
+                    base.cast::<ID3D12GraphicsCommandList6>().unwrap().DispatchMesh(1, 1, 1);
+                }
+            }
+            let elapsed = started.elapsed().as_nanos().max(1) as u64;
+            base.ResourceBarrier(&[crate::host::transition(
+                &target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&target),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&back),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: SIDE, Height: SIDE, Depth: 1, RowPitch: SIDE * 4,
+                        },
+                    },
+                },
+            };
+            base.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            base.ResourceBarrier(&[crate::host::transition(
+                &target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            base.Close().unwrap();
+            card.queue.ExecuteCommandLists(&[Some(base.cast::<ID3D12CommandList>().unwrap())]);
+            card.wait();
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let image = std::slice::from_raw_parts(mapped.cast::<u8>(), bytes).to_vec();
+            back.Unmap(0, None);
+            assert!(image.chunks_exact(4).any(|p| p == [255, 128, 64, 255]), "mesh did not draw");
+            assert!(image.chunks_exact(4).all(|p| p == [0, 0, 0, 0] || p == [255, 128, 64, 255]));
+            if let Some(expected) = &reference {
+                assert_eq!(&image, expected, "full render mismatch");
+            } else {
+                reference = Some(image);
+            }
+            elapsed
+        }
+    };
+    for count in [1u32, 64, 1024] {
+        let mut sample = |candidate| {
+            let mut timings = [0u64; 5];
+            for time in &mut timings { *time = trial(candidate, count); }
+            timings.sort_unstable();
+            timings[2]
+        };
+        sample(false);
+        sample(true);
+        for block in 0..13 {
+            let aa = block >= 10;
+            let order = if block % 2 == 0 { [false, true, true, false] }
+                else { [true, false, false, true] };
+            for (leg, arm) in order.into_iter().enumerate() {
+                let ns = sample(arm && !aa);
+                println!("MESH_INTERFACE_PAIR count={count} block={block} family={} leg={leg} candidate={arm} ns={ns} exact=1 bytes={}",
+                    if aa { "aa" } else { "ab" }, bytes * 5);
+            }
+        }
+    }
+}
