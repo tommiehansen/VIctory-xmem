@@ -1,0 +1,14 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
+  "candidate": "7190503c86d76bcd37113ed589dc25e2b85e1cdf",
+  "test_family": "sgm-wc-static-placement-census-v1",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/um.rs": "b91c79f1bf7679046d0e45134f4b1795173483e3"
+  },
+  "inputs": {
+    "job/windows.ps1": "2a470bc7e629105de707f43c17776feb6c57e624"
+  },
+  "diagnostic_only": true,
+  "scope": "Compile and export only; static UM physical placement requires actual patched RADV and cannot be tested on WARP."
+}
