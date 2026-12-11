@@ -3313,6 +3313,91 @@ mod tests {
         assert_eq!(host.lock().unwrap().mouse_active_log.last(), Some(&true));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn fishing_physical_rotation_preserves_gameinput_readings() {
+        use windows_sys::Win32::UI::Input::XboxController::XINPUT_GAMEPAD;
+
+        without_host_mouse(|| {
+            for one_pad in [false, true] {
+                let (hub, fake_host) = fake_with(one_pad);
+                let device = if one_pad { FALLBACK } else { 0 };
+                let mut previous = None;
+                let mut samples = 0;
+                for direction in [1.0_f64, -1.0] {
+                    for step in 0..64 {
+                        let angle = direction * (step as f64) * std::f64::consts::TAU / 64.0;
+                        let rx = (angle.cos() * 30000.0).round() as i16;
+                        let ry = (angle.sin() * 30000.0).round() as i16;
+                        let physical = XINPUT_GAMEPAD {
+                            wButtons: 0,
+                            bLeftTrigger: 0,
+                            bRightTrigger: 0,
+                            sThumbLX: 0,
+                            sThumbLY: 0,
+                            sThumbRX: rx,
+                            sThumbRY: ry,
+                        };
+                        fake_host.lock().unwrap().pads[0] = Some(host::convert(&physical));
+                        let before = now();
+                        hub.poll();
+                        let after = now();
+                        let current_reading = current(hub, GAMEPAD_KIND, device).unwrap();
+                        let actual = pad(current_reading);
+                        assert_eq!(actual.right_x, f32::from(rx) / 32767.0);
+                        assert_eq!(actual.right_y, f32::from(ry) / 32767.0);
+                        let (time, sequence) = stamp(current_reading);
+                        assert!((before..=after).contains(&time));
+                        if let Some(prior) = previous {
+                            let (prior_time, prior_sequence) = stamp(prior);
+                            assert!(time >= prior_time);
+                            assert_eq!(sequence, prior_sequence + 1);
+                            let next = walk(hub, 0x28, prior).unwrap();
+                            assert_eq!(next, current_reading);
+                            release(next);
+                            let back = walk(hub, 0x30, current_reading).unwrap();
+                            assert_eq!(back, prior);
+                            release(back);
+                            release(prior);
+                        }
+                        hub.poll();
+                        let repeated = current(hub, GAMEPAD_KIND, device).unwrap();
+                        assert_eq!(stamp(repeated), (time, sequence));
+                        release(repeated);
+                        previous = Some(current_reading);
+                        samples += 1;
+                    }
+                }
+                release(previous.unwrap());
+                assert_eq!(samples, 128);
+                println!("FISHING_ROTATION_EXACT one_pad={one_pad} samples={samples}");
+            }
+        });
+    }
+
+    #[test]
+    fn fishing_competing_axes_document_one_pad_merge() {
+        without_host_mouse(|| {
+            for one_pad in [false, true] {
+                let (hub, fake_host) = fake_with(one_pad);
+                let physical = PadState { right_x: 0.25, right_y: -0.75, ..Default::default() };
+                {
+                    let mut source = fake_host.lock().unwrap();
+                    source.pads[0] = Some(physical);
+                    source.mouse = PadState { right_x: -0.95, right_y: 0.25, ..Default::default() };
+                }
+                hub.poll();
+                let device = if one_pad { FALLBACK } else { 0 };
+                let reading = current(hub, GAMEPAD_KIND, device).unwrap();
+                let actual = pad(reading);
+                assert_eq!(actual.right_x, if one_pad { -0.95 } else { 0.25 });
+                assert_eq!(actual.right_y, -0.75);
+                release(reading);
+                println!("FISHING_COMPETING_AXES one_pad={one_pad} x={} y={}", actual.right_x, actual.right_y);
+            }
+        });
+    }
+
     #[test]
     fn one_pad_is_on_by_default_and_disabled_only_by_zero() {
         use std::ffi::OsStr;

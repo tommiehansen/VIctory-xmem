@@ -1,0 +1,33 @@
+name: Synthetic analog input diagnostic
+on:
+  push:
+    branches: [ci-windows/dev3-1046-analog-001]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  analog:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-msvc
+      - name: Run exact synthetic GameInput diagnostics
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc --version
+          git rev-parse HEAD
+          cargo test --locked -p victory-hle --lib fishing_ -- --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath analog-results.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $raw = Get-Content -Raw analog-results.txt
+          if ($raw -notmatch '2 passed; 0 failed' -or $raw -notmatch 'FISHING_ROTATION_EXACT one_pad=false samples=128' -or $raw -notmatch 'FISHING_ROTATION_EXACT one_pad=true samples=128') { throw 'Missing required diagnostic results' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: analog-diagnostic
+          path: analog-results.txt
