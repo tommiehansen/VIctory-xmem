@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = '1104a9517cf559784bce868fea9a20fb094871dd'
+$base = 'd646c50d32d171a117177aa456c9991e37bd7bf8'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-wave64-mask-oracle'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -10,7 +10,7 @@ git -C $root config core.autocrlf false
 git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git $base
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
-$fixture = '7533122592e717b6ee715cab92ac0a0ae16e14c9'
+$fixture = 'def1c759085202214229f2120cdc749efc1fea67'
 if ((git -C $root rev-parse 'HEAD:crates/victory-shader/src/emit/wave64_tests.rs').Trim() -ne $fixture) { throw 'fixture mismatch' }
 Push-Location $root
 try {
@@ -26,8 +26,8 @@ try {
 	if ($exes.Count -ne 1 -or -not (Test-Path $exes[0])) { throw 'test binary mismatch' }
 	$exe = Join-Path $out 'victory-shader.exe'
 	Copy-Item $exes[0] $exe
-	& $exe 'emit::wave64_tests::raster_wave64_masked_depth_extrema_exact' --exact --list | Set-Content -Encoding ascii (Join-Path $out 'test-list.txt')
-	if ($LASTEXITCODE -ne 0 -or (Get-Content (Join-Path $out 'test-list.txt') -Raw) -notmatch 'emit::wave64_tests::raster_wave64_masked_depth_extrema_exact: test') { throw 'missing test' }
+	& $exe 'emit::wave64_tests::raster_wave64_depth_threshold_branch_exact' --exact --list | Set-Content -Encoding ascii (Join-Path $out 'test-list.txt')
+	if ($LASTEXITCODE -ne 0 -or (Get-Content (Join-Path $out 'test-list.txt') -Raw) -notmatch 'emit::wave64_tests::raster_wave64_depth_threshold_branch_exact: test') { throw 'missing test' }
 } finally { Pop-Location }
-@("source=$base","fixture=$fixture","family=raster-wave64-depth-oracle-v1") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
+@("source=$base","fixture=$fixture","family=raster-wave64-threshold-oracle-v1") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
 (Get-FileHash (Join-Path $out 'victory-shader.exe') -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding ascii (Join-Path $out 'binary-sha256.txt')
