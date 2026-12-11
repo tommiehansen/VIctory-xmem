@@ -1,7 +1,7 @@
 name: Immutable send source reuse
 on:
   push:
-    branches: [dev2/immutable-send-source-reuse-v1]
+    branches: [dev2/immutable-send-source-reuse-v2]
 permissions:
   contents: read
   actions: read

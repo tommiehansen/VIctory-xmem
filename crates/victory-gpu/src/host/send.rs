@@ -270,7 +270,7 @@ fn reuse_mode() -> ReuseMode {
     })
 }
 
-static REUSED: AtomicU64 = AtomicU64::new(0);
+static REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn memory(host: &Host, size: u64, readable: bool) -> Option<Memory> {
     COUNTS[LARGEST].fetch_max(size, Ordering::Relaxed);
