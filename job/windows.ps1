@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = 'd0af38de5399d9e5d9d0de7cf667398d86f1d9ab'
-$root = Join-Path $env:RUNNER_TEMP 'dev7-submission-membership'
+$source_sha = '6b18adc312196bd6bfe2f4971f4268a06f367715'
+$root = Join-Path $env:RUNNER_TEMP 'dev24-move-copy'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -11,7 +11,7 @@ git -C $root config core.autocrlf false
 git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git $source_sha
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source mismatch' }
-if ((git -C $root hash-object 'crates/victory-gpu/src/list.rs').Trim() -ne '16c8e34e10ac25d0d2e7f988d26fd675c18ee881') { throw 'real submission fixture blob mismatch' }
+if ((git -C $root hash-object 'crates/victory-gpu/src/host.rs').Trim() -ne 'f853a70245833b1bb0db9031400679e6d956fc99') { throw 'real submission fixture blob mismatch' }
 Push-Location $root
 try {
   & rustc +stable -Vv | Set-Content -Encoding ascii (Join-Path $payload 'rustc.txt')
@@ -26,13 +26,13 @@ try {
   if ($exes.Count -ne 1 -or -not (Test-Path $exes[0])) { throw 'expected single test exe' }
   $binary = Join-Path $payload 'victory-gpu.exe'
   Copy-Item $exes[0] $binary
-  $test = 'list::submission_membership_baseline_tests::real_detach_membership_profile'
-  $log = Join-Path $payload 'submission-membership-real.log'
+  $test = 'host::move_copy_real_baseline_tests::state_lock_and_transition_profile'
+  $log = Join-Path $payload 'move-copy-real.log'
   & $binary --exact $test --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
   if ($LASTEXITCODE -ne 0) { throw 'real membership profiling failed' }
   $result = Get-Content $log -Raw
   if ($result -notmatch 'test result: ok\. 1 passed; 0 failed') { throw 'real membership test absent' }
-  $rows = [regex]::Matches($result, 'SUBMISSION_MEMBERSHIP_BASELINE scenario=(?:unique|half_repeated|all_repeated|null_mixed) unique=(?:1|2|4|8|16|32|64|128) total=\d+ duplicates=\d+ nulls=\d+ detach_ns=\d+ parts_ns=\d+ exact=1')
-  if ($rows.Count -ne 32) { throw ('expected 32 real membership rows, got ' + $rows.Count) }
+  $rows = [regex]::Matches($result, 'MOVE_COPY_REAL_BASELINE scenario=(?:same|round_robin|write_interleave) count=(?:1|4|16|64|128) rep=[0-2] calls=8192 ns_per_call=\d+ exact=1')
+  if ($rows.Count -ne 45) { throw ('expected 45 real state rows, got ' + $rows.Count) }
 } finally { Pop-Location }
-@('source=d0af38de5399d9e5d9d0de7cf667398d86f1d9ab','production=6d35379e9622b490ffcd1ff6b77da212c4554aa5','base=6d35379e9622b490ffcd1ff6b77da212c4554aa5','family=submission-membership-baseline-v1','adapter=Windows-WARP-real-device') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=6b18adc312196bd6bfe2f4971f4268a06f367715','production=6d35379e9622b490ffcd1ff6b77da212c4554aa5','base=6d35379e9622b490ffcd1ff6b77da212c4554aa5','family=move-copy-real-baseline-v1','adapter=Windows-WARP-real-device') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
