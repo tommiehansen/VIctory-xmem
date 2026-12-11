@@ -661,4 +661,78 @@ mod tests {
                 before.0, after.0, after.1, after.2 - before.2, after.3 - before.3);
         }
     }
+    #[test]
+    #[ignore = "requires isolated native D3D12; concurrent pooled captures"]
+    fn pooled_snapshot_concurrent_budget_exact() {
+        use super::super::send::{give_back, test_ordinary_upload, test_upload_pool_counts};
+        use std::{sync::Barrier, time::Instant};
+
+        const WORKERS: usize = 8;
+        const SIZE: usize = 8 << 20;
+        assert_eq!((WORKERS * SIZE) as u64, LIMIT);
+        let host = super::super::host().expect("requires D3D12");
+        assert_eq!(LIVE.load(Ordering::Acquire), 0);
+        let list = host.new_list().unwrap();
+        let back = host.read_back_buffer(LIMIT).unwrap();
+        for round in 0..3 {
+            let before = test_upload_pool_counts();
+            let start = Barrier::new(WORKERS);
+            let captured = std::thread::scope(|scope| {
+                let mut jobs = Vec::new();
+                for index in 0..WORKERS {
+                    let start = &start;
+                    jobs.push(scope.spawn(move || {
+                        start.wait();
+                        let pattern = (round * 31 + index * 19 + 1) as u8;
+                        let data = vec![pattern; SIZE];
+                        let ordinary = test_ordinary_upload(host, 96 << 10).unwrap();
+                        let began = Instant::now();
+                        let snap = Snapshot::capture_pooled(host, &data).expect("within concurrent budget");
+                        let elapsed = began.elapsed().as_nanos();
+                        give_back(ordinary);
+                        (snap, elapsed)
+                    }));
+                }
+                jobs.into_iter().map(|job| job.join().unwrap()).collect::<Vec<_>>()
+            });
+            assert_eq!(captured.len(), WORKERS);
+            assert_eq!(LIVE.load(Ordering::Acquire), LIMIT);
+            assert!(Snapshot::capture_pooled(host, &[1]).is_none());
+            let mut capture_ns = 0u128;
+            for (index, (snap, elapsed)) in captured.into_iter().enumerate() {
+                capture_ns += elapsed;
+                unsafe {
+                    assert!(snap.record_copy(&list, &back, (index * SIZE) as u64, 0, SIZE));
+                }
+            }
+            assert_eq!(LIVE.load(Ordering::Acquire), LIMIT);
+            let prior = super::super::fence_sent();
+            list.close();
+            host.execute(&[&list]);
+            let sent = super::super::fence_sent();
+            assert!(sent > prior && fence_completion_proven(
+                super::super::fence_completed(), sent,
+                unsafe { host.device.GetDeviceRemovedReason() }.is_ok()));
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut ptr)).unwrap();
+                assert!(!ptr.is_null());
+                let read = std::slice::from_raw_parts(ptr.cast::<u8>(), LIMIT as usize);
+                for (index, bytes) in read.chunks_exact(SIZE).enumerate() {
+                    let pattern = (round * 31 + index * 19 + 1) as u8;
+                    assert!(bytes.iter().all(|&b| b == pattern));
+                }
+                back.Unmap(0, None);
+            }
+            assert_eq!(LIVE.load(Ordering::Acquire), LIMIT);
+            let began = Instant::now();
+            list.reset();
+            let retire_ns = began.elapsed().as_nanos();
+            assert_eq!(LIVE.load(Ordering::Acquire), 0);
+            let after = test_upload_pool_counts();
+            assert!(after.1 <= 768 << 20 && after.1 <= after.0);
+            eprintln!("SGM_POOL_CONCURRENT round={round} workers={WORKERS} active_peak={LIMIT} exact_bytes={LIMIT} alive_after={} spare_after={} new_allocations={} trim_delta={} capture_sum_ns={capture_ns} retire_ns={retire_ns} exact=1",
+                after.0, after.1, after.2 - before.2, after.3 - before.3);
+        }
+    }
 }
