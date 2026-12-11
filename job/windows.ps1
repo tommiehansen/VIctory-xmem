@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = 'bd0952766ec55e9e2e9888b3d7c4e1ea7e8c0d5a'
+$source_sha = 'ee20af2b9b75ebc1b6d1bf807f56aea4254b7830'
 $root = Join-Path $env:RUNNER_TEMP 'zero-mip-phase'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
@@ -12,7 +12,7 @@ git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-x
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source mismatch' }
 $check = @{
-  'crates/victory-gpu/src/texture.rs' = '10c105be2b07bec590f63867b21cd2b93d1579c8'
+  'crates/victory-gpu/src/texture.rs' = 'b62942759d63c2397c8a92c23beca85876a72f10'
   'crates/victory-formats/src/texture.rs' = '91ca53ca4988edb89ef88b84f193c6388479be44'
 }
 foreach ($item in $check.GetEnumerator()) {
@@ -38,8 +38,8 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'full refresh phase exact failed' }
   $result = Get-Content $log -Raw
   if ($result -notmatch 'test result: ok\. 1 passed; 0 failed') { throw 'full refresh test absent' }
-  $rows = [regex]::Matches($result, 'ZERO_MIP_PHASE_PAIR case=\w+ blank=(?:true|false) block=(?:[0-9]|10|11) family=(?:ab|aa) leg=[0-3] candidate=(?:true|false) ns=\d+ copies=1 detiles=1 exact=1')
-  if ($rows.Count -ne 960) { throw ('expected 960 full phase exact rows, got ' + $rows.Count) }
+  $rows = [regex]::Matches($result, 'ZERO_MIP_PHASE_PAIR case=\w+ blank=(?:true|false) block=(?:[0-9]|1[0-9]|2[0-3]) family=(?:ab|aa) leg=[0-3] candidate=(?:true|false) ns=\d+ copies=16 detiles=16 rounds=16 exact=1')
+  if ($rows.Count -ne 1920) { throw ('expected 1920 full phase exact rows, got ' + $rows.Count) }
 } finally { Pop-Location }
-@('source=bd0952766ec55e9e2e9888b3d7c4e1ea7e8c0d5a','production=6c93f7b7356132716bd4e2554083fc564bfa62f9','base=8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451','family=zero-mip-full-refresh-phase-v1','adapter=Windows-CPU-software-only') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=ee20af2b9b75ebc1b6d1bf807f56aea4254b7830','production=6c93f7b7356132716bd4e2554083fc564bfa62f9','base=8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451','family=zero-mip-full-refresh-phase-v2','adapter=Windows-CPU-software-only') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
 
