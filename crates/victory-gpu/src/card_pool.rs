@@ -439,14 +439,14 @@ mod room_profile_tests {
 			for _ in 0..blocks {
 				pool.blocks.push(Block { heap: make_heap(), used: 0 });
 			}
-			for (scenario, mask) in [
+			for (scenario, used_bits) in [
 				("empty", 0u64),
 				("fragmented", 0xaaaa_aaaa_aaaa_aaaau64),
 				("dense_one", u64::MAX ^ (1u64 << 63)),
 				("full", u64::MAX),
 			] {
 				for (i, block) in pool.blocks.iter_mut().enumerate() {
-					block.used = mask.rotate_left(((i * 3) & 63) as u32);
+					block.used = used_bits.rotate_left(((i * 3) & 63) as u32);
 				}
 				for slots in 1..=4u32 {
 					let mut expected = None;
