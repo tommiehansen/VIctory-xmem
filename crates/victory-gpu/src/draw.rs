@@ -8511,7 +8511,7 @@ void main(){output.Store(at*4,input.Load(0));}
             if batched_null {
                 state.set_view(true,0,0);
                 let began=std::time::Instant::now();
-                for _ in 0..256 {
+                for _ in 0..16384 {
                     assert!(state.root_srv_table(&list,None,0,true,false));
                 }
                 ns=began.elapsed().as_nanos();
@@ -8546,7 +8546,15 @@ void main(){output.Store(at*4,input.Load(0));}
             let wanted=if candidate&&!cfg!(feature="diagnostics"){
                 match case{"warm"|"null"=>1,"mixed"|"epoch"|"rebind"=>16,_=>256}
             }else{256};
-            assert_eq!(hits,256-wanted,"{case}: actual preparation hits");
+            let hits=if batched_null {
+                let expected_hits=if candidate&&!cfg!(feature="diagnostics"){16383}else{0};
+                assert_eq!(hits,expected_hits,"{case}: all long-batch preparation hits");
+                // Report the equivalent 256-call hit count only after checking the full batch.
+                if expected_hits==0 {0}else{255}
+            }else{
+                assert_eq!(hits,256-wanted,"{case}: actual preparation hits");
+                hits
+            };
             list.close();host.execute(&[&list]);
             assert_eq!(unsafe{std::slice::from_raw_parts(out.cast::<u32>(),256)},expected.as_slice(),"{case}");
             assert!(unsafe{host.device.GetDeviceRemovedReason()}.is_ok());
@@ -8565,7 +8573,7 @@ void main(){output.Store(at*4,input.Load(0));}
         }
         if std::env::var("VICTORY_ROOT_TABLE_PHYSICAL").as_deref()==Ok("1") {
             if case=="null" {
-                println!("ROOT_TABLE_CURRENT_TIMING kind=table case=null mode=batched_preparation calls=256 independent_interleaved_readbacks=1");
+                println!("ROOT_TABLE_CURRENT_TIMING kind=table case=null mode=batched_preparation calls=16384 independent_interleaved_readbacks=1");
             }
             for block in 0..12 {
                 let order=match block%4 {
@@ -8662,7 +8670,7 @@ void main(){
             if batched_null {
                 state.set_view(true,0,0);
                 let began=std::time::Instant::now();
-                for _ in 0..256 {
+                for _ in 0..16384 {
                     assert!(state.root_uav(&list,None,0,true,true));
                 }
                 ns=began.elapsed().as_nanos();
@@ -8704,7 +8712,15 @@ void main(){
             let wanted=if candidate&&!cfg!(feature="diagnostics"){
                 match case{"warm"|"null"=>1,"mixed"|"epoch"|"rebind"=>16,"write_upgrade"=>2,_=>256}
             }else{256};
-            assert_eq!(hits,256-wanted,"{case}: actual preparation hits");
+            let hits=if batched_null {
+                let expected_hits=if candidate&&!cfg!(feature="diagnostics"){16383}else{0};
+                assert_eq!(hits,expected_hits,"{case}: all long-batch preparation hits");
+                // Report the equivalent 256-call hit count only after checking the full batch.
+                if expected_hits==0 {0}else{255}
+            }else{
+                assert_eq!(hits,256-wanted,"{case}: actual preparation hits");
+                hits
+            };
             // The second pass reads the actual UAV writes, not a value
             // forwarded from a Store in the same shader invocation.
             unsafe {
@@ -8749,7 +8765,7 @@ void main(){
         }
         if std::env::var("VICTORY_ROOT_TABLE_PHYSICAL").as_deref()==Ok("1") {
             if case=="null" {
-                println!("ROOT_TABLE_CURRENT_TIMING kind=uav case=null mode=batched_preparation calls=256 independent_interleaved_readbacks=1");
+                println!("ROOT_TABLE_CURRENT_TIMING kind=uav case=null mode=batched_preparation calls=16384 independent_interleaved_readbacks=1");
             }
             for block in 0..12 {
                 let order=match block%4 {
