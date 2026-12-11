@@ -314,6 +314,19 @@ pub fn uniform_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_UNIFORM_GUEST_LOADS").is_some_and(|v| v == "1"))
 }
 
+/// Batch wide scalar CBV rows only when the low address bits are proven.
+pub fn wide_scalar_cbv_rows() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_WIDE_SCALAR_CBV_ROWS.get() { return on; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_WIDE_SCALAR_CBV_ROWS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_WIDE_SCALAR_CBV_ROWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Group consecutive guest loads only where their page and guard are proven.
 pub fn cluster_guest_loads() -> bool {
     #[cfg(test)]

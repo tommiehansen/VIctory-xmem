@@ -220,6 +220,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::uniform_guest_loads() {
             bytes.extend_from_slice(b"uniform guest scalar load handles");
         }
+        if victory_shader::emit::wide_scalar_cbv_rows() {
+            bytes.extend_from_slice(b"wide scalar CBV rows guarded v1\0");
+        }
         if victory_shader::emit::cluster_guest_loads() {
             bytes.extend_from_slice(b"bounded guest global load clusters v2");
         }
