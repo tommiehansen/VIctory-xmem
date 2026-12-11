@@ -1,0 +1,34 @@
+name: SGM root observation native checks
+on:
+  push:
+    branches: [ci/sgm-root-observation-9d31a93-20261211]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9d31a934445db4ed236f8e945d2fc09e0f06e533
+      - name: Verify source revision
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne '9d31a934445db4ed236f8e945d2fc09e0f06e533') { throw 'source mismatch' }
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-msvc
+      - name: Default path remains unchanged
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --lib root_observation_keeps_legacy_bind_entrypoints -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Native root observation tests
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --features diagnostics --lib rootsize::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Diagnostics integration compile
+        run: cargo check --locked -p victory --features diagnostics
