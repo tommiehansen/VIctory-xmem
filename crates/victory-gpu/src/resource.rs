@@ -5875,6 +5875,58 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
         .map(|held| (held.first, held.hash))
 }
 
+/// Only cold makers at the same address take turns. TARGETS_AT is keyed
+/// by address, even when the placed map distinguishes descriptions.
+#[cfg(windows)]
+type PlacedFlight = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+#[cfg(windows)]
+static PLACED_MAKING: std::sync::Mutex<std::collections::BTreeMap<u64, PlacedFlight>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(windows)]
+struct PlacedMaker {
+    address: u64,
+    flight: PlacedFlight,
+}
+
+#[cfg(windows)]
+impl PlacedMaker {
+    fn acquire(address: u64) -> Self {
+        use std::collections::btree_map::Entry;
+        loop {
+            let flight = {
+                let mut making = PLACED_MAKING.lock().unwrap_or_else(|e| e.into_inner());
+                match making.entry(address) {
+                    Entry::Vacant(entry) => {
+                        let flight = std::sync::Arc::new((
+                            std::sync::Mutex::new(false),
+                            std::sync::Condvar::new(),
+                        ));
+                        entry.insert(flight.clone());
+                        return Self { address, flight };
+                    }
+                    Entry::Occupied(entry) => entry.get().clone(),
+                }
+            };
+            // No map, resource or shard lock is held while waiting.
+            let done = flight.0.lock().unwrap_or_else(|e| e.into_inner());
+            let _done = flight.1.wait_while(done, |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PlacedMaker {
+    fn drop(&mut self) {
+        PLACED_MAKING.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.address);
+        let mut done = self.flight.0.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        self.flight.1.notify_all();
+    }
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -5900,6 +5952,15 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
     if d.dimension == BUFFER || address == 0 {
         return None;
     }
+    // A maker publishes both target registration and the placed entry before
+    // another maker at this address proceeds. A hit never takes this turn.
+    let maker = PlacedMaker::acquire(address);
+    {
+        let map = crate::texture::action_memory::read_timed(shard, 0);
+        if let Some(&r) = map.get(&(address, *desc)) {
+            return Some(Placed::retain(r as This));
+        }
+    }
     let mut out = std::ptr::null();
     let backing = Backing::Viewed(address as *mut u8);
     let made = hand_out_at(d, backing, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
@@ -5910,20 +5971,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let (placed, duplicate, length) = {
+    let (placed, length) = {
         let mut map = crate::texture::action_memory::write_timed(shard, 0);
-        if let Some(&existing) = map.get(&(address, *desc)) {
-            (Placed::retain(existing as This), true, 0)
-        } else {
-            map.insert((address, *desc), out as usize);
-            let total = PLACED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            (Placed::retain(out), false, total)
-        }
+        // Only texture_at inserts; the collector can only remove entries.
+        map.insert((address, *desc), out as usize);
+        let total = PLACED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        (Placed::retain(out), total)
     };
-    if duplicate {
-        object::release_boxed::<Resource>(out);
-        return Some(placed);
-    }
+    drop(maker);
     crate::texture::placed_in_host_written(address, desc);
     placed_inside_target(address, out);
     trim_placed_later(length);
