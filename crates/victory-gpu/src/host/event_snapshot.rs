@@ -27,8 +27,22 @@ impl Drop for Charge {
     }
 }
 
+enum Backing {
+    Fresh(ID3D12Resource),
+    Pooled(super::send::SnapshotMemory),
+}
+
+impl Backing {
+    fn resource(&self) -> &ID3D12Resource {
+        match self {
+            Self::Fresh(buffer) => buffer,
+            Self::Pooled(memory) => memory.resource(),
+        }
+    }
+}
+
 struct Storage {
-    buffer: ID3D12Resource,
+    backing: Backing,
     len: usize,
     _charge: Charge,
 }
@@ -55,7 +69,21 @@ impl Snapshot {
             std::sync::atomic::fence(Ordering::SeqCst);
             buffer.Unmap(0, None);
         }
-        Some(Self(Arc::new(Storage { buffer, len: bytes.len(), _charge: charge })))
+        Some(Self(Arc::new(Storage {
+            backing: Backing::Fresh(buffer), len: bytes.len(), _charge: charge,
+        })))
+    }
+
+    // Diagnostic candidate: reuse the existing send pool with exact capacity
+    // accounting. No runtime admission or change to the fresh baseline.
+    pub(super) fn capture_pooled(host: &Host, bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() || bytes.len() as u64 > LIMIT { return None; }
+        let size = bytes.len().max(GRANULE as usize).checked_next_power_of_two()?;
+        let charge = Charge::reserve(size)?;
+        let memory = super::send::capture_snapshot(host, bytes, size as u64)?;
+        Some(Self(Arc::new(Storage {
+            backing: Backing::Pooled(memory), len: bytes.len(), _charge: charge,
+        })))
     }
 
     /// The caller orders this recording before its consumer and provides a
@@ -72,7 +100,7 @@ impl Snapshot {
             return false;
         }
         list.hold(Box::new((self.0.clone(), dest.clone())));
-        unsafe { list.list.CopyBufferRegion(dest, dst, &self.0.buffer, from as u64, len as u64); }
+        unsafe { list.list.CopyBufferRegion(dest, dst, self.0.backing.resource(), from as u64, len as u64); }
         true
     }
 }
@@ -398,4 +426,76 @@ mod tests {
         assert_eq!(LIVE.load(Ordering::Acquire), before);
     }
 
+    #[test]
+    #[ignore = "requires isolated native D3D12; exact fresh/pooled replay"]
+    fn pooled_snapshot_replay_exact() {
+        use std::time::Instant;
+
+        const EVENTS: usize = 8;
+        let host = super::super::host().expect("requires D3D12");
+        let before = LIVE.load(Ordering::Acquire);
+        let full = std::env::var("SGM_SNAPSHOT_BENCH").as_deref() == Ok("1");
+        let frames = if full { 6 } else { 1 };
+        for size in [4096usize, 65536, 1048576] {
+            let list = host.new_list().unwrap();
+            let back = host.read_back_buffer((size * EVENTS) as u64).unwrap();
+            let mut input = vec![0u8; size];
+            let mut expected = vec![0u8; size * EVENTS];
+            let mut replay = |pooled: bool, block: &str, position: usize, frame: usize| {
+                for (i, b) in expected.iter_mut().enumerate() {
+                    *b = (i ^ (i >> 7) ^ (i / size * 31) ^ (frame * 13)) as u8;
+                }
+                let mut capture_ns = 0u128;
+                let start = Instant::now();
+                for event in 0..EVENTS {
+                    let offset = event * size;
+                    input.copy_from_slice(&expected[offset..offset + size]);
+                    let began = Instant::now();
+                    let snap = if pooled { Snapshot::capture_pooled(host, &input) }
+                        else { Snapshot::capture(host, &input) }.expect("capture");
+                    capture_ns += began.elapsed().as_nanos();
+                    input.fill(0x5a);
+                    unsafe { assert!(snap.record_copy(&list, &back, offset as u64, 0, size)); }
+                }
+                let capacity = size.max(GRANULE as usize).next_power_of_two();
+                let charged = if pooled { capacity } else { size.next_multiple_of(GRANULE as usize) };
+                assert_eq!(LIVE.load(Ordering::Acquire), before + (charged * EVENTS) as u64);
+                let prior = super::super::fence_sent();
+                list.close();
+                host.execute(&[&list]);
+                let total_ns = start.elapsed().as_nanos();
+                let sent = super::super::fence_sent();
+                assert!(sent > prior && fence_completion_proven(
+                    super::super::fence_completed(), sent,
+                    unsafe { host.device.GetDeviceRemovedReason() }.is_ok()));
+                unsafe {
+                    let mut ptr = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut ptr)).unwrap();
+                    assert!(!ptr.is_null());
+                    let exact = std::slice::from_raw_parts(ptr.cast::<u8>(), expected.len()) == expected;
+                    back.Unmap(0, None);
+                    assert!(exact);
+                }
+                let retire = Instant::now();
+                list.reset();
+                let retire_ns = retire.elapsed().as_nanos();
+                assert_eq!(LIVE.load(Ordering::Acquire), before);
+                eprintln!("SGM_SNAPSHOT_REPLAY size={size} block={block} pos={position} frame={frame} pooled={} events={EVENTS} capture_ns={capture_ns} total_ns={total_ns} retire_ns={retire_ns} exact=1", pooled as u8);
+            };
+            for mode in [false, true] {
+                for frame in 0..2 { replay(mode, "warmup", mode as usize, frame); }
+            }
+            for (block, modes) in [
+                ("ABBA", [false, true, true, false]),
+                ("BAAB", [true, false, false, true]),
+                ("AAAA", [false, false, false, false]),
+                ("BBBB", [true, true, true, true]),
+            ] {
+                for (pos, mode) in modes.into_iter().enumerate() {
+                    for frame in 0..frames { replay(mode, block, pos, frame); }
+                }
+            }
+        }
+        assert_eq!(LIVE.load(Ordering::Acquire), before);
+    }
 }

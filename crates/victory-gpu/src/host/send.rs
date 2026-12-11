@@ -195,6 +195,14 @@ impl<T> Kept<T> {
         Some(taken)
     }
 
+    // Snapshots account for the entire allocation, not just its used bytes.
+    fn take_exact(&mut self, size: u64) -> Option<(T, u64)> {
+        let at = self.things.iter().position(|(_, s)| *s == size)?;
+        let taken = self.things.swap_remove(at);
+        self.fewer(size);
+        Some(taken)
+    }
+
     /// Keeps `thing` (`size` bytes). What comes back is what goes for the
     /// kept bytes being over `most`, the largest first.
     fn give(&mut self, thing: T, size: u64, most: u64) -> Vec<(T, u64)> {
@@ -247,11 +255,11 @@ fn note_spare(spare: &Kept<Memory>) {
     COUNTS[SPARE_BYTES].store(spare.bytes(), Ordering::Relaxed);
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
+fn memory(host: &Host, size: u64, exact: bool) -> Option<Memory> {
     COUNTS[LARGEST].fetch_max(size, Ordering::Relaxed);
     let spare = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = spare.take(size);
+        let taken = if exact { spare.take_exact(size) } else { spare.take(size) };
         note_spare(&spare);
         taken
     };
@@ -311,6 +319,46 @@ pub(super) fn give_back(memory: Memory) {
     }
 }
 
+/// Exclusive pooled backing. The snapshot owner controls its retirement.
+#[cfg(feature = "diagnostics")]
+pub(super) struct SnapshotMemory(Option<Memory>);
+
+#[cfg(feature = "diagnostics")]
+impl SnapshotMemory {
+    pub(super) fn resource(&self) -> &ID3D12Resource {
+        &self.0.as_ref().unwrap().buffer
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for SnapshotMemory {
+    fn drop(&mut self) {
+        if let Some(memory) = self.0.take() {
+            give_back(memory);
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn capture_snapshot(host: &Host, bytes: &[u8], size: u64) -> Option<SnapshotMemory> {
+    if bytes.is_empty() || size < bytes.len() as u64 || size != made_size(size) {
+        return None;
+    }
+    let memory = memory(host, size, true)?;
+    if memory.size != size || memory.data == 0 {
+        return None;
+    }
+    // Exclusive mapped allocation; publish immutable bytes before GPU use.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), memory.data as *mut u8, bytes.len());
+        #[cfg(target_arch = "x86_64")]
+        std::arch::x86_64::_mm_sfence();
+        #[cfg(not(target_arch = "x86_64"))]
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+    Some(SnapshotMemory(Some(memory)))
+}
+
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
 /// microseconds of taking them out of the CPU sides.
 pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] =
@@ -364,7 +412,7 @@ pub(super) fn take(
     if at == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let memory = memory(host, at, false)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
