@@ -124,14 +124,24 @@ mod tests {
     #[test]
     #[ignore = "requires native D3D12; use explicit WARP or physical AMD GPU"]
     fn immutable_snapshots_survive_recording_and_completion() {
+        immutable_snapshots_survive_recording_and_completion_with(Snapshot::capture);
+    }
+
+    #[test]
+    #[ignore = "requires isolated native D3D12; pooled snapshot lifetime"]
+    fn pooled_immutable_snapshots_survive_recording_and_completion() {
+        immutable_snapshots_survive_recording_and_completion_with(Snapshot::capture_pooled);
+    }
+
+    fn immutable_snapshots_survive_recording_and_completion_with(capture: fn(&Host, &[u8]) -> Option<Snapshot>) {
         let host = super::super::host().expect("requires D3D12");
         let list = host.new_list().expect("native command list");
         let n = 64usize << 10;
         let mut bytes: Vec<u8> = (0..n).map(|i| (i ^ (i >> 8)) as u8).collect();
         let original = bytes.clone();
-        let first = Snapshot::capture(host, &bytes).unwrap();
+        let first = capture(host, &bytes).unwrap();
         for b in &mut bytes { *b = !*b; }
-        let second = Snapshot::capture(host, &bytes).unwrap();
+        let second = capture(host, &bytes).unwrap();
         let expected_second = bytes.clone();
         bytes.fill(0);
         let back = host.read_back_buffer((2 * n) as u64).unwrap();
@@ -183,12 +193,22 @@ mod tests {
     #[test]
     #[ignore = "requires native D3D12; isolated exact test"]
     fn discarded_snapshot_recordings_release_ownership() {
+        discarded_snapshot_recordings_release_ownership_with(Snapshot::capture);
+    }
+
+    #[test]
+    #[ignore = "requires isolated native D3D12; pooled snapshot lifetime"]
+    fn pooled_discarded_snapshot_recordings_release_ownership() {
+        discarded_snapshot_recordings_release_ownership_with(Snapshot::capture_pooled);
+    }
+
+    fn discarded_snapshot_recordings_release_ownership_with(capture: fn(&Host, &[u8]) -> Option<Snapshot>) {
         let host = super::super::host().expect("requires D3D12");
         let list = host.new_list().unwrap();
         let data = vec![0x5a; 4096];
         let back = host.read_back_buffer(data.len() as u64).unwrap();
         let before = LIVE.load(Ordering::Acquire);
-        let snap = Snapshot::capture(host, &data).unwrap();
+        let snap = capture(host, &data).unwrap();
         let weak = Arc::downgrade(&snap.0);
         unsafe { assert!(snap.record_copy(&list, &back, 0, 0, data.len())); }
         drop(snap);
@@ -197,7 +217,7 @@ mod tests {
         list.reset(); // never submitted
         assert!(weak.upgrade().is_none());
         assert_eq!(LIVE.load(Ordering::Acquire), before);
-        let snap = Snapshot::capture(host, &data).unwrap();
+        let snap = capture(host, &data).unwrap();
         let weak = Arc::downgrade(&snap.0);
         unsafe { assert!(snap.record_copy(&list, &back, 0, 0, data.len())); }
         drop(snap);
@@ -210,6 +230,16 @@ mod tests {
     #[test]
     #[ignore = "requires native D3D12; isolated queue with delayed completion"]
     fn snapshot_retained_until_delayed_queue_and_replay_complete() {
+        snapshot_retained_until_delayed_queue_and_replay_complete_with(Snapshot::capture);
+    }
+
+    #[test]
+    #[ignore = "requires isolated native D3D12; pooled snapshot lifetime"]
+    fn pooled_snapshot_retained_until_delayed_queue_and_replay_complete() {
+        snapshot_retained_until_delayed_queue_and_replay_complete_with(Snapshot::capture_pooled);
+    }
+
+    fn snapshot_retained_until_delayed_queue_and_replay_complete_with(capture: fn(&Host, &[u8]) -> Option<Snapshot>) {
         use windows::core::Interface;
         use std::time::{Duration, Instant};
 
@@ -219,7 +249,7 @@ mod tests {
         let mut data: Vec<u8> = (0..n).map(|i| (i ^ (i >> 7)) as u8).collect();
         let expected = data.clone();
         let before = LIVE.load(Ordering::Acquire);
-        let snap = Snapshot::capture(host, &data).unwrap();
+        let snap = capture(host, &data).unwrap();
         let weak = Arc::downgrade(&snap.0);
         let back = host.read_back_buffer(n as u64).unwrap();
         unsafe { assert!(snap.record_copy(&list, &back, 0, 0, n)); }
@@ -278,6 +308,16 @@ mod tests {
     #[test]
     #[ignore = "requires isolated native D3D12 host and real relay"]
     fn snapshot_retained_until_engine_flight_finishes() {
+        snapshot_retained_until_engine_flight_finishes_with(Snapshot::capture);
+    }
+
+    #[test]
+    #[ignore = "requires isolated native D3D12; pooled snapshot lifetime"]
+    fn pooled_snapshot_retained_until_engine_flight_finishes() {
+        snapshot_retained_until_engine_flight_finishes_with(Snapshot::capture_pooled);
+    }
+
+    fn snapshot_retained_until_engine_flight_finishes_with(capture: fn(&Host, &[u8]) -> Option<Snapshot>) {
         use std::time::{Duration, Instant};
         use super::super::{fence_completed, fence_sent, submissions};
 
@@ -285,7 +325,7 @@ mod tests {
         let list = host.new_list().unwrap();
         let data: Vec<u8> = (0..65536).map(|i| (i ^ (i >> 7)) as u8).collect();
         let before = LIVE.load(Ordering::Acquire);
-        let snap = Snapshot::capture(host, &data).unwrap();
+        let snap = capture(host, &data).unwrap();
         let weak = Arc::downgrade(&snap.0);
         let back = host.read_back_buffer(data.len() as u64).unwrap();
         unsafe { assert!(snap.record_copy(&list, &back, 0, 0, data.len())); }
@@ -350,6 +390,16 @@ mod tests {
     #[test]
     #[ignore = "requires isolated native D3D12 host and automatic list recycler"]
     fn snapshot_retained_until_detached_flight_recycled() {
+        snapshot_retained_until_detached_flight_recycled_with(Snapshot::capture);
+    }
+
+    #[test]
+    #[ignore = "requires isolated native D3D12; pooled snapshot lifetime"]
+    fn pooled_snapshot_retained_until_detached_flight_recycled() {
+        snapshot_retained_until_detached_flight_recycled_with(Snapshot::capture_pooled);
+    }
+
+    fn snapshot_retained_until_detached_flight_recycled_with(capture: fn(&Host, &[u8]) -> Option<Snapshot>) {
         use std::time::{Duration, Instant};
         use super::super::{fence_completed, fence_sent, submissions, BURY_LAG};
 
@@ -357,7 +407,7 @@ mod tests {
         let list = host.new_list().unwrap();
         let data: Vec<u8> = (0..65536).map(|i| (i ^ (i >> 5)) as u8).collect();
         let before = LIVE.load(Ordering::Acquire);
-        let snap = Snapshot::capture(host, &data).unwrap();
+        let snap = capture(host, &data).unwrap();
         let weak = Arc::downgrade(&snap.0);
         let back = host.read_back_buffer(data.len() as u64).unwrap();
         unsafe { assert!(snap.record_copy(&list, &back, 0, 0, data.len())); }
@@ -496,6 +546,49 @@ mod tests {
                 }
             }
         }
+        assert_eq!(LIVE.load(Ordering::Acquire), before);
+    }
+    #[test]
+    #[ignore = "requires isolated native D3D12; pooled capacity and exact tail"]
+    fn pooled_snapshot_capacity_and_tail_exact() {
+        let host = super::super::host().expect("requires D3D12");
+        let before = LIVE.load(Ordering::Acquire);
+        assert!(Snapshot::capture_pooled(host, &[]).is_none());
+        let n = GRANULE as usize + 1;
+        let input: Vec<u8> = (0..n).map(|i| (i ^ (i >> 8)) as u8).collect();
+        let other: Vec<u8> = input.iter().map(|b| !b).collect();
+        let first = Snapshot::capture_pooled(host, &input).unwrap();
+        let second = Snapshot::capture_pooled(host, &other).unwrap();
+        assert_eq!(LIVE.load(Ordering::Acquire), before + 4 * GRANULE);
+        assert_eq!(unsafe { first.0.backing.resource().GetDesc().Width }, 2 * GRANULE);
+        assert_eq!(unsafe { second.0.backing.resource().GetDesc().Width }, 2 * GRANULE);
+        let list = host.new_list().unwrap();
+        let back = host.read_back_buffer((2 * n) as u64).unwrap();
+        unsafe {
+            assert!(!first.record_copy(&list, &back, 0, n, 1));
+            assert!(first.record_copy(&list, &back, 0, 0, n));
+            assert!(second.record_copy(&list, &back, n as u64, 0, n));
+        }
+        drop(first);
+        drop(second);
+        assert_eq!(LIVE.load(Ordering::Acquire), before + 4 * GRANULE);
+        let prior = super::super::fence_sent();
+        list.close();
+        host.execute(&[&list]);
+        let sent = super::super::fence_sent();
+        assert!(sent > prior && fence_completion_proven(
+            super::super::fence_completed(), sent,
+            unsafe { host.device.GetDeviceRemovedReason() }.is_ok()));
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut ptr)).unwrap();
+            assert!(!ptr.is_null());
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), 2 * n);
+            assert_eq!(&bytes[..n], input.as_slice());
+            assert_eq!(&bytes[n..], other.as_slice());
+            back.Unmap(0, None);
+        }
+        list.reset();
         assert_eq!(LIVE.load(Ordering::Acquire), before);
     }
 }
