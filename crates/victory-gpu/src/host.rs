@@ -5147,6 +5147,11 @@ impl Host {
 
     /// Runs closed lists and waits for them, and with [`Flight`] for
     /// everything sent to the card before them, which is settled first.
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn geometry_timestamp_frequency(&self) -> u64 {
+        unsafe { self.queue.GetTimestampFrequency().expect("timestamp frequency") }
+    }
+
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();

@@ -8449,13 +8449,56 @@ mod geometry_ia_readback_tests {
     // vertex and index reads observable without changing residency policy.
     #[test]
     fn ordinary_geometry_shadow_and_zero_readback() {
+        geometry_readback(false, false);
+        geometry_readback(false, true);
+    }
+
+    #[test]
+    #[ignore = "physical unified-memory driver required"]
+    fn ordinary_geometry_placed_mirror_cached_readback() {
+        geometry_readback(true, false);
+    }
+
+    fn geometry_readback(unified: bool, host_visible: bool) {
+        use windows_sys::Win32::System::Memory as mem;
         let host = crate::host::host().expect("D3D12 host required");
         let page = 64 << 10;
+        let mode = if unified { "unified" } else if host_visible { "host-visible" } else { "default" };
+        let pool = if unified {
+            assert_eq!(u32::from_le_bytes(host.adapter_id()[..4].try_into().unwrap()), 0x1002);
+            assert!(crate::um::active(), "actual unified memory required");
+            let bytes = 4 << 20;
+            let (id, _) = crate::um::pool(bytes as u64, false, true).expect("RAM pool");
+            let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: crate::um::SPACE.0 as *mut _,
+                HighestEndingAddress: (0xE000_0000usize - 1) as *mut _,
+                Alignment: bytes,
+            };
+            let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            let at = unsafe {
+                mem::VirtualAlloc2(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    std::ptr::null_mut(), bytes, MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE, &mut parameter, 1
+                )
+            } as usize;
+            assert_ne!(at, 0);
+            assert!(crate::um::alias(id, 0, bytes, at));
+            crate::um::span(at, bytes);
+            assert!(crate::um::covers(at as u64, page as u64));
+            assert!(!crate::um::mirrored_at(at as u64, page as u64), "first placed case needs a fresh mirror");
+            Some((id, at, bytes))
+        } else { None };
         // Kept until process exit, as in the other title-memory tests.
-        let memory = unsafe {
-            VirtualAlloc(std::ptr::null(), page, MEM_COMMIT | MEM_RESERVE | 0x20_0000, PAGE_READWRITE)
-        } as usize;
+        let memory = pool.map_or_else(|| unsafe {
+            VirtualAlloc(std::ptr::null(), page, MEM_COMMIT | MEM_RESERVE | 0x20_0000, PAGE_READWRITE) as usize
+        }, |(_, at, _)| at);
         assert_ne!(memory, 0);
+        if !unified {
+            assert!(!crate::um::covers(memory as u64, page as u64));
+        }
         let hole = unsafe {
             VirtualAlloc(std::ptr::null(), page, MEM_RESERVE, PAGE_NOACCESS)
         } as usize;
@@ -8486,7 +8529,8 @@ mod geometry_ia_readback_tests {
             Format: format, SampleDesc: samples,
             Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
         }, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        const BYTES: usize = 4096;
+        const PIXEL_BYTES: usize = 4096;
+        const BYTES: usize = PIXEL_BYTES + 64;
         let back = resource(D3D12_HEAP_TYPE_READBACK, &D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: BYTES as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
@@ -8543,6 +8587,17 @@ uint lit(Out o) : SV_Target { return o.value; }
             (signature, pipeline)
         };
         let colour = host.rtv(Some(&target), None);
+        let mut query = None;
+        unsafe {
+            host.device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 8, NodeMask: 0,
+                }, &mut query
+            ).unwrap();
+        }
+        let query: ID3D12QueryHeap = query.unwrap();
+        let frequency = host.geometry_timestamp_frequency();
+        assert_ne!(frequency, 0);
         let list = host.new_list().unwrap();
         let l = &list.list;
         unsafe {
@@ -8567,7 +8622,19 @@ uint lit(Out o) : SV_Target { return o.value; }
             if case == 3 {
                 state.set_vertex_buffers(0, &[VertexView { address: hole as u64, size: 12, stride: 4 }]);
             }
-            assert!(state.prepare_geometry(&list, 1, indexed));
+            if unified && case == 2 {
+                assert_eq!(state.vertex_set, Some((state.vertex_stamp, 1)));
+                assert_eq!(state.index_set, Some(state.index_stamp));
+            }
+            let previous = (state.geometry_vertex[0].gpu, state.geometry_index.gpu);
+            let bind_start = std::time::Instant::now();
+            let bound = if host_visible {
+                crate::shadow::geometry_host_visible_only(|| state.prepare_geometry(&list, 1, indexed))
+            } else {
+                state.prepare_geometry(&list, 1, indexed)
+            };
+            let bind_ns = bind_start.elapsed().as_nanos();
+            assert!(bound);
             let vertex = state.geometry_vertex[0];
             assert_eq!(vertex.requested, if case == 3 { 12 } else { 24 });
             assert_eq!(vertex.bound, vertex.requested);
@@ -8575,8 +8642,28 @@ uint lit(Out o) : SV_Target { return o.value; }
             if case == 3 {
                 assert_eq!(vertex.backing, "zero-filled-host-visible");
             } else {
-                assert!(matches!(vertex.backing, "two-sided-device-local" | "two-sided-host-visible"));
+                let expected = if unified {
+                    if case == 0 { "placed" } else { "mirror" }
+                } else if host_visible {
+                    "two-sided-host-visible"
+                } else {
+                    "two-sided-device-local"
+                };
+                assert_eq!(vertex.backing, expected);
                 assert_eq!(vertex.address, memory as u64);
+            }
+            if unified && case == 0 {
+                assert!(state.vertex_set.is_none());
+                assert!(crate::um::mirrored_at(memory as u64, page as u64));
+            }
+            if unified && (case == 1 || case == 2) {
+                assert_eq!(state.vertex_set, Some((state.vertex_stamp, 1)));
+                assert_eq!(state.index_set, Some(state.index_stamp));
+                if case == 2 {
+                    assert_eq!((vertex.gpu, state.geometry_index.gpu), previous);
+                }
+            } else {
+                assert!(state.vertex_set.is_none());
             }
             if indexed {
                 let index = state.geometry_index;
@@ -8585,13 +8672,16 @@ uint lit(Out o) : SV_Target { return o.value; }
                 assert_eq!(index.backing, vertex.backing);
                 assert_eq!(index.gpu, vertex.gpu + 64);
             }
-            println!("IA case={case} vertex={} index={}", vertex.backing,
-                if indexed { state.geometry_index.backing } else { "none" });
+            println!("IA mode={mode} case={case} vertex={} index={} cached={} bind_ns={bind_ns}",
+                vertex.backing, if indexed { state.geometry_index.backing } else { "none" },
+                unified && case == 2);
             unsafe {
                 // Nonzero sentinel, including the zero-source draw.
                 l.ClearRenderTargetView(colour, &[255.0; 4], None);
+                l.EndQuery(&query, D3D12_QUERY_TYPE_TIMESTAMP, case as u32 * 2);
                 if indexed { l.DrawIndexedInstanced(3, 1, 0, 0, 0); }
                 else { l.DrawInstanced(3, 1, 0, 0); }
+                l.EndQuery(&query, D3D12_QUERY_TYPE_TIMESTAMP, case as u32 * 2 + 1);
                 l.ResourceBarrier(&[crate::host::transition(
                     &target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE
                 )]);
@@ -8618,6 +8708,9 @@ uint lit(Out o) : SV_Target { return o.value; }
                 )]);
             }
         }
+        unsafe {
+            l.ResolveQueryData(&query, D3D12_QUERY_TYPE_TIMESTAMP, 0, 8, &back, PIXEL_BYTES as u64);
+        }
         list.close();
         let record_ns = recording.elapsed().as_nanos();
         let submission = std::time::Instant::now();
@@ -8636,9 +8729,25 @@ uint lit(Out o) : SV_Target { return o.value; }
                     }
                 }
             }
+            let mut previous_end = 0;
+            for case in 0..4 {
+                let at = PIXEL_BYTES + case * 16;
+                let start = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                let end = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+                assert!(start != 0 && start >= previous_end && end >= start);
+                previous_end = end;
+                let ns = u128::from(end - start) * 1_000_000_000 / u128::from(frequency);
+                println!("IA_DRAW_GPU mode={mode} case={case} start={start} end={end} freq={frequency} ns={ns}");
+            }
             back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
         }
+        drop(list);
         crate::shadow::unregister(memory, memory as u64);
-        println!("IA exact_pixels=64 recording_ns={record_ns} submit_wait_ns={submit_ns}");
+        if let Some((id, at, bytes)) = pool {
+            assert!(crate::um::unalias(at, bytes));
+            crate::um::span_gone(at);
+            crate::um::pool_gone(id);
+        }
+        println!("IA mode={mode} exact_pixels=64 recording_ns={record_ns} submit_wait_ns={submit_ns}");
     }
 }

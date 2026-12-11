@@ -1980,6 +1980,23 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// while that has room. `by_address`: memory the programs that find it by
 /// address read ([`by_address`]); else a buffer's (the lists' upload memory,
 /// `crate::upload`), of which the pages written go up whole.
+#[cfg(all(test, feature = "diagnostics"))]
+thread_local! {
+    static GEOMETRY_HOST_VISIBLE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn geometry_host_visible_only<T>(f: impl FnOnce() -> T) -> T {
+    GEOMETRY_HOST_VISIBLE_ONLY.with(|flag| {
+        struct Reset<'a>(&'a std::cell::Cell<bool>, bool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _reset = Reset(flag, flag.replace(true));
+        f()
+    })
+}
+
 fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     // At most so much on the card's own memory, and while it has room; past
@@ -1989,6 +2006,8 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let room = host
         .video_memory()
         .is_none_or(|[budget, used, ..]| used + size < budget / 100 * 97);
+    #[cfg(all(test, feature = "diagnostics"))]
+    let room = room && !GEOMETRY_HOST_VISIBLE_ONLY.with(|flag| flag.get());
     let (staging, data) = host.shared_buffer(size)?;
     let on_card = if room {
         reserve_card(&CARD_RESERVED, size, most, || host.uav_buffer(size))
