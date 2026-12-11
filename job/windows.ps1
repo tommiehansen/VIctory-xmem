@@ -5,15 +5,15 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=a0b70dbaed846f1cdabe0c45672ab48b07449182
+pin=2b2201c6c5f6c536779b17ccc3eedcc0d030b239
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-snapshot-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = 55dcc897a3ed5140a23f40dcf847bdf4d9d42d0b
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = 0df7cc79f63993530e5733dffb0385ec362f5194
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = a1f030c365312d84f9b12bc7c7b8c3ab03e8aab9
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = 2d1fbe698681bdcd3b04886fe0dae2b1ee0c99e5
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/host/event_snapshot.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
@@ -37,6 +37,10 @@ for name in snapshot_completion_rejects_removed_device_sentinel discarded_snapsh
     "$out/gpu-tests.exe" --exact "host::event_snapshot::tests::$name" "${flags[@]}" --nocapture --test-threads=1 2>&1 | tee "$out/$name.log"
     grep -F '1 passed; 0 failed' "$out/$name.log"
 done
+
+grep -Fx 'host::relay_tests::flights_land_in_the_order_they_were_sent: test' "$out/tests.txt"
+"$out/gpu-tests.exe" --exact host::relay_tests::flights_land_in_the_order_they_were_sent --nocapture --test-threads=1 2>&1 | tee "$out/relay-order.log"
+grep -F '1 passed; 0 failed' "$out/relay-order.log"
 
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script

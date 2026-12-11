@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "a0b70dbaed846f1cdabe0c45672ab48b07449182",
-  "test_family": "sgm-snapshot-delayed-warp-v1",
+  "candidate": "2b2201c6c5f6c536779b17ccc3eedcc0d030b239",
+  "test_family": "sgm-fence-proof-warp-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "55dcc897a3ed5140a23f40dcf847bdf4d9d42d0b",
-    "crates/victory-gpu/src/host/event_snapshot.rs": "0df7cc79f63993530e5733dffb0385ec362f5194"
+    "crates/victory-gpu/src/host.rs": "a1f030c365312d84f9b12bc7c7b8c3ab03e8aab9",
+    "crates/victory-gpu/src/host/event_snapshot.rs": "2d1fbe698681bdcd3b04886fe0dae2b1ee0c99e5"
   },
   "inputs": {
-    "job/windows.ps1": "cef6bf5b7157fae30695759ef21e1045fb92c784"
+    "job/windows.ps1": "420b609395a4ad467ac796e908d02d8e4da524d9"
   },
   "diagnostic_only": true,
-  "scope": "Five isolated exact diagnostics; WARP native delayed lifetime and replay, discarded recordings, completion predicate, prior budget and readback. No engine scheduler or physical GPU qualification."
+  "scope": "Six isolated exact tests on synchronous fence completion fix: five snapshot diagnostics and relay ordering. Not device-loss integration or physical performance qualification."
 }
