@@ -139,4 +139,114 @@ mod tests {
         list.reset();
         assert!(first_weak.upgrade().is_none() && second_weak.upgrade().is_none());
     }
+
+    // A removed device reports u64::MAX, not successful completion.
+    fn completion_proven(completed: u64, target: u64, device_ok: bool) -> bool {
+        device_ok && completed != u64::MAX && target != 0 && completed >= target
+    }
+
+    #[test]
+    fn snapshot_completion_rejects_removed_device_sentinel() {
+        assert!(!completion_proven(0, 1, true));
+        assert!(!completion_proven(u64::MAX, 1, true));
+        assert!(!completion_proven(1, 1, false));
+        assert!(!completion_proven(1, 0, true));
+        assert!(completion_proven(1, 1, true));
+        assert!(completion_proven(2, 1, true));
+    }
+
+    #[test]
+    #[ignore = "requires native D3D12; isolated exact test"]
+    fn discarded_snapshot_recordings_release_ownership() {
+        let host = super::super::host().expect("requires D3D12");
+        let list = host.new_list().unwrap();
+        let data = vec![0x5a; 4096];
+        let back = host.read_back_buffer(data.len() as u64).unwrap();
+        let before = LIVE.load(Ordering::Acquire);
+        let snap = Snapshot::capture(host, &data).unwrap();
+        let weak = Arc::downgrade(&snap.0);
+        unsafe { assert!(snap.record_copy(&list, &back, 0, 0, data.len())); }
+        drop(snap);
+        assert!(weak.upgrade().is_some());
+        list.close();
+        list.reset(); // never submitted
+        assert!(weak.upgrade().is_none());
+        assert_eq!(LIVE.load(Ordering::Acquire), before);
+        let snap = Snapshot::capture(host, &data).unwrap();
+        let weak = Arc::downgrade(&snap.0);
+        unsafe { assert!(snap.record_copy(&list, &back, 0, 0, data.len())); }
+        drop(snap);
+        list.close();
+        drop(list); // another never-submitted recording
+        assert!(weak.upgrade().is_none());
+        assert_eq!(LIVE.load(Ordering::Acquire), before);
+    }
+
+    #[test]
+    #[ignore = "requires native D3D12; isolated queue with delayed completion"]
+    fn snapshot_retained_until_delayed_queue_and_replay_complete() {
+        use windows::core::Interface;
+        use std::time::{Duration, Instant};
+
+        let host = super::super::host().expect("requires D3D12");
+        let list = host.new_list().unwrap();
+        let n = 64usize << 10;
+        let mut data: Vec<u8> = (0..n).map(|i| (i ^ (i >> 7)) as u8).collect();
+        let expected = data.clone();
+        let before = LIVE.load(Ordering::Acquire);
+        let snap = Snapshot::capture(host, &data).unwrap();
+        let weak = Arc::downgrade(&snap.0);
+        let back = host.read_back_buffer(n as u64).unwrap();
+        unsafe { assert!(snap.record_copy(&list, &back, 0, 0, n)); }
+        drop(snap);
+        data.fill(0x33);
+        list.close();
+        unsafe {
+            // Independent native queue: test actual D3D12 lifetime, not the
+            // engine's asynchronous submission/retirement scheduler.
+            let queue: ID3D12CommandQueue = host.device.CreateCommandQueue(
+                &D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default() }).unwrap();
+            let gate: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let done: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let native: ID3D12CommandList = list.list.cast().unwrap();
+            let wait_done = |target| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                loop {
+                    let completed = done.GetCompletedValue();
+                    let device_ok = host.device.GetDeviceRemovedReason().is_ok();
+                    if completion_proven(completed, target, device_ok) { break; }
+                    if !device_ok || completed == u64::MAX || Instant::now() >= deadline {
+                        // Fail the isolated test without unwinding in-flight resources.
+                        eprintln!("snapshot completion unproven: target={target} completed={completed} device_ok={device_ok}");
+                        std::process::abort();
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            for target in 1..=2 {
+                queue.Wait(&gate, target).unwrap();
+                queue.ExecuteCommandLists(&[Some(native.clone())]);
+                if queue.Signal(&done, target).is_err() { std::process::abort(); }
+                std::thread::sleep(Duration::from_millis(20));
+                let pending = done.GetCompletedValue() == target - 1;
+                let retained = weak.upgrade().is_some() &&
+                    LIVE.load(Ordering::Acquire) == before + GRANULE;
+                if gate.Signal(target).is_err() { std::process::abort(); }
+                wait_done(target);
+                assert!(pending && retained, "delayed execution must retain snapshot");
+                let mut ptr = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut ptr)).unwrap();
+                assert!(!ptr.is_null());
+                let exact = std::slice::from_raw_parts(ptr.cast::<u8>(), n) == expected.as_slice();
+                back.Unmap(0, None);
+                assert!(exact, "replay {target} differs");
+                assert!(weak.upgrade().is_some());
+            }
+        }
+        list.reset();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(LIVE.load(Ordering::Acquire), before);
+    }
+
 }
