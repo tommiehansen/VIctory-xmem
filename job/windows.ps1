@@ -5,7 +5,7 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=6050a6f25ea1cb207bb535ea038dcbbd1c67c399
+pin=9ae99ac8301f27b8ac9d378d1d7f50abf8ffbba4
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-snapshot-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
@@ -13,9 +13,9 @@ git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = a91f0e795b4c2a6758ce54a500a11273b523adf8
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = 2eb40e575d984d2c9380d03c8ac50ddd44e79ca3
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = e2f36eaf4af949f4da25fea094cf076b41a00959
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/list.rs)" = e09fe3ae13128111123c48dc8df98a69b683b50f
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = d6d9c3adbc3fb9c438958e7eb72008281db1d997
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = 2757ef8e7d815b5583496eb519ceed9eb18b72e7
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/list.rs crates/victory-gpu/src/host/event_snapshot.rs crates/victory-gpu/src/host/send.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
@@ -55,6 +55,15 @@ for name in pooled_immutable_snapshots_survive_recording_and_completion pooled_d
   "$out/gpu-tests.exe" --exact "host::event_snapshot::tests::$name" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/$name.log"
   grep -F '1 passed; 0 failed' "$out/$name.log"
 done
+
+
+grep -Fx 'host::send::tests::exact_and_ordinary_pool_reuse_preserve_trim_and_budget: test' "$out/tests.txt"
+"$out/gpu-tests.exe" --exact host::send::tests::exact_and_ordinary_pool_reuse_preserve_trim_and_budget --nocapture --test-threads=1 2>&1 | tee "$out/mixed-pool.log"
+grep -F '1 passed; 0 failed' "$out/mixed-pool.log"
+grep -Fx 'host::event_snapshot::tests::pooled_snapshot_mixed_budget_exact: test' "$out/tests.txt"
+"$out/gpu-tests.exe" --exact host::event_snapshot::tests::pooled_snapshot_mixed_budget_exact --ignored --nocapture --test-threads=1 2>&1 | tee "$out/mixed-budget.log"
+grep -F '1 passed; 0 failed' "$out/mixed-budget.log"
+test "$(grep -c 'SGM_POOL_BUDGET .*exact=1' "$out/mixed-budget.log")" -eq 3
 
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
