@@ -4293,29 +4293,56 @@ mod tests {
     fn placeholder_wine_protect_walk_exact() {
         use super::{PlaceholderRun, Site, PROTECTED, PUBLISHED, guards,
             placeholder_region, protect_mapped_with, region_class_unavailable};
+        use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::System::Memory::{
-            VirtualAlloc, VirtualAlloc2, VirtualFree, PAGE_NOACCESS,
-            MEM_RESERVE, MEM_RELEASE, MEM_RESERVE_PLACEHOLDER,
+            VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualProtect, PAGE_NOACCESS,
+            PAGE_READWRITE, PAGE_READONLY, MEM_RESERVE, MEM_COMMIT, MEM_RELEASE,
+            MEM_RESERVE_PLACEHOLDER, MEM_REPLACE_PLACEHOLDER, CreateFileMappingW,
+            MapViewOfFile3, UnmapViewOfFile2,
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        for (case, blocks) in [(0, 1usize), (1, 64), (2, 512), (3, 48)] {
-            let at = if case == 3 {
+        for (case, blocks) in [(0, 1usize), (1, 64), (2, 512), (3, 48), (4, 48), (5, 48), (6, 1)] {
+            let at = if (3..=5).contains(&case) {
                 placeholder(blocks)
             } else if case == 2 {
                 unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), blocks * BLOCK,
                     MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) as usize }
             } else {
-                unsafe { VirtualAlloc(std::ptr::null(), blocks * BLOCK, MEM_RESERVE, PAGE_NOACCESS) as usize }
+                unsafe { VirtualAlloc(std::ptr::null(), blocks * BLOCK,
+                    MEM_RESERVE | if case == 6 { MEM_COMMIT } else { 0 },
+                    if case == 6 { PAGE_READWRITE } else { PAGE_NOACCESS }) as usize }
             };
             assert_ne!(at, 0);
+            let private = |block: usize| case == 4 && block % 3 == 1;
+            let mapped = |block: usize| case == 5 && block % 3 == 1;
+            let committed = |block: usize| private(block) || mapped(block) || case == 6;
+            let section = if case == 5 {
+                let handle = unsafe { CreateFileMappingW(-1isize as _, std::ptr::null(),
+                    PAGE_READWRITE, 0, (blocks * BLOCK) as u32, std::ptr::null()) };
+                assert!(!handle.is_null());
+                Some(handle)
+            } else { None };
+            for block in 0..blocks {
+                let addr = at + block * BLOCK;
+                if private(block) { private_at(addr, PAGE_READWRITE); }
+                if mapped(block) {
+                    let view = unsafe { MapViewOfFile3(section.unwrap(), GetCurrentProcess(),
+                        addr as *const _, (block * BLOCK) as u64, BLOCK, MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE, std::ptr::null_mut(), 0) };
+                    assert_eq!(view.Value as usize, addr);
+                }
+                if committed(block) {
+                    unsafe { (addr as *mut u32).write(0x7531_0000 | block as u32); }
+                }
+            }
             let first = at / BLOCK;
             let last = first + blocks;
             let (_, _, status) = placeholder_region(first, last);
             let unavailable = region_class_unavailable(status);
             let g = guards(Site::Test);
             let mut expected = None;
-            let mut counts = [0usize; 2];
-            for pair in 0..16 {
+            let absent_count = (0..blocks).filter(|&b| !committed(b)).count();
+            for pair in 0..24 {
                 let ab = pair % 2 == 0;
                 let reverse = (pair / 2) % 2 != 0;
                 for arm in 0..4 {
@@ -4327,6 +4354,11 @@ mod tests {
                         g.protected.remove(block);
                         PROTECTED.clear(block);
                         PUBLISHED.clear(block);
+                        if committed(block - first) {
+                            let mut old = 0;
+                            assert_ne!(unsafe { VirtualProtect((block * BLOCK) as *const _,
+                                BLOCK, PAGE_READWRITE, &mut old) }, 0);
+                        }
                     }
                     let mut queries = 0usize;
                     let mut cache = PlaceholderRun::default();
@@ -4347,33 +4379,46 @@ mod tests {
                         g.absent.contains(block), g.held.contains(block),
                         g.protected.contains(block), g.clean.contains(block)
                     )).collect();
-                    assert!(state.iter().all(|&(absent, _, protected, clean)| absent && !protected && !clean));
+                    for (block, &(absent, held, protected, clean)) in state.iter().enumerate() {
+                        assert_eq!((absent, protected, clean),
+                            (!committed(block), committed(block), committed(block)));
+                        if committed(block) {
+                            assert!(!held);
+                            let addr = at + block * BLOCK;
+                            assert_eq!(protection(addr), PAGE_READONLY);
+                            assert_eq!(unsafe { (addr as *const u32).read() }, 0x7531_0000 | block as u32);
+                        }
+                    }
                     if let Some(expected) = &expected {
                         assert_eq!(&state, expected, "case={case} pair={pair} arm={arm}");
-                    } else {
-                        expected = Some(state);
-                    }
-                    assert_eq!(queries, if !cached { blocks } else if unavailable { 1 } else { queries });
-                    counts[usize::from(cached)] = queries;
+                    } else { expected = Some(state); }
+                    if !cached { assert_eq!(queries, absent_count); }
+                    else if unavailable { assert_eq!(queries, usize::from(absent_count != 0)); }
+                    else if case == 2 && status >= 0 { assert_eq!(queries, 1); }
+                    else { assert!(queries <= absent_count); }
                     println!("PLACEHOLDER_WALK case={case} pair={pair} arm={arm} candidate={cached} status={:#x} queries={queries} ns={ns}", status as u32);
                 }
-            }
-            assert_eq!(counts[0], blocks);
-            if unavailable || (case == 2 && status >= 0) {
-                assert_eq!(counts[1], 1, "cache activation");
             }
             for block in first..last {
                 g.absent.remove(block);
                 g.held.remove(block);
+                g.clean.remove(block);
+                g.protected.remove(block);
                 PROTECTED.clear(block);
                 PUBLISHED.clear(block);
             }
             drop(g);
-            for offset in 0..if case == 3 { blocks } else { 1 } {
-                assert_ne!(unsafe { VirtualFree((at + offset * BLOCK) as *mut _, 0, MEM_RELEASE) }, 0);
+            for offset in 0..if (3..=5).contains(&case) { blocks } else { 1 } {
+                let addr = at + offset * BLOCK;
+                if mapped(offset) {
+                    assert_ne!(unsafe { UnmapViewOfFile2(GetCurrentProcess(), addr as *const _, 0) }, 0);
+                } else {
+                    assert_ne!(unsafe { VirtualFree(addr as *mut _, 0, MEM_RELEASE) }, 0);
+                }
             }
+            if let Some(handle) = section { assert_ne!(unsafe { CloseHandle(handle) }, 0); }
         }
-        println!("PLACEHOLDER_WALK exact=256");
+        println!("PLACEHOLDER_WALK exact=672");
     }
 
     /// A placeholder of `blocks` blocks, each its own.
