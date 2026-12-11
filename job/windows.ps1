@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = '50dcb02455211c0cfdd11f4642c3d3645858bd95'
-$root = Join-Path $env:RUNNER_TEMP 'ordinary-ia-readback'
+$source_sha = 'bdbcb7b49ccc093470c70a72c78786f2a55f7cdc'
+$root = Join-Path $env:RUNNER_TEMP 'shadow-staging-reuse'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -12,8 +12,10 @@ git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-x
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source mismatch' }
 $check = @{
-  'crates/victory-gpu/src/shadow.rs' = '8aad45fb3fc524ea522c3f9011843429fa59d488'
-  'crates/victory-gpu/src/shadow/allocation_churn.rs' = 'ad5d9f5462c65f2fb0d6dc7504bbadd589e2a3f8'
+  'crates/victory-gpu/src/shadow.rs' = '0cf126bad1d7d392f73ba3c8035fb35dae155d1c'
+  'crates/victory-gpu/src/host.rs' = '76aba3f4d306986c7c77844ee0e73280ce34fe8b'
+  'crates/victory-gpu/src/shadow/staging_pool.rs' = 'eee5a993afe1ed9542b54142240c5d6c3c8fe132'
+  'crates/victory-gpu/src/shadow/staging_reuse.rs' = '843d6e9e1f885f4f6389bcc34de20188ebe7bdfc'
 }
 foreach ($item in $check.GetEnumerator()) {
   if ((git -C $root hash-object $item.Key).Trim() -ne $item.Value) { throw ('source blob mismatch: ' + $item.Key) }
@@ -33,10 +35,17 @@ try {
   }
   if ($exes.Count -ne 1 -or -not (Test-Path $exes[0])) { throw 'expected one verified test executable' }
   Copy-Item $exes[0] (Join-Path $payload 'victory-gpu.exe')
-  & (Join-Path $payload 'victory-gpu.exe') --exact shadow::allocation_churn::shadow_allocation_churn_smoke --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath (Join-Path $payload 'windows-exact.log')
-  if ($LASTEXITCODE -ne 0) { throw 'WARP allocation smoke failed' }
-  $results = Get-Content (Join-Path $payload 'windows-exact.log') -Raw
-  if ($results -notmatch 'test result: ok\. 1 passed; 0 failed') { throw 'expected one exact fixture' }
-  if ($results -notmatch 'SHADOW_ALLOC size=65536 count=4 rep=0 local=\d+ shared_alloc=\d+ card_alloc=\d+ find_ns=\d+ warm_ns=\d+ record_ns=\d+ submit_ns=\d+ exact_bytes=262144') { throw 'missing exact allocation row' }
+  foreach ($name in @('staging_retirement_and_zero_oracle', 'staging_reuse_smoke')) {
+    $log = Join-Path $payload "$name.log"
+    & (Join-Path $payload 'victory-gpu.exe') --exact "shadow::staging_reuse::$name" --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+    if ($LASTEXITCODE -ne 0) { throw "WARP staging test failed: $name" }
+    $results = Get-Content $log -Raw
+    if ($results -notmatch 'test result: ok\. 1 passed; 0 failed') { throw "test absent: $name" }
+    if ($name -eq 'staging_retirement_and_zero_oracle') {
+      if ($results -notmatch 'STAGING_LIFETIME_PASS arc=1 com=1 retired=1 exact_size=1 zero_bytes=65536 fresh_id=1') { throw 'lifetime evidence absent' }
+    } else {
+      if ([regex]::Matches($results, 'STAGING_PAIR size=65536 count=4 .*exact_bytes=262144').Count -ne 8) { throw 'eight exact paired smoke rows required' }
+    }
+  }
 } finally { Pop-Location }
-@('source=50dcb02455211c0cfdd11f4642c3d3645858bd95', 'base=8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451', 'family=shadow-ordinary-allocation-churn-v1', 'adapter=WARP-software-only') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=bdbcb7b49ccc093470c70a72c78786f2a55f7cdc', 'base=8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451', 'family=shadow-staging-reuse-v1', 'adapter=WARP-software-only') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
