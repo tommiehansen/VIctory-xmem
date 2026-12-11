@@ -2280,3 +2280,71 @@ mod zero_detile_exact_tests {
         assert_eq!(layout.detile_zero(&data[..0], 0, 0, &mut target, 256, 16384), Err(Error::TooSmall));
     }
 }
+
+#[cfg(test)]
+mod zero_detile_paired_tests {
+    use super::{Desc, Dimension, Layout, Swizzle};
+    use std::hint::black_box;
+
+    #[test]
+    #[ignore = "physical paired direct zero-mip detile timings"]
+    fn zero_mip_exact_paired_benchmark() {
+        let cases = [
+            ("rgba128", 128, 128, 4, 1, Swizzle::SW_4KB_S),
+            ("rgba512", 512, 512, 4, 1, Swizzle::SW_4KB_S),
+            ("bc7_512", 512, 512, 16, 4, Swizzle::SW_4KB_S),
+            ("bc7_1024", 1024, 1024, 16, 4, Swizzle::SW_64KB_S),
+            ("rgba1024", 1024, 1024, 4, 1, Swizzle::SW_64KB_S),
+        ];
+        for (case, width, height, bytes, block_size, swizzle) in cases {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth: 1,
+                mips: 1,
+                element_bytes: bytes,
+                block: block_size,
+                samples: 1,
+                swizzle,
+            }).expect("supported real layout");
+            let part = &layout.mips[0];
+            let row_bytes = part.width as usize * bytes as usize;
+            let row_pitch = row_bytes.next_multiple_of(256) + 64;
+            let depth_pitch = row_pitch * part.height as usize;
+            let len = (part.height as usize - 1) * row_pitch + row_bytes + 32;
+            for blank in [true, false] {
+                let input = vec![if blank { 0u8 } else { 0x37u8 }; layout.bytes_from(0) as usize];
+                let mut reference = vec![0xa5u8; len];
+                layout.detile(&input, 0, 0, &mut reference, row_pitch, depth_pitch).unwrap();
+                if blank {
+                    let mut fast = vec![0xa5u8; len];
+                    layout.detile_zero(&input, 0, 0, &mut fast, row_pitch, depth_pitch).unwrap();
+                    assert_eq!(fast, reference, "full oracle {case}");
+                }
+                for block in 0..12usize {
+                    for family in ["ab", "aa"] {
+                        for leg in 0..4usize {
+                            let candidate = family == "ab"
+                                && ((leg == 1 || leg == 2) != (block % 2 == 1));
+                            let mut output = vec![0xa5u8; len];
+                            let started = std::time::Instant::now();
+                            for _ in 0..8 {
+                                if candidate && blank {
+                                    layout.detile_zero(&input, 0, 0, &mut output, row_pitch, depth_pitch).unwrap();
+                                } else {
+                                    layout.detile(&input, 0, 0, &mut output, row_pitch, depth_pitch).unwrap();
+                                }
+                                black_box(&output);
+                            }
+                            let ns = started.elapsed().as_nanos() / 8;
+                            assert!(ns > 0);
+                            assert_eq!(output, reference, "case={case} blank={blank} block={block} family={family} leg={leg}");
+                            println!("ZERO_MIP_PAIR case={case} blank={blank} block={block} family={family} leg={leg} candidate={candidate} ns={ns} exact=1");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
