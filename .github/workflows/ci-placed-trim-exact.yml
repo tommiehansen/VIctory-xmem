@@ -1,0 +1,39 @@
+name: Placed texture trim correctness (Windows)
+
+on:
+  push:
+    branches:
+      - ci-windows/dev-placed-trim-test-20261211-02
+
+permissions:
+  contents: read
+
+jobs:
+  exact:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: placed-trim-windows-exact-v1
+      - name: Check pinned source and exact cursor behavior
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parent = (git rev-parse HEAD^).Trim()
+          if ($parent -ne '5567e69ba3b459e78c8738f9fd30cf4fcb6e0dba') { throw 'source commit changed' }
+          $blob = (git rev-parse HEAD:crates/victory-gpu/src/resource.rs).Trim()
+          if ($blob -ne 'b5c8764c6f1d236203fafcf9bd9c92209f8727ff') { throw 'source blob changed' }
+          cargo test --locked -p victory-gpu --lib resource::placed_scan_tests::placed_scan_cursor_matches_original_across_wrap_and_deletion -- --exact --nocapture --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Full GPU library regression tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test --locked -p victory-gpu --lib -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
