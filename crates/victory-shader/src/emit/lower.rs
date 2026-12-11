@@ -20838,12 +20838,12 @@ mod tests {
 
     #[test]
     fn wide_smem_uses_one_proven_page_view() {
-        use crate::emit::{TEST_CLUSTER_GUEST_LOADS, TEST_UNIFORM_GUEST_LOADS};
+        use crate::emit::TEST_CLUSTER_GUEST_LOADS;
+        assert!(!crate::emit::uniform_guest_loads(), "isolated nonuniform handle census");
         use crate::resource::{Address, MEMORY, Resources};
 
         let lower_smem = |words: Vec<u32>,
                           layout: Vec<RootParam>,
-                          uniform_flag: bool,
                           cluster_flag: bool,
                           wave64: bool| {
             let code = words.into_iter().flat_map(u32::to_le_bytes).collect();
@@ -20879,7 +20879,6 @@ mod tests {
                 }
             }
             assert!(!res.scalar.is_empty());
-            TEST_UNIFORM_GUEST_LOADS.set(Some(uniform_flag));
             TEST_CLUSTER_GUEST_LOADS.set(Some(cluster_flag));
             let lowered = lower(&Parts {
                 native: &native,
@@ -20892,7 +20891,6 @@ mod tests {
                 prims: vec![],
                 mesh_stride: 0,
             });
-            TEST_UNIFORM_GUEST_LOADS.set(None);
             TEST_CLUSTER_GUEST_LOADS.set(None);
             let lowered = lowered.unwrap();
             (lowered.nonuniform_handles, lowered.dxil)
@@ -20905,8 +20903,8 @@ mod tests {
                     (u32::MAX - words * 4 + 5, false)]
                 {
                     let code = vec![0xBE84_03FF, low, 0xBE85_0384, opcode, 0xFA00_0000, S_ENDPGM];
-                    let off = lower_smem(code.clone(), vec![], false, false, wave64);
-                    let on = lower_smem(code, vec![], false, true, wave64);
+                    let off = lower_smem(code.clone(), vec![], false, wave64);
+                    let on = lower_smem(code, vec![], true, wave64);
                     assert_eq!(off.0, chunks, "base handles {low:#x}");
                     if shared {
                         assert_eq!(on.0, 1, "shared handles {low:#x}");
@@ -20919,8 +20917,8 @@ mod tests {
         // x1, x2 and x4 remain on the same one-chunk lowering.
         for opcode in [0xF400_0202u32, 0xF404_0202, 0xF408_0202] {
             let code = vec![0xBE84_03FF, 4096, 0xBE85_0384, opcode, 0xFA00_0000, S_ENDPGM];
-            assert_eq!(lower_smem(code.clone(), vec![], false, false, false),
-                       lower_smem(code, vec![], false, true, false));
+            assert_eq!(lower_smem(code.clone(), vec![], false, false),
+                       lower_smem(code, vec![], true, false));
         }
     }
 
