@@ -4411,7 +4411,7 @@ mod tests {
             for offset in 0..if (3..=5).contains(&case) { blocks } else { 1 } {
                 let addr = at + offset * BLOCK;
                 if mapped(offset) {
-                    assert_ne!(unsafe { UnmapViewOfFile2(GetCurrentProcess(), addr as *const _, 0) }, 0);
+                    assert_ne!(unsafe { UnmapViewOfFile2(GetCurrentProcess(), windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS { Value: addr as *mut _ }, 0) }, 0);
                 } else {
                     assert_ne!(unsafe { VirtualFree(addr as *mut _, 0, MEM_RELEASE) }, 0);
                 }
