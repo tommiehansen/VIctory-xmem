@@ -5,15 +5,15 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=56696eecf26c751a8f8000c97d6b77cd164970b7
+pin=b24c98ea15283f17b603e9546e2f01d13fbdb585
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-access-tracking-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/um.rs)" = c4a3f8c9f4a754aeda55afad006d70812a866912
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/um/residency.rs)" = 5f7c3d744ac38ca53b7ad15e0cfa94c06b296e00
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/um.rs)" = 06c8176c2f61785c5060e4e3ab60630b750dde1d
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/um/residency.rs)" = 1b2abd983b51ae0bd80a693c961863df847edc4e
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/um.rs crates/victory-gpu/src/um/residency.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?

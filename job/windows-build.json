@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451",
-  "candidate": "56696eecf26c751a8f8000c97d6b77cd164970b7",
-  "test_family": "semantic-gpu-memory-access-tracking-v1",
+  "candidate": "b24c98ea15283f17b603e9546e2f01d13fbdb585",
+  "test_family": "semantic-gpu-memory-access-tracking-v2",
   "fixture_blobs": {
-    "crates/victory-gpu/src/um.rs": "c4a3f8c9f4a754aeda55afad006d70812a866912",
-    "crates/victory-gpu/src/um/residency.rs": "5f7c3d744ac38ca53b7ad15e0cfa94c06b296e00"
+    "crates/victory-gpu/src/um.rs": "06c8176c2f61785c5060e4e3ab60630b750dde1d",
+    "crates/victory-gpu/src/um/residency.rs": "1b2abd983b51ae0bd80a693c961863df847edc4e"
   },
   "inputs": {
-    "job/windows.ps1": "67b3e79453e741fd5d5e7dcd38dca9a2a9bed569"
+    "job/windows.ps1": "da471ebffa073bd9c09969a94ef1cd6c273a557a"
   },
   "diagnostic_only": false,
-  "scope": "Semantic GPU Memory Access Tracking: 5 unit tests plus physical RX 9060 XT test binary export."
+  "scope": "Semantic GPU Memory Access Tracking v2: 5 unit tests plus physical RX 9060 XT test binary export."
 }
