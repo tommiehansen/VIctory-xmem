@@ -1,15 +1,16 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451",
-  "candidate": "b24c98ea15283f17b603e9546e2f01d13fbdb585",
-  "test_family": "semantic-gpu-memory-access-tracking-v2",
+  "baseline": "f202962206f2358774eabf53eaac09efaf7dfd40",
+  "candidate": "3b1689ab126c671854678ca64f4de35c78657568",
+  "test_family": "semantic-gpu-memory-adaptive-placement-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/um.rs": "06c8176c2f61785c5060e4e3ab60630b750dde1d",
-    "crates/victory-gpu/src/um/residency.rs": "1b2abd983b51ae0bd80a693c961863df847edc4e"
+    "crates/victory-gpu/src/um.rs": "5d923712a5d53e0f13fe9a2a214abbbd117e31c5",
+    "crates/victory-gpu/src/um/demand.rs": "4605f83e95c4919ffde6a577df54fe5ab74edbea",
+    "crates/victory-gpu/src/um/lazy.rs": "7a5b7bbcfe6cf426f4e638b1aaac16f8925c38cc"
   },
   "inputs": {
-    "job/windows.ps1": "da471ebffa073bd9c09969a94ef1cd6c273a557a"
+    "job/windows.ps1": "411c86dbb32ad8c1a05fca596e08490dbb82869b"
   },
   "diagnostic_only": false,
-  "scope": "Semantic GPU Memory Access Tracking v2: 5 unit tests plus physical RX 9060 XT test binary export."
+  "scope": "Semantic GPU Memory Adaptive Placement: 7 unit tests plus physical RX 9060 XT test binary export."
 }
