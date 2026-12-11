@@ -1,20 +1,20 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "f202962206f2358774eabf53eaac09efaf7dfd40",
-  "candidate": "f31f6a09f7bbf849a9144d40b13b64f467784384",
+  "candidate": "bb76523bd9ddf456520f94b0bdcca654ae7b5a35",
   "test_family": "semantic-gpu-memory-lossless-compression-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/compression.rs": "af3b358d7448c80fc5fe331ddcb6611b4a58aa93",
+    "crates/victory-gpu/src/compression.rs": "bd56b539e2f45c1e3d0ced436a7badafd5c05d79",
     "crates/victory-gpu/src/host/send.rs": "73e5ba219313e7a47ac45df979a80cdcb1c6bb1a",
     "crates/victory-gpu/src/host.rs": "a2ae03182374af71c6ab6d03befb6bd0f65037fb",
-    "crates/victory-gpu/src/shadow.rs": "a1d7b42863b2bc4fda1a96bef2cf853892a8526a",
+    "crates/victory-gpu/src/shadow.rs": "81bdfc64cb8645e38f69ea29d416b1366f27b258",
     "crates/victory-gpu/src/lib.rs": "ad4e37ea63b39fc88cff89599a096ab4712ca56a",
     "crates/victory-gpu/src/waits.rs": "cc79089328cb72a5dde5665fdc4fd67be9a488d7",
     "crates/victory-gpu/src/indirect/batch.rs": "3ff49f38db521a8502dad086f5dfb857469989fb",
     "crates/victory-gpu/src/hwrt.rs": "3ad043afc8edcb41939c703646d52ffdc642605f"
   },
   "inputs": {
-    "job/windows.ps1": "b8a2f084f5eafb794871955b2564988fe2e244dc"
+    "job/windows.ps1": "fa8788f30603d4ea37c57850b76c8f7738cfaea5"
   },
   "diagnostic_only": false,
   "scope": "Full upstream MSVC victory-gpu unit suite + active production host::send FOR8/FOR16 compression & GPU decompression tests + RX 9060 XT test binary export."

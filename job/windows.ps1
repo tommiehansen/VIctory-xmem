@@ -5,22 +5,25 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=f31f6a09f7bbf849a9144d40b13b64f467784384
+pin=bb76523bd9ddf456520f94b0bdcca654ae7b5a35
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-lossless-compression-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression.rs)" = af3b358d7448c80fc5fe331ddcb6611b4a58aa93
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression.rs)" = bd56b539e2f45c1e3d0ced436a7badafd5c05d79
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = 73e5ba219313e7a47ac45df979a80cdcb1c6bb1a
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = a2ae03182374af71c6ab6d03befb6bd0f65037fb
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/shadow.rs)" = a1d7b42863b2bc4fda1a96bef2cf853892a8526a
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/shadow.rs)" = 81bdfc64cb8645e38f69ea29d416b1366f27b258
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/lib.rs)" = ad4e37ea63b39fc88cff89599a096ab4712ca56a
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/waits.rs)" = cc79089328cb72a5dde5665fdc4fd67be9a488d7
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/indirect/batch.rs)" = 3ff49f38db521a8502dad086f5dfb857469989fb
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/hwrt.rs)" = 3ad043afc8edcb41939c703646d52ffdc642605f
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/compression.rs crates/victory-gpu/src/host/send.rs crates/victory-gpu/src/host.rs crates/victory-gpu/src/shadow.rs crates/victory-gpu/src/lib.rs crates/victory-gpu/src/waits.rs crates/victory-gpu/src/indirect/batch.rs crates/victory-gpu/src/hwrt.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
+
+# Diagnose the previously failing production path before the full suite.
+(cd "$dir"; cargo test --locked -p victory-gpu --lib compression::tests::production_send_path_for8_for16_mixed_tail_and_pairs_bit_exact -- --exact --nocapture --test-threads=1 2>&1 | tee "$out/production-debug.log")
 
 # 1. Exact upstream debug MSVC unit test suite for victory-gpu
 (cd "$dir"; cargo test --locked -p victory-gpu --lib -- --test-threads=1 2>&1 | tee "$out/full-victory-gpu-debug.log")
