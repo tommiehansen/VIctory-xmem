@@ -2508,7 +2508,7 @@ mod tests {
                 let state = um.state();
                 let p = state.pools[id as usize].as_ref().expect("live alias retains pool");
                 assert!(p.dead);
-                assert_eq!(p.views, 2 - i);
+                assert_eq!(p.views, 2 - i as u64);
             }
             assert!(unalias(at, bytes));
             span_gone(at);
