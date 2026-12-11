@@ -1922,7 +1922,7 @@ fn refresh_levels_into(
     frame: u64,
     tiled: &mut [u8],
     mut copy_range: impl FnMut(usize, usize, &mut [u8]) -> bool,
-    mut detile: impl FnMut(&[u8], usize) -> bool,
+    mut detile: impl FnMut(&[u8], usize, bool) -> bool,
 ) -> RefreshLevelsOutcome {
     let n = parts.len();
     debug_assert_eq!(n, levels.len());
@@ -1958,7 +1958,7 @@ fn refresh_levels_into(
                           dirty: &mut u32,
                           blind_misses: &mut u64,
                           tiled: &[u8],
-                          detile: &mut dyn FnMut(&[u8], usize) -> bool| {
+                          detile: &mut dyn FnMut(&[u8], usize, bool) -> bool| {
         let mut mask = *deferred_zero;
         while mask != 0 {
             let j = mask.trailing_zeros() as usize;
@@ -1970,7 +1970,7 @@ fn refresh_levels_into(
                     levels[j].blind = true;
                     *blind_misses += 1;
                 }
-                if !detile(tiled, j) {
+                if !detile(tiled, j, true) {
                     levels[j].hash = None;
                     levels[j].blank = true;
                     continue;
@@ -2094,7 +2094,7 @@ fn refresh_levels_into(
                 levels[i].blind = true;
                 blind_misses += 1;
             }
-            if !detile(tiled, i) {
+            if !detile(tiled, i, blank) {
                 levels[i].hash = None;
                 levels[i].blank = blank;
                 continue;
@@ -2224,7 +2224,7 @@ impl Staging {
                     !(crate::watch::coming_waits()
                         && crate::watch::coming_since(start, end_addr, coming_before))
                 },
-                |tiled, i| self.detile_part(tiled, i, &self.footprints[i], self.rows[i]),
+                |tiled, i, blank| self.detile_part(tiled, i, &self.footprints[i], self.rows[i], blank),
             )
         });
         if outcome.skipped_bytes != 0 {
@@ -2609,12 +2609,12 @@ impl Staging {
         let floor = self.partly_first.load(Acquire).max(self.first);
         let valid = floor.max(nonzero);
         self.valid_first.store(valid, Release);
-        self.detile_from(tiled, valid);
+        self.detile_from(tiled, valid, whole_blank);
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer for all
     /// subresources whose mip level is at least `from_mip`.
-    fn detile_from(&self, tiled: &[u8], from_mip: u32) {
+    fn detile_from(&self, tiled: &[u8], from_mip: u32, blank: bool) {
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -2628,7 +2628,7 @@ impl Staging {
             if self.part(i).0 < from_mip {
                 continue;
             }
-            if !self.detile_part(tiled, i, footprint, rows) {
+            if !self.detile_part(tiled, i, footprint, rows, blank) {
                 return;
             }
             if i < 32 {
@@ -2648,6 +2648,7 @@ impl Staging {
         i: usize,
         footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         rows: u32,
+        blank: bool,
     ) -> bool {
         let _cost = cost(3);
         let (mip, slice) = self.part(i);
@@ -2662,15 +2663,58 @@ impl Staging {
         let linear = unsafe {
             std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
         };
-        if let Err(e) = self
-            .layout
-            .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
-        {
+        let result = if blank {
+            self.layout.detile_zero(tiled, mip, slice, linear, pitch, pitch * rows as usize)
+        } else {
+            self.layout.detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
+        };
+        if let Err(e) = result {
             tracing::warn!(?e, mip, slice, "texture not detiled");
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        if zero_detile_diagnostics_on() {
+            ZERO_DETILE_PROFILE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            ZERO_DETILE_PROFILE[1].fetch_add(u64::from(blank), std::sync::atomic::Ordering::Relaxed);
+            ZERO_DETILE_PROFILE[2].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+            if blank {
+                ZERO_DETILE_PROFILE[3].fetch_add(len as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         true
     }
+}
+
+/// diagnostic-only counts of successful detiles and zero-detiles, plus staging span bytes.
+#[cfg(feature = "diagnostics")]
+static ZERO_DETILE_PROFILE: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+#[cfg(feature = "diagnostics")]
+fn zero_detile_diagnostics_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ZERO_MIP_PROFILE").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn zero_detile_profile_line(frames: f64) {
+    if !zero_detile_diagnostics_on() {
+        return;
+    }
+    use std::sync::atomic::Ordering::Relaxed;
+    let [all, zero, bytes, zero_bytes] = ZERO_DETILE_PROFILE.each_ref().map(|n| n.swap(0, Relaxed));
+    if all == 0 {
+        return;
+    }
+    let frames = frames.max(1.0);
+    tracing::info!(
+        "texture zero-detile activation: {:.2} detiles/frame, {:.2} zero/frame ({:.1}%); staging spans {:.3} MB/frame, zero {:.3} MB/frame",
+        all as f64 / frames,
+        zero as f64 / frames,
+        100.0 * zero as f64 / all as f64,
+        bytes as f64 / (1 << 20) as f64 / frames,
+        zero_bytes as f64 / (1 << 20) as f64 / frames
+    );
 }
 
 /// Uploads whose sharpest non-tail mip(s) read all zeros while coarser mips held
@@ -4365,7 +4409,7 @@ mod allocation_costs {
                 dst.copy_from_slice(&title_blank[lo..hi]);
                 true
             },
-            |_, i| {
+            |_, i, _blank| {
                 detiled.push(i);
                 true
             },
@@ -4399,7 +4443,7 @@ mod allocation_costs {
                 dst.copy_from_slice(&title[lo..hi]);
                 true
             },
-            |_, i| {
+            |_, i, _blank| {
                 detiled.push(i);
                 true
             },
@@ -4441,7 +4485,7 @@ mod allocation_costs {
                 dst.copy_from_slice(&title[lo..hi]);
                 true
             },
-            |_, i| {
+            |_, i, _blank| {
                 detiled.push(i);
                 true
             },
@@ -4479,7 +4523,7 @@ mod allocation_costs {
                 dst.copy_from_slice(&title[lo..hi]);
                 true
             },
-            |_, i| {
+            |_, i, _blank| {
                 detiled.push(i);
                 true
             },
@@ -4512,7 +4556,7 @@ mod allocation_costs {
                 dst.copy_from_slice(&interior[lo..hi]);
                 true
             },
-            |_, i| {
+            |_, i, _blank| {
                 detiled.push(i);
                 true
             },
@@ -4541,7 +4585,7 @@ mod allocation_costs {
                 dst.copy_from_slice(&full[lo..hi]);
                 true
             },
-            |_, _| true,
+            |_, _, _| true,
         );
         let (mip1_lo, mip1_hi, _, _) = parts[1];
         full[mip1_lo..mip1_hi].fill(0);
@@ -4563,7 +4607,7 @@ mod allocation_costs {
                 dst.copy_from_slice(&full[lo..hi]);
                 true
             },
-            |_, i| {
+            |_, i, _blank| {
                 detiled.push(i);
                 true
             },
@@ -4599,7 +4643,7 @@ mod allocation_costs {
                 dst.copy_from_slice(&title_all[lo..hi]);
                 true
             },
-            |_, i| {
+            |_, i, _blank| {
                 detiled.push(i);
                 true
             },
@@ -4623,7 +4667,7 @@ mod allocation_costs {
                 dst.copy_from_slice(&title_all[lo..hi]);
                 true
             },
-            |_, i| {
+            |_, i, _blank| {
                 detiled.push(i);
                 true
             },

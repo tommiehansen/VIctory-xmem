@@ -417,6 +417,8 @@ fn work(heard: mpsc::Receiver<Event>) {
 }
 
 pub(crate) fn line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    super::zero_detile_profile_line(frames);
     let ms = |us: u64| us as f64 / 1000.0 / frames;
     let mb = |bytes: u64| bytes as f64 / (1 << 20) as f64;
     if on() {
