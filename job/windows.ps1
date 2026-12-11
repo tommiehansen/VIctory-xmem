@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = 'e30bcaf694735e25edaba980d951bf23a8df00c0'
+$base = '213b2a2dd09984b5d190eb9e2f256e3ca37b4498'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-root-table-current'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -10,7 +10,7 @@ git -C $root config core.autocrlf false
 git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git $base
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
-$fixture = '7d55fe9effa9c223a2308b90913dcc3810ee3101'
+$fixture = 'fec9f2db8b0658a093b395fdfdd24c6525b999c6'
 if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/draw.rs').Trim() -ne $fixture) { throw 'fixture mismatch' }
 $env:VICTORY_D3D12_WARP = '1'
 Remove-Item Env:VICTORY_ROOT_TABLE_PHYSICAL -ErrorAction SilentlyContinue
@@ -34,6 +34,7 @@ try {
 		& $exe "draw::root_table_publication_current_${kind}_exact" --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath (Join-Path $out "warp-$kind.log")
 		if ($LASTEXITCODE -ne 0) { throw "WARP failed $kind" }
 		$text = Get-Content (Join-Path $out "warp-$kind.log") -Raw
+		if ($kind -eq 'srv' -and [regex]::Matches($text,'ROOT_TABLE_DEFERRED_COPY_EXACT baseline_hits=0 candidate_hits=255').Count -ne 1) { throw 'missing deferred copy exact result' }
 		$count = if ($kind -eq 'srv') { 6 } else { 7 }
 		$tag = if ($kind -eq 'srv') { 'table' } else { 'uav' }
 		if ([regex]::Matches($text,"ROOT_TABLE_BATCHED_NULL_EXACT kind=$tag baseline_hits=0 candidate_hits=255").Count -ne 1) { throw "missing batched null exact $kind" }
