@@ -5057,6 +5057,13 @@ impl HostHeap {
                 },
             },
         };
+        #[cfg(test)]
+        {
+            dr17_raw_view(false,index,offset,len);
+            if dr17_intercept_warp_unaligned(&desc,offset,len) {
+                null_buffer_view(self.at(index)); self.put(index); self.clear_twin(index); self.keep(index,None); return;
+            }
+        }
         crate::host::image_fence::before(buffer);
         // SAFETY: a slot of our heap and a live buffer covering the range.
         unsafe {
@@ -5072,6 +5079,8 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
+        #[cfg(test)]
+        DR17_NULL_VIEWS.with(|views| { let mut v=views.get(); v.0=Some(index); views.set(v); });
         null_buffer_view(self.at(index));
         self.put(index);
         self.clear_twin(index);
@@ -5098,6 +5107,8 @@ impl HostHeap {
                 },
             },
         };
+        #[cfg(test)]
+        dr17_raw_view(true,index,offset,len);
         crate::host::image_fence::before(buffer);
         // SAFETY: a slot of our heap and a live buffer covering the range.
         unsafe {
@@ -5116,6 +5127,8 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        #[cfg(test)]
+        DR17_NULL_VIEWS.with(|views| { let mut v=views.get(); v.1=Some(index); views.set(v); });
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -5146,6 +5159,15 @@ impl HostHeap {
     pub(crate) fn gpu_handle(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
         D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: self.gpu + u64::from(index) * u64::from(self.step),
+        }
+    }
+
+#[cfg(test)]
+    pub(crate) fn dr17_gpu_handle_baseline(&self, index: u32) -> D3D12_GPU_DESCRIPTOR_HANDLE {
+        // SAFETY: a live shader-visible heap.
+        let start = unsafe { self.heap.GetGPUDescriptorHandleForHeapStart().ptr };
+        D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: start + u64::from(index) * u64::from(self.step),
         }
     }
 
@@ -9690,4 +9712,80 @@ void main() {
         assert_eq!(unseen2, None);
         crate::resource::release_test_resource(title_tex);
     }
+}
+
+
+#[cfg(test)]
+thread_local! {
+    static DR17_NULL_VIEWS: std::cell::Cell<(Option<u32>,Option<u32>)> =
+        const { std::cell::Cell::new((None,None)) };
+}
+
+#[cfg(test)]
+pub(crate) fn dr17_take_null_views() -> (Option<u32>,Option<u32>) {
+    DR17_NULL_VIEWS.with(|views| views.replace((None,None)))
+}
+
+#[cfg(test)]
+type Dr17RawViews = [Option<(u32,u64,u64)>;2];
+
+#[cfg(test)]
+thread_local! {
+    static DR17_RAW_VIEWS: std::cell::Cell<Option<Dr17RawViews>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn dr17_raw_view(uav:bool,index:u32,offset:u64,len:u64) {
+    DR17_RAW_VIEWS.with(|views| {
+        if let Some(mut found)=views.get() {
+            found[usize::from(uav)]=Some((index,offset,len));
+            views.set(Some(found));
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn dr17_begin_raw_views() {
+    DR17_RAW_VIEWS.with(|views| views.set(Some([None,None])));
+}
+
+#[cfg(test)]
+pub(crate) fn dr17_take_raw_views() -> Dr17RawViews {
+    DR17_RAW_VIEWS.with(|views| views.replace(None).unwrap())
+}
+
+#[cfg(test)]
+fn dr17_intercept_warp_unaligned(desc:&D3D12_SHADER_RESOURCE_VIEW_DESC,offset:u64,len:u64) -> bool {
+    if !DR17_RAW_VIEWS.with(|views| views.get().is_some()) || offset%16==0 {
+        return false;
+    }
+    assert_eq!(desc.Format,DXGI_FORMAT_R32_TYPELESS);
+    assert_eq!(desc.ViewDimension,D3D12_SRV_DIMENSION_BUFFER);
+    assert_eq!(desc.Shader4ComponentMapping,D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+    let b=unsafe{desc.Anonymous.Buffer};
+    assert_eq!(b.FirstElement,offset/4);
+    assert_eq!(b.NumElements,(len/4).clamp(1,u64::from(u32::MAX)) as u32);
+    assert_eq!(b.StructureByteStride,0);
+    assert_eq!(b.Flags,D3D12_BUFFER_SRV_FLAG_RAW);
+    println!("DR17_ROOT_COM_BOUNDARY unaligned_first={} elements={}",b.FirstElement,b.NumElements);
+    true
+}
+
+
+#[cfg(test)]
+#[test]
+fn dr17_root_offset_heap_identity() {
+    // Separate real sampler and view heaps, including the dynamic region.
+    for sampler in [false,true] {
+        let heap=HostHeap::new(sampler,32).expect("actual shader-visible heap");
+        for index in 0..32 {
+            assert_eq!(heap.gpu_handle(index).ptr,heap.dr17_gpu_handle_baseline(index).ptr);
+        }
+        if !sampler {
+            let at=heap.dynamic(1).expect("dynamic descriptor");
+            assert_eq!(heap.gpu_handle(at).ptr,heap.dr17_gpu_handle_baseline(at).ptr);
+        }
+    }
+    println!("DR17_HEAP_IDENTITY exact");
 }

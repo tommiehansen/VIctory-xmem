@@ -2247,3 +2247,24 @@ pub(crate) fn near(va: u64) -> String {
     }
     text
 }
+
+
+#[cfg(test)]
+pub(crate) fn dr17_register_shadow(
+    buffer: ID3D12Resource, heap: Option<windows::Win32::Graphics::Direct3D12::ID3D12Heap>,
+    start: u64, len: u64, bias: u64,
+) -> Arc<Shadow> {
+    use windows::core::Interface;
+    let owner = buffer.as_raw() as usize;
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let shadow = if let Some(heap) = heap {
+        crate::inplace::counted(false, len);
+        Shadow::placed(crate::inplace::Placed { buffer, heap, gpu: gpu + bias, bias }, start, len, false)
+    } else {
+        assert_eq!(bias, 0);
+        Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len)
+    };
+    let shadow = Arc::new(shadow);
+    buffers().insert((start,owner), Entry { end:start+len, shadow:Some(shadow.clone()) });
+    shadow
+}
