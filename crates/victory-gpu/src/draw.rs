@@ -29,6 +29,15 @@ mod tiled;
 #[cfg(feature = "diagnostics")]
 mod compute_footprint;
 
+// bounded observations; these are not lifetime or reorder certificates
+#[cfg(feature = "diagnostics")]
+fn compute_binding_observation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COMPUTE_FOOTPRINT").is_some_and(|v| v == "1"))
+        && SEEN.fetch_add(1, Ordering::Relaxed) < 512
+}
+
 /// Shader interface metadata shared by every pipeline variant and draw.
 pub(crate) struct TablePlan {
     groups: Vec<TableGroup>,
@@ -2770,6 +2779,20 @@ impl State {
                 {
                     self.user.clear();
                     self.user.extend_from_slice(values);
+                    // observe the actual root words selected by binding, not a later heap lookup
+                    if compute && p.stages.len() == 1 && compute_binding_observation() {
+                        for u in &t.host.user_data {
+                            if u.root != RootType::Table { continue; }
+                            let Some(&locator) = values.get(u.index as usize) else { continue; };
+                            let title_table = match self.roots_ref(true).get(usize::from(u.slot)) {
+                                Some(Root::Table(table)) => Some(*table),
+                                _ => None,
+                            };
+                            let resolved = made.iter().find(|m| m.0 == u.slot).map(|m| m.1);
+                            eprintln!("COMPUTE_BOUND_TABLE list={:#x} epoch={} pipeline={:#x} param={} word={} slot={} title={title_table:?} locator={locator:#x} resolved={resolved:?} certificate=false",
+                                list as *const _ as usize, list.epoch(), p.pso.as_raw() as usize, param, u.index, u.slot);
+                        }
+                    }
                 }
                 // SAFETY: an open list; `values` covers the parameter.
                 unsafe {
@@ -3621,6 +3644,11 @@ impl State {
         // SAFETY: `table` and `to` each hold `n * 32` valid bytes and do not overlap;
         // `slots` (`group.by_descriptor`) is sorted and deduplicated by slot index.
         unsafe { crate::records::copy_resolved_sparse_slots(list, table as usize, to, n, slots) };
+        #[cfg(feature = "diagnostics")]
+        if compute_binding_observation() {
+            eprintln!("COMPUTE_UAV_SNAPSHOT list={:#x} epoch={} title={table:#x} locator={locator:#x} slots={} certificate=false",
+                list as *const _ as usize, list.epoch(), slots.len());
+        }
         Some(locator)
     }
 
