@@ -2232,3 +2232,6 @@ pub(crate) fn near(va: u64) -> String {
     }
     text
 }
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+mod allocation_churn;
