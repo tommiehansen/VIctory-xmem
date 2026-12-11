@@ -10590,6 +10590,8 @@ impl Host {
         }
         showing.next("the frame meter");
         if status == windows::Win32::Foundation::S_OK {
+            #[cfg(feature = "diagnostics")]
+            crate::rootsize::presented();
             p.panel.frame(p.meter.line_due());
             crate::bench::presented(|| {
                 let vram = self.video_memory().map_or(0, |m| m[1]);

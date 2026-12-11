@@ -97,6 +97,8 @@ pub mod replay;
 mod residency;
 pub mod resource;
 pub mod root;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod rootsize;
 #[cfg(windows)]
 mod safecopy;
 #[cfg(windows)]

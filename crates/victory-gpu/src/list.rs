@@ -2283,13 +2283,31 @@ mod state {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
-    /// Root constant buffer, shader resource and unordered access views.
+    /// Root constant buffer and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::rootsize::invalidate(true);
         with_binding(this, |s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        #[cfg(feature = "diagnostics")]
+        crate::rootsize::invalidate(false);
         with_binding(this, |s| s.set_view(false, slot, address));
     }
+    #[cfg(feature = "diagnostics")]
+    pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
+        let _ = crate::rootsize::bound(true, address);
+        with_binding(this, |s| s.set_view(true, slot, address));
+    }
+    #[cfg(feature = "diagnostics")]
+    pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
+        let _ = crate::rootsize::bound(false, address);
+        with_binding(this, |s| s.set_view(false, slot, address));
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) use self::compute_view as compute_srv;
+    #[cfg(not(feature = "diagnostics"))]
+    pub(super) use self::graphics_view as graphics_srv;
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
         with_binding(this, |s| s.set_index_buffer(unsafe { view.as_ref() }));
@@ -2415,10 +2433,12 @@ mod state {
     pub(super) use super::ignored_state as compute_constants;
     pub(super) use super::ignored_state as compute_table;
     pub(super) use super::ignored_state as compute_view;
+    pub(super) use super::ignored_state as compute_srv;
     pub(super) use super::ignored_state as graphics_constant;
     pub(super) use super::ignored_state as graphics_constants;
     pub(super) use super::ignored_state as graphics_table;
     pub(super) use super::ignored_state as graphics_view;
+    pub(super) use super::ignored_state as graphics_srv;
     pub(super) use super::ignored_state as heaps;
     pub(super) use super::ignored_state as index_buffer;
     pub(super) use super::ignored_state as scissors;
@@ -3049,8 +3069,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (40, state::graphics_constants as *const ()), // 0x140
     (41, state::compute_view as *const ()),       // 0x148 CBV
     (42, state::graphics_view as *const ()),      // 0x150 CBV
-    (43, state::compute_view as *const ()),       // 0x158 SRV
-    (44, state::graphics_view as *const ()),      // 0x160 SRV
+    (43, state::compute_srv as *const ()),        // 0x158 SRV
+    (44, state::graphics_srv as *const ()),       // 0x160 SRV
     (45, state::compute_view as *const ()),       // 0x168 UAV
     (46, state::graphics_view as *const ()),      // 0x170 UAV
     (47, state::index_buffer as *const ()),       // 0x178
@@ -3141,6 +3161,13 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    #[test]
+    fn root_observation_keeps_legacy_bind_entrypoints() {
+        assert_eq!(state::compute_srv as *const (), state::compute_view as *const ());
+        assert_eq!(state::graphics_srv as *const (), state::graphics_view as *const ());
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {
