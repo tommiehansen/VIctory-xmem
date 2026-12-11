@@ -21291,7 +21291,7 @@ mod tests {
                 0xF800_180F, 0x0303_0303, // exp mrt0 v3, v3, v3, v3
                 S_ENDPGM,
             ]);
-            FIRST_LANE_CENSUS.with(|c| c.set((0, 0)));
+            super::FIRST_LANE_CENSUS.with(|c| c.set((0, 0)));
             let sig = vec![ps_element("SV_Position", 3, 9, 4, 0, 4)];
             let lowered = lower_pixel(&words, 0x8002, vec![], sig, None,
                 |op, a| match (op, a) {
@@ -21299,7 +21299,7 @@ mod tests {
                     ("dx.op.loadInput.f32", [0, 0, 1, _]) => Some(u64::from(7.5f32.to_bits())),
                     _ => None,
                 }).expect("decoded pixel first-lane control");
-            let (plain, guarded) = FIRST_LANE_CENSUS.with(|c| c.get());
+            let (plain, guarded) = super::FIRST_LANE_CENSUS.with(|c| c.get());
             if matches!(name, "position" | "overwritten") {
                 assert!(plain + guarded > 0, "varying control must reach helper path");
                 assert!(lowered.wave_ops);
