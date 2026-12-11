@@ -1,7 +1,7 @@
 name: Pixel first-lane helper census
 on:
   push:
-    branches: [dev2/firstlane-helper-census-v2]
+    branches: [dev2/firstlane-literal-proof-v1]
 permissions:
   contents: read
   actions: read

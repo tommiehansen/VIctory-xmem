@@ -40,6 +40,8 @@ type Why = &'static str;
 std::thread_local! {
     static FIRST_LANE_CENSUS: std::cell::Cell<(u32, u32)> =
         const { std::cell::Cell::new((0, 0)) };
+    static FIRST_LANE_LITERAL_PROOF: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(0) };
 }
 
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
@@ -14358,6 +14360,24 @@ impl<'a> Lower<'a> {
             };
             self.src0 = Some(x);
         }
+        #[cfg(test)]
+        if self.s.pixel && !self.x.native.wave64 && name == "v_readfirstlane_b32"
+            && guard.is_none() && self.x.p.blocks.len() == 1
+            && self.x.st.guards[b][..=i].iter().all(Option::is_none)
+            && v.dpp.is_none() && v.sdwa.is_none() && !v.clamp
+            && v.omod == 0 && v.neg == 0 && v.abs == 0
+            && let Some(&Operand::Vector { reg, .. }) = v.src.first()
+            && let Some(value) = inst.read(Reg::V(reg))
+            && let Some(prev) = i.checked_sub(1).map(|j| &self.x.p.blocks[b].insts[j])
+            && prev.name() == "v_mov_b32" && prev.writes.as_slice() == [(Reg::V(reg), value)]
+            && let Fields::Valu(m) = &prev.fields
+            && m.dpp.is_none() && m.sdwa.is_none() && !m.clamp
+            && m.omod == 0 && m.neg == 0 && m.abs == 0
+            && matches!(m.src.first(), Some(Operand::Const(128..=192) | Operand::Literal(_)))
+        {
+            // census only: exact adjacent SSA literal producer, no transform
+            FIRST_LANE_LITERAL_PROOF.with(|n| n.set(n.get() + 1));
+        }
         let r = self.valu_op(inst, guard);
         self.src0 = None;
         r
@@ -21292,6 +21312,7 @@ mod tests {
                 S_ENDPGM,
             ]);
             super::FIRST_LANE_CENSUS.with(|c| c.set((0, 0)));
+            super::FIRST_LANE_LITERAL_PROOF.with(|c| c.set(0));
             let sig = vec![ps_element("SV_Position", 3, 9, 4, 0, 4)];
             let lowered = lower_pixel(&words, 0x8002, vec![], sig, None,
                 |op, a| match (op, a) {
@@ -21304,7 +21325,9 @@ mod tests {
                 assert!(plain + guarded > 0, "varying control must reach helper path");
                 assert!(lowered.wave_ops);
             }
-            println!("FIRSTLANE_HELPER_CENSUS case={name} plain={plain} guarded={guarded} wave_ops={}", lowered.wave_ops);
+            let proof = super::FIRST_LANE_LITERAL_PROOF.with(|c| c.get());
+            assert_eq!(proof, u32::from(matches!(name, "literal" | "constant_after_position")), "{name}");
+            println!("FIRSTLANE_HELPER_CENSUS case={name} plain={plain} guarded={guarded} literal_proof={proof} wave_ops={}", lowered.wave_ops);
         }
         println!("FIRSTLANE_HELPER_COMPLETE cases=4");
     }
