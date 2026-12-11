@@ -75,6 +75,9 @@ impl RetirementWake {
 
 static RETIREMENT: RetirementWake = RetirementWake::new();
 
+#[cfg(test)]
+static TEST_FULL_WAITS: AtomicU64 = AtomicU64::new(0);
+
 /// Called after the host publishes its completed submission number.
 pub(crate) fn submission_finished() {
     RETIREMENT.notify();
@@ -170,6 +173,8 @@ fn list(
                 sent: AtomicU64::new(0),
             }));
         }
+        #[cfg(test)]
+        TEST_FULL_WAITS.fetch_add(1, Relaxed);
         RETIREMENT.wait_until(|| {
             let finished = crate::host::submissions().1;
             flying.iter().any(|r| landed(r.sent.load(Relaxed), finished))
@@ -450,6 +455,213 @@ mod retirement_tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod rider_lifecycle_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    const WIDTH: usize = 16;
+    const HEIGHT: usize = 4;
+    const PITCH: usize = 256;
+    const SIZE: usize = HEIGHT * PITCH;
+
+    struct Payload {
+        upload: ID3D12Resource,
+        mapped: *mut u8,
+        texture: ID3D12Resource,
+        readback: ID3D12Resource,
+    }
+
+    impl Payload {
+        fn new(host: &crate::host::Host) -> Self {
+            let (upload, mapped) = host.upload_buffer(SIZE as u64).expect("upload buffer");
+            let readback = host.read_back_buffer(SIZE as u64).expect("readback buffer");
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: WIDTH as u64,
+                Height: HEIGHT as u32,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+                ..Default::default()
+            };
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: a private texture; it stays alive through both submissions.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture,
+                ).expect("texture");
+            }
+            Self { upload, mapped, texture: texture.unwrap(), readback }
+        }
+
+        fn byte(round: usize, slot: usize, y: usize, x: usize) -> u8 {
+            (round * 67 + slot * 19 + y * 31 + x * 7) as u8
+        }
+
+        fn placed(resource: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+            D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed pointer; the owning Payload outlives the GPU work.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: WIDTH as u32,
+                            Height: HEIGHT as u32,
+                            Depth: 1,
+                            RowPitch: PITCH as u32,
+                        },
+                    },
+                },
+            }
+        }
+
+        fn subresource(&self) -> D3D12_TEXTURE_COPY_LOCATION {
+            D3D12_TEXTURE_COPY_LOCATION {
+                // SAFETY: borrowed pointer; the owning Payload outlives the GPU work.
+                pResource: unsafe { std::mem::transmute_copy(&self.texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            }
+        }
+
+        fn record_upload(&self, list: &HostList, round: usize, slot: usize) {
+            // SAFETY: mapped upload memory is exclusively written after prior GPU completion.
+            unsafe {
+                std::ptr::write_bytes(self.mapped, 0xCD, SIZE);
+                for y in 0..HEIGHT {
+                    for x in 0..WIDTH * 4 {
+                        self.mapped.add(y * PITCH + x).write(Self::byte(round, slot, y, x));
+                    }
+                }
+                list.list.CopyTextureRegion(
+                    &self.subresource(), 0, 0, 0, &Self::placed(&self.upload), None,
+                );
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &self.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
+        }
+
+        fn record_readback(&self, list: &HostList) {
+            // SAFETY: the title list runs after the rider upload and transition.
+            unsafe {
+                list.list.CopyTextureRegion(
+                    &Self::placed(&self.readback), 0, 0, 0, &self.subresource(), None,
+                );
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &self.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
+        }
+
+        fn verify(&self, round: usize, slot: usize) {
+            // SAFETY: the relay has finished; only initialized texel bytes are read.
+            unsafe {
+                let mut mapped = std::ptr::null_mut();
+                self.readback.Map(0, None, Some(&mut mapped)).expect("readback map");
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), SIZE);
+                for y in 0..HEIGHT {
+                    for x in 0..WIDTH * 4 {
+                        assert_eq!(bytes[y * PITCH + x], Self::byte(round, slot, y, x),
+                            "round {round}, rider {slot}, row {y}, byte {x}");
+                    }
+                }
+                self.readback.Unmap(0, None);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "exclusive real D3D12 rider relay lifecycle"]
+    fn full_pool_relay_texture_order_and_reuse() {
+        let host = crate::host::host().expect("D3D12 host required");
+        let payloads: Vec<_> = (0..LISTS).map(|_| Payload::new(host)).collect();
+        let mut idle = Vec::with_capacity(LISTS);
+        let mut flying = Vec::with_capacity(LISTS);
+        let mut original_ids = Vec::new();
+        assert!(take().is_empty());
+        for round in 0..2 {
+            for (slot, payload) in payloads.iter().enumerate() {
+                let rider = list(host, &mut idle, &mut flying).expect("open rider");
+                assert_eq!(rider.sent.load(Relaxed), 0);
+                payload.record_upload(&rider.list, round, slot);
+                rider.list.close();
+                flying.push(rider);
+            }
+            let ids: Vec<_> = flying.iter().map(|r| Arc::as_ptr(r) as usize).collect();
+            let mut sorted_ids = ids.clone();
+            sorted_ids.sort_unstable();
+            sorted_ids.dedup();
+            assert_eq!(sorted_ids.len(), LISTS);
+            if round == 0 { original_ids = sorted_ids; }
+            else { assert_eq!(original_ids, sorted_ids); }
+            assert!(idle.is_empty());
+            // Use the real READY queue, including the put-back ordering path.
+            put_back(flying.clone());
+            let mut ordered = take();
+            let suffix = ordered.split_off(LISTS / 2);
+            put_back(suffix);
+            put_back(ordered);
+            let restored = take();
+            assert_eq!(restored.iter().map(|r| Arc::as_ptr(r) as usize).collect::<Vec<_>>(), ids);
+            put_back(restored);
+
+            let title = host.new_list().expect("title list");
+            for payload in &payloads { payload.record_readback(&title); }
+            title.close();
+
+            let waits = TEST_FULL_WAITS.load(Relaxed);
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let rider = list(host, &mut idle, &mut flying).expect("retired rider");
+                tx.send((rider, idle, flying)).unwrap();
+            });
+            let started = Instant::now();
+            while TEST_FULL_WAITS.load(Relaxed) == waits {
+                assert!(started.elapsed() < Duration::from_secs(5), "full pool never waited");
+                std::thread::yield_now();
+            }
+            assert!(rx.try_recv().is_err(), "unsent rider recycled");
+            let before = crate::host::submissions().1;
+            host.execute_late(vec![crate::list::Detached::for_rider_test(title)], vec![0]);
+            crate::host::settle_for_fence();
+            assert!(crate::host::submissions().1 > before, "relay did not advance");
+            let (rider, returned, still) = rx.recv_timeout(Duration::from_secs(10))
+                .expect("full pool did not wake on production publication");
+            worker.join().unwrap();
+            assert!(still.is_empty());
+            assert_eq!(returned.len(), LISTS - 1);
+            assert_eq!(Arc::as_ptr(&rider) as usize, *ids.last().unwrap());
+            assert_eq!(returned.iter().map(|r| Arc::as_ptr(r) as usize).collect::<Vec<_>>(),
+                ids[..LISTS - 1]);
+            assert_eq!(rider.sent.load(Relaxed), 0);
+            assert!(returned.iter().all(|r| r.sent.load(Relaxed) == 0));
+            assert!(take().is_empty());
+            for (slot, payload) in payloads.iter().enumerate() { payload.verify(round, slot); }
+            idle = returned;
+            idle.push(rider);
+            flying = still;
+            println!("RIDER_RELAY_LIFECYCLE round={round} riders={LISTS} exact_bytes={} full_wait=1", LISTS * WIDTH * HEIGHT * 4);
         }
     }
 }
