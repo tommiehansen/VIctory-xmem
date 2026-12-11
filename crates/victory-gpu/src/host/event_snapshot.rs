@@ -382,14 +382,20 @@ mod tests {
             super::super::settle_for_fence();
         }
         let deadline = Instant::now() + Duration::from_secs(5);
-        while weak.upgrade().is_some() {
-            if Instant::now() >= deadline { std::process::abort(); }
+        // Arc's strong count can reach zero before the resource and Charge
+        // destructors finish on the recycler thread. Require both witnesses.
+        while weak.upgrade().is_some() || LIVE.load(Ordering::Acquire) != before {
+            if Instant::now() >= deadline {
+                eprintln!("detached charge still live: {}", LIVE.load(Ordering::Acquire));
+                std::process::abort();
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(LIVE.load(Ordering::Acquire), before);
         empty.reset();
         stop.send(()).unwrap();
         watchdog.join().unwrap();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(LIVE.load(Ordering::Acquire), before);
     }
 
 }
