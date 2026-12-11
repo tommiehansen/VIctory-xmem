@@ -292,6 +292,46 @@ pub struct Layout {
     xor: u32,
 }
 
+type ColumnRun = (usize, usize, usize);
+
+/// A run depends only on these immutable column-address inputs, not the
+/// backing bytes, row, slice, pitch, or base swizzle.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ColumnKey {
+    flips: [u32; COORD_BITS],
+    block_width: u32,
+    alignment: u64,
+    width: u32,
+    tail_x: u32,
+    element_bytes: u32,
+}
+
+thread_local! {
+    static COLUMN_RUNS: std::cell::RefCell<Vec<(ColumnKey, Vec<ColumnRun>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_column_runs<R>(
+    key: ColumnKey,
+    make: impl FnOnce() -> Vec<ColumnRun>,
+    use_runs: impl FnOnce(&[ColumnRun]) -> R,
+) -> R {
+    COLUMN_RUNS.with(|cell| {
+        let Ok(mut cache) = cell.try_borrow_mut() else {
+            return use_runs(&make());
+        };
+        if let Some(i) = cache.iter().position(|(k, _)| *k == key) {
+            return use_runs(&cache[i].1);
+        }
+        let runs = make();
+        if cache.len() == 4 {
+            cache.remove(0);
+        }
+        cache.push((key, runs));
+        use_runs(&cache.last().unwrap().1)
+    })
+}
+
 const MAX_MIPS: u32 = 16;
 
 /// The largest width, height and depth (or array size) accepted, in texels.
@@ -784,21 +824,25 @@ impl Layout {
         // including mip tails: no run reaches the lowest bit a row may flip,
         // since that bit is the row's own, which no column sets (checked for
         // every pattern by `rows_flip_a_low_bit_of_their_own`).
-        let mut runs = Vec::new();
-        if let Some(flips) = &self.flips {
-            let mut first_linear = 0;
-            let mut first_tiled = self.column(flips, m, 0) as usize;
-            for x in 1..m.width {
-                let offset = self.column(flips, m, x) as usize;
-                let at = x as usize * n;
-                if offset != first_tiled + (at - first_linear) {
-                    runs.push((first_tiled, first_linear, at - first_linear));
-                    first_tiled = offset;
-                    first_linear = at;
+        let make_runs = || {
+            let mut runs = Vec::new();
+            if let Some(flips) = &self.flips {
+                let mut first_linear = 0;
+                let mut first_tiled = self.column(flips, m, 0) as usize;
+                for x in 1..m.width {
+                    let offset = self.column(flips, m, x) as usize;
+                    let at = x as usize * n;
+                    if offset != first_tiled + (at - first_linear) {
+                        runs.push((first_tiled, first_linear, at - first_linear));
+                        first_tiled = offset;
+                        first_linear = at;
+                    }
                 }
+                runs.push((first_tiled, first_linear, bytes - first_linear));
             }
-            runs.push((first_tiled, first_linear, bytes - first_linear));
-        }
+            runs
+        };
+        let copy = |runs: &[ColumnRun]| {
         // A mip can end partway through the last run. Check the other runs
         // once so each row can copy them as fixed-size chunks.
         let (body, last) = runs.split_at(runs.len().saturating_sub(1));
@@ -825,7 +869,7 @@ impl Layout {
                 }
                 if xor & columns != 0 {
                     // XOR modes: the row flips bits the columns set too.
-                    for &(tiled, linear, len) in &runs {
+                    for &(tiled, linear, len) in runs {
                         copy_run::<DETILE>(
                             src,
                             dst,
@@ -852,6 +896,25 @@ impl Layout {
             }
         }
         Ok(())
+        };
+        // Shallow mips pay a larger share of their copy cost to build the
+        // column plan. Limit per-thread storage to four plans of <=4096 runs.
+        if let Some(flips) = &self.flips
+            && (128..=4096).contains(&m.width)
+            && m.height <= 128
+        {
+            let key = ColumnKey {
+                flips: flips[0],
+                block_width: self.block[0],
+                alignment: self.alignment,
+                width: m.width,
+                tail_x: m.tail.map_or(0, |t| t.x),
+                element_bytes: self.desc.element_bytes,
+            };
+            with_column_runs(key, make_runs, copy)
+        } else {
+            copy(&make_runs())
+        }
     }
 }
 
@@ -2097,6 +2160,42 @@ mod tests {
         let l = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_4KB_R_X)).unwrap();
         assert!(!l.addressable());
         assert_eq!(l.offset(0, 0, 0, 0), Err(Error::Unsupported));
+    }
+
+    #[test]
+    fn bounded_column_memo_matches_element_addresses() {
+        COLUMN_RUNS.with(|c| c.borrow_mut().clear());
+        for width in [128, 129, 511, 2048, 4096, 4097] {
+            for swizzle in [Swizzle::SW_4KB_S, Swizzle::SW_64KB_D_X] {
+                for bpe in [1, 4, 16] {
+                    let l = Layout::new(&desc(width, 5, 1, bpe, swizzle)).unwrap();
+                    let tiled: Vec<u8> = (0..l.size).map(|i| (i ^ (i >> 8) ^ (i >> 16)) as u8).collect();
+                    let row = width as usize * bpe as usize + 7;
+                    let mut want = vec![0x5a; row * 5];
+                    for y in 0..5 {
+                        for x in 0..width {
+                            let off = l.offset(0, x, y, 0).unwrap() as usize;
+                            let dst = y as usize * row + x as usize * bpe as usize;
+                            want[dst..dst+bpe as usize].copy_from_slice(&tiled[off..off+bpe as usize]);
+                        }
+                    }
+                    for _ in 0..3 {
+                        let mut got = vec![0x5a; row * 5];
+                        l.detile(&tiled, 0, 0, &mut got, row, 0).unwrap();
+                        assert_eq!(got, want);
+                        let mut retiled = vec![0x33; l.size as usize];
+                        l.tile(&got, 0, 0, &mut retiled, row, 0).unwrap();
+                        for y in 0..5 {
+                            for x in 0..width {
+                                let off = l.offset(0, x, y, 0).unwrap() as usize;
+                                assert_eq!(retiled[off..off+bpe as usize], tiled[off..off+bpe as usize]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        COLUMN_RUNS.with(|c| assert_eq!(c.borrow().len(), 4));
     }
 
     /// Detile speed per mode on one core:
