@@ -3300,3 +3300,74 @@ mod tests {
         }
     }
 }
+
+
+#[cfg(all(test, windows))]
+mod submission_membership_baseline_tests {
+	use super::*;
+	use std::time::Instant;
+
+	#[test]
+	#[ignore = "physical actual submission membership baseline"]
+	fn real_detach_membership_profile() {
+		let null = std::ptr::null();
+		let mut allocator = null;
+		assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+		let release = |object: This| crate::object::release(object);
+		let mut objects: Vec<This> = Vec::new();
+		for _ in 0..128 {
+			let mut object = null;
+			assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut object), S_OK);
+			assert_eq!(close(object), S_OK);
+			objects.push(object);
+		}
+		for count in [1usize, 2, 4, 8, 16, 32, 64, 128] {
+			for scenario in ["unique", "half_repeated", "all_repeated", "null_mixed"] {
+				let mut submitted = objects[..count].to_vec();
+				match scenario {
+					"half_repeated" => submitted.extend(objects[..count].iter().step_by(2).copied()),
+					"all_repeated" => submitted.extend_from_slice(&objects[..count]),
+					"null_mixed" => submitted.extend(std::iter::repeat_n(null, count)),
+					_ => {}
+				};
+				let nulls = submitted.iter().filter(|s| s.is_null()).count();
+				let duplicates = submitted.len() - nulls - count;
+				let expected: Vec<usize> = (0..count).chain(match scenario {
+					"half_repeated" => (0..count).step_by(2).collect::<Vec<_>>(),
+					"all_repeated" => (0..count).collect::<Vec<_>>(),
+					_ => Vec::new()
+				}).collect();
+				let start = Instant::now();
+				let (detached, order) = detach(&submitted);
+				let elapsed = start.elapsed().as_nanos();
+				assert_eq!(order, expected, "detach order {scenario} {count}");
+				assert_eq!(detached.len(), count, "detach unique {scenario} {count}");
+				recycle(detached, &order);
+				for &object in &objects[..count] {
+					assert_eq!(reset(object, allocator, null), S_OK);
+					assert_eq!(close(object), S_OK);
+				}
+				let start = Instant::now();
+				let mut parts = detach_parts(&submitted);
+				let cut_elapsed = start.elapsed().as_nanos();
+				assert_eq!(parts.len(), 1, "no-wait parts {scenario} {count}");
+				let (_waits, detached, order) = parts.pop().unwrap();
+				assert_eq!(order, expected, "parts order {scenario} {count}");
+				assert_eq!(detached.len(), count, "parts unique {scenario} {count}");
+				recycle(detached, &order);
+				for &object in &objects[..count] {
+					assert_eq!(reset(object, allocator, null), S_OK);
+					assert_eq!(close(object), S_OK);
+				}
+				println!(
+					"SUBMISSION_MEMBERSHIP_BASELINE scenario={scenario} unique={count} total={} duplicates={duplicates} nulls={nulls} detach_ns={elapsed} parts_ns={cut_elapsed} exact=1",
+					submitted.len()
+				);
+			}
+		}
+		for object in objects {
+			assert_eq!(release(object), 0);
+		}
+		assert_eq!(release(allocator), 0);
+	}
+}
