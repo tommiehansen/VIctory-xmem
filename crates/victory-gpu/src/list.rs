@@ -561,16 +561,34 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    const INDEX_AFTER: usize = 32;
+    type Index = std::collections::HashMap<
+        usize,
+        usize,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >;
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
     let mut seen: Vec<(This, Option<(usize, usize)>)> = Vec::new();
+    let mut seen_index: Option<Index> = None;
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(&(_, at)) = seen.iter().find(|(t, _)| *t == this) {
-            match at {
+        if seen_index.is_none() && seen.len() > INDEX_AFTER {
+            seen_index = Some(
+                seen.iter().enumerate()
+                    .map(|(i, &(t, _))| (t as usize, i))
+                    .collect(),
+            );
+        }
+        let prior = match &seen_index {
+            Some(by_this) => by_this.get(&(this as usize)).copied(),
+            None => seen.iter().position(|&(t, _)| t == this),
+        };
+        if let Some(i) = prior {
+            match seen[i].1 {
                 Some((entry, place)) if entry + 1 == parts.len() => parts[entry].2.push(place),
                 _ => {
                     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -628,6 +646,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             taken.push(detached);
             last = Some((entry, place));
         }
+        if let Some(by_this) = &mut seen_index {
+            by_this.insert(this as usize, seen.len());
+        }
         seen.push((this, if single { last } else { None }));
     }
     // (The first entry is empty if the first list begins with a wait.)
@@ -640,13 +661,31 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 /// its next reset: what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    const INDEX_AFTER: usize = 32;
+    type Index = std::collections::HashMap<
+        usize,
+        usize,
+        std::hash::BuildHasherDefault<crate::host::AddressHash>,
+    >;
     let mut taken: Vec<(This, Detached)> = Vec::new();
     let mut order = Vec::new();
+    let mut taken_index: Option<Index> = None;
     for &this in lists {
         if this.is_null() {
             continue;
         }
-        if let Some(i) = taken.iter().position(|(t, _)| *t == this) {
+        if taken_index.is_none() && taken.len() > INDEX_AFTER {
+            taken_index = Some(
+                taken.iter().enumerate()
+                    .map(|(i, &(t, _))| (t as usize, i))
+                    .collect(),
+            );
+        }
+        let prior = match &taken_index {
+            Some(by_this) => by_this.get(&(this as usize)).copied(),
+            None => taken.iter().position(|(t, _)| *t == this),
+        };
+        if let Some(i) = prior {
             order.push(i);
             continue;
         }
@@ -666,6 +705,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             (host, uploads, state)
         };
         order.push(taken.len());
+        if let Some(by_this) = &mut taken_index {
+            by_this.insert(this as usize, taken.len());
+        }
         taken.push((
             this,
             Detached {
