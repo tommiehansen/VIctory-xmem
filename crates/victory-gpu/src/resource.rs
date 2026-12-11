@@ -1206,6 +1206,7 @@ pub(crate) struct HostTexture {
     /// Castable formats accepted by `CreateCommittedResource3` for this host
     /// texture (DXGI format numbers).
     pub(crate) casts: Vec<u32>,
+    pub(crate) independently_committed: bool,
     piece: Option<crate::pool::Piece>,
     leaving_alone: std::sync::atomic::AtomicBool,
 }
@@ -2173,7 +2174,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
                 &r.host.castable,
             ),
         };
-        let Some((texture, castable_r9g9b9e5, casts, override_state)) = texture else {
+        let Some((texture, castable_r9g9b9e5, casts, override_state, independently_committed)) = texture else {
             // Do not permanently poison `r.host.refused` on transient OOM
             // (`upload_refused()`), otherwise the texture stays stuck on its
             // neutral grey/white fallback forever even after VRAM recovers.
@@ -2200,6 +2201,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         let mut host = HostTexture::new(texture, state);
         host.castable_r9g9b9e5 = castable_r9g9b9e5;
         host.casts = casts;
+        host.independently_committed = independently_committed;
         host.base = base;
         host.grown.store(r.host.grown.swap(false, Relaxed), Relaxed);
         if base > 0 {
@@ -4427,6 +4429,17 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 
 #[cfg(windows)]
 impl HostTexture {
+    #[cfg(test)]
+    pub(crate) fn test_twin_backing(desc: &ResourceDesc, reserved: bool, allow_pool: bool) -> Option<std::sync::Arc<Self>> {
+        let (texture, castable, casts, state, independently_committed) =
+            host_texture_in(desc, 0, std::ptr::null(), reserved, true, allow_pool, &[])?;
+        let mut copy = Self::new(texture, state.unwrap_or(0));
+        copy.castable_r9g9b9e5 = castable;
+        copy.casts = casts;
+        copy.independently_committed = independently_committed;
+        Some(std::sync::Arc::new(copy))
+    }
+
     pub(crate) fn flags(&self) -> u32 {
         self.flags
     }
@@ -4483,6 +4496,7 @@ impl HostTexture {
             gpu_written: crate::texture::GpuWritten::of(&desc),
             castable_r9g9b9e5: false,
             casts: Vec::new(),
+            independently_committed: false,
             piece,
             leaving_alone: Default::default(),
         }
@@ -4687,6 +4701,7 @@ fn host_texture_in(
     bool,
     Vec<u32>,
     Option<u32>,
+    bool,
 )> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -4766,7 +4781,7 @@ fn host_texture_in(
                 d.width, d.height, d.format, d.flags
             )
         });
-        return Some((t, false, Vec::new(), None));
+        return Some((t, false, Vec::new(), None, false));
     }
     if !grow {
         return None;
@@ -4933,7 +4948,7 @@ fn host_texture_in(
             )
         });
     }
-    texture.map(|t| (t, castable_r9g9b9e5, applied_casts, override_state))
+    texture.map(|t| (t, castable_r9g9b9e5, applied_casts, override_state, !reserved && made.is_ok()))
 }
 
 /// A texture's console memory and description; `None` for buffers.
@@ -8015,11 +8030,12 @@ float4 lit() : SV_Target { return 1.0; }
                 flags,
             };
             assert!(can_cast_r9g9b9e5(&desc));
-            let (texture, castable, _casts, override_state) =
+            let (texture, castable, _casts, override_state, committed) =
                 host_texture_in(&desc, 0, std::ptr::null(), false, true, true, &[])
                     .expect("castable R32_UINT texture");
             assert!(castable, "expected CreateCommittedResource3 castable path for flags={flags}");
             assert_eq!(override_state, Some(0));
+            assert!(committed);
             let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
                 ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -8174,26 +8190,29 @@ float4 lit() : SV_Target { return 1.0; }
             layout: 0,
             flags: 0,
         };
-        let (committed, _, _, _) =
+        let (committed, _, _, _, independent) =
             host_texture_in(&sampled_desc, 0, std::ptr::null(), false, true, false, &[])
                 .expect("committed sampled texture");
+        assert_eq!(independent, true);
         assert!(
             crate::pool::fresh(&committed),
             "committed sampled texture must register via pool::made_now for UTCL2 deferral"
         );
 
-        let (reserved, _, _, _) =
+        let (reserved, _, _, _, independent) =
             host_texture_in(&sampled_desc, 0, std::ptr::null(), true, true, false, &[])
                 .expect("reserved sampled texture");
+        assert_eq!(independent, false);
         assert!(
             crate::pool::fresh(&reserved),
             "reserved sampled texture must register via pool::made_now for UTCL2 deferral"
         );
 
         let target_desc = ResourceDesc { flags: 1 /* TARGET */, ..sampled_desc };
-        let (target, _, _, _) =
+        let (target, _, _, _, independent) =
             host_texture_in(&target_desc, 0, std::ptr::null(), false, true, false, &[])
                 .expect("committed render target");
+        assert_eq!(independent, true);
         assert!(
             !crate::pool::fresh(&target),
             "render targets must not defer descriptor publication"

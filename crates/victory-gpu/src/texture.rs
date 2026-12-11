@@ -445,9 +445,10 @@ type TwinPart = (
 /// The buffer [`twin_copy`] copies through, with the two host copies it was
 /// made for (their addresses) and every level and layer of the view's.
 struct Twin {
-    from: usize,
-    to: usize,
-    buffer: ID3D12Resource,
+    from: u64,
+    to: u64,
+    levels: u32,
+    buffer: Option<ID3D12Resource>,
     parts: Vec<TwinPart>,
 }
 
@@ -483,34 +484,14 @@ pub(crate) fn twin_copy(
         crate::resource::want_level(placed, 0);
     }
     let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
     let Some(host) = host() else { return false };
-    let (to_key, from_key) = (to.as_raw() as usize, from.as_raw() as usize);
-    let kept = {
-        let map = TWINS.lock().unwrap_or_else(|e| e.into_inner());
-        map.as_ref()
-            .and_then(|map| map.get(&(placed as usize)))
-            .filter(|twin| twin.from == from_key && twin.to == to_key)
-            .cloned()
-    };
-    let (twin, made) = match kept {
-        Some(twin) => (twin, false),
-        None => {
-            let Some(twin) = twin_parts(host, placed, source, from, to, levels) else {
-                return false;
-            };
-            let twin = Arc::new(twin);
-            TWINS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get_or_insert_with(HashMap::new)
-                .insert(placed as usize, twin.clone());
-            (twin, true)
-        }
+    let Some((twin, made)) = twin_buffer(host, placed as usize, &from, &to, levels) else {
+        return false;
     };
     let parts: Vec<&TwinPart> = match source_sub {
         Some(sub) if !first && !made => match twin.parts.iter().find(|part| part.0 == sub) {
@@ -522,6 +503,56 @@ pub(crate) fn twin_copy(
     };
     crate::list::ensure_state(list, source, COPY_SOURCE);
     crate::list::ensure_state(list, placed, COPY_DEST);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("twin copy of {source:?} subresource {source_sub:?} into {placed:?} ({} parts)", parts.len()));
+    record_twin_parts(&list.list, &twin, &from.texture, &to.texture, &parts);
+    list.ran(crate::waits::COPIES);
+    if let Some(buffer) = &twin.buffer {
+        list.keep(buffer);
+    }
+    host_written_view(placed);
+    // The slots that show the view are made again once the copy has run:
+    // its host copy may be a new one, made whole above.
+    if made && let Some((at, _)) = crate::resource::texture_memory(placed) {
+        crate::descriptor::host::levels_changed_after(at as u64);
+    }
+    true
+}
+
+fn direct_twin_enabled() -> bool {
+    static DIRECT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DIRECT.get_or_init(|| std::env::var("VICTORY_DIRECT_TWIN_COPY").as_deref() == Ok("1"))
+}
+
+fn twin_buffer(
+    host: &crate::host::Host,
+    key: usize,
+    from: &crate::resource::HostTexture,
+    to: &crate::resource::HostTexture,
+    levels: u32,
+) -> Option<(Arc<Twin>, bool)> {
+    let kept = {
+        let map = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref().and_then(|map| map.get(&key))
+            .filter(|twin| twin.from == from.serial && twin.to == to.serial && twin.levels == levels)
+            .cloned()
+    };
+    if let Some(twin) = kept {
+        return Some((twin, false));
+    }
+    let twin = Arc::new(twin_parts(host, from, to, levels, direct_twin_enabled())?);
+    TWINS.lock().unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new).insert(key, twin.clone());
+    Some((twin, true))
+}
+
+fn record_twin_parts(
+    list: &ID3D12GraphicsCommandList,
+    twin: &Twin,
+    from: &ID3D12Resource,
+    to: &ID3D12Resource,
+    parts: &[&TwinPart],
+) {
     let part = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -530,9 +561,18 @@ pub(crate) fn twin_copy(
             SubresourceIndex: index,
         },
     };
+    // The title views intentionally alias in guest address space; they
+    // have separately committed host storage. Preserve the existing
+    // dependency/state transitions and written-subresource bookkeeping.
+    let Some(buffer)=&twin.buffer else {
+        for &&(from_sub,_,to_sub,_) in parts {
+            unsafe {list.CopyTextureRegion(&part(to,to_sub),0,0,0,&part(from,from_sub),None);}
+        }
+        return;
+    };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&twin.buffer) },
+        pResource: unsafe { std::mem::transmute_copy(buffer) },
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: *row,
@@ -543,41 +583,39 @@ pub(crate) fn twin_copy(
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| {
-        format!(
-            "twin copy of {source:?} subresource {source_sub:?} into {placed:?} ({} parts)",
-            parts.len()
-        )
-    });
     // SAFETY: an open list and live resources in the states set above; the
     // buffer holds every part's rows and rests in the common state between
     // copies, as in `alias`.
     unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&twin.buffer, common, written)]);
-        for &&(from_sub, ref of_written, _, _) in &parts {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, from_sub), None);
+        list.ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
+        for &&(from_sub, ref of_written, _, _) in parts {
+            list.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, from_sub), None);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&twin.buffer, written, read)]);
-        for &&(_, _, to_sub, ref of_read) in &parts {
-            list.list
-                .CopyTextureRegion(&part(to, to_sub), 0, 0, 0, &rows(of_read), None);
+        list.ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
+        for &&(_, _, to_sub, ref of_read) in parts {
+            list.CopyTextureRegion(&part(to, to_sub), 0, 0, 0, &rows(of_read), None);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&twin.buffer, read, common)]);
+        list.ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
-    list.ran(crate::waits::COPIES);
-    list.keep(&twin.buffer);
-    host_written_view(placed);
-    // The slots that show the view are made again once the copy has run:
-    // its host copy may be a new one, made whole above.
-    if made && let Some((at, _)) = crate::resource::texture_memory(placed) {
-        crate::descriptor::host::levels_changed_after(at as u64);
-    }
-    true
+}
+
+/// Only identical single-plane typed 2D images with independently
+/// committed host memory. No typeless, depth/stencil, reserved, or pooled
+/// allocations; no format reinterpretation or mip-base differences.
+fn direct_twin_eligible(
+    from:&D3D12_RESOURCE_DESC,to:&D3D12_RESOURCE_DESC,
+    from_committed:bool,to_committed:bool,from_base:u32,to_base:u32,distinct:bool,
+)->bool {
+    from_committed && to_committed && distinct && from_base==to_base
+        && from.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && to.Dimension==from.Dimension && from.Format==to.Format
+        && matches!(from.Format.0,28|29|71|72|74|75|77|78|80|81|83|84|95|96|98|99)
+        && from.Width==to.Width && from.Height==to.Height
+        && from.DepthOrArraySize==to.DepthOrArraySize && from.MipLevels==to.MipLevels
+        && from.SampleDesc.Count==1 && to.SampleDesc.Count==1
+        && from.SampleDesc.Quality==0 && to.SampleDesc.Quality==0
+        && from.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0==0
+        && to.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0==0
 }
 
 /// The parts and the buffer of [`twin_copy`] for host copies `from` (of
@@ -586,14 +624,13 @@ pub(crate) fn twin_copy(
 /// than `from`, and each pair of parts laid out alike. `None` if not.
 fn twin_parts(
     host: &crate::host::Host,
-    placed: This,
-    source: This,
-    from: &ID3D12Resource,
-    to: &ID3D12Resource,
+    from: &crate::resource::HostTexture,
+    to: &crate::resource::HostTexture,
     levels: u32,
+    direct_enabled: bool,
 ) -> Option<Twin> {
     // SAFETY: live textures.
-    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let (of_from, of_to) = unsafe { (from.texture.GetDesc(), to.texture.GetDesc()) };
     // (A volume's slices are one part.)
     let layers = |d: &D3D12_RESOURCE_DESC| {
         if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -662,16 +699,19 @@ fn twin_parts(
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
         }
     }
-    let buffer = host.uav_buffer(offset)?;
-    crate::host::name(&buffer, || {
-        format!(
-            "twin copy {}x{} f{} to f{}",
-            of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0
-        )
-    });
+    let direct = direct_enabled && direct_twin_eligible(
+        &of_from, &of_to, from.independently_committed, to.independently_committed,
+        from.base, to.base, from.texture.as_raw() != to.texture.as_raw(),
+    );
+    let buffer = if direct { None } else {
+        let buffer = host.uav_buffer(offset)?;
+        crate::host::name(&buffer, || format!("twin copy {}x{} f{} to f{}", of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0));
+        Some(buffer)
+    };
     tracing::info!(
-        view = ?placed,
-        texture = ?source,
+        view = to.serial,
+        texture = from.serial,
+        direct,
         width = of_from.Width,
         height = of_from.Height,
         parts,
@@ -681,8 +721,9 @@ fn twin_parts(
         "a view placed over a texture the host copies into: the copies go into its texture too (VICTORY_PLACED_COPIED)"
     );
     Some(Twin {
-        from: from.as_raw() as usize,
-        to: to.as_raw() as usize,
+        from: from.serial,
+        to: to.serial,
+        levels,
         buffer,
         parts: pairs,
     })
@@ -4631,5 +4672,147 @@ mod allocation_costs {
         assert_eq!(out.valid_first, 0);
         assert_eq!(out.dirty, 0b11);
         assert!(detiled.contains(&0) && detiled.contains(&1));
+    }
+}
+
+
+#[cfg(test)]
+#[test]
+#[ignore = "actual current-main D3D12 twin planning, copies and paired timing"]
+fn direct_twin_current_exact() {
+    use std::time::Instant;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let host = host().expect("native D3D12");
+    let physical = std::env::var("VICTORY_DIRECT_TWIN_TEST_AMD").as_deref() == Ok("1");
+    let adapter = host.adapter_id();
+    let vendor = u32::from_le_bytes(adapter[..4].try_into().unwrap());
+    if physical { assert_eq!(vendor, 0x1002); }
+    else { assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1")); }
+    println!("TWIN_ADAPTER vendor={vendor:04x} physical={physical}");
+    let blocks = if physical { 12 } else { 1 };
+    for format in [28u32, 71] {
+        for width in [256u32, 1024, 2048] {
+            let desc = crate::resource::ResourceDesc {
+                dimension: 3, alignment: 0, width: width.into(), height: width,
+                depth_or_array_size: 2, mip_levels: 3, format,
+                sample_count: 1, sample_quality: 0, layout: 0, flags: 0,
+            };
+            let src = crate::resource::HostTexture::test_twin_backing(&desc, false, false).unwrap();
+            let dst = crate::resource::HostTexture::test_twin_backing(&desc, false, false).unwrap();
+            assert!(src.independently_committed && dst.independently_committed);
+            let d = unsafe { src.texture.GetDesc() };
+            assert_eq!(d.Format, DXGI_FORMAT(format as i32));
+            assert!(direct_twin_eligible(&d,&d,true,true,0,0,true));
+            assert!(!direct_twin_eligible(&d,&d,false,true,0,0,true));
+            assert!(!direct_twin_eligible(&d,&d,true,false,0,0,true));
+            assert!(!direct_twin_eligible(&d,&d,true,true,1,0,true));
+            assert!(!direct_twin_eligible(&d,&d,true,true,0,0,false));
+            let mut other = d;
+            other.Width += 4;
+            assert!(!direct_twin_eligible(&d,&other,true,true,0,0,true));
+            other = d;
+            other.Format = DXGI_FORMAT(27);
+            assert!(!direct_twin_eligible(&d,&other,true,true,0,0,true));
+            let plans = [
+                twin_parts(host,&src,&dst,3,false).unwrap(),
+                twin_parts(host,&src,&dst,3,true).unwrap(),
+            ];
+            assert!(plans[0].buffer.is_some() && plans[1].buffer.is_none());
+            assert!(twin_parts(host,&src,&dst,1,true).is_none());
+            let key = dst.serial as usize;
+            let (cached,made) = twin_buffer(host,key,&src,&dst,3).unwrap();
+            assert!(made && cached.buffer.is_none() == direct_twin_enabled());
+            let (again,made) = twin_buffer(host,key,&src,&dst,3).unwrap();
+            assert!(!made && Arc::ptr_eq(&again,&cached));
+            assert!(twin_buffer(host,key,&src,&dst,1).is_none());
+            let replacement = crate::resource::HostTexture::test_twin_backing(&desc,false,false).unwrap();
+            let (changed,made) = twin_buffer(host,key,&src,&replacement,3).unwrap();
+            assert!(made && !Arc::ptr_eq(&changed,&cached) && changed.to == replacement.serial);
+            TWINS.lock().unwrap().as_mut().unwrap().remove(&key);
+            let mut fp = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 6];
+            let mut rows = [0u32;6];
+            let mut row_bytes = [0u64;6];
+            let mut bytes = 0u64;
+            unsafe { host.device.GetCopyableFootprints(&d,0,6,0,Some(fp.as_mut_ptr()),Some(rows.as_mut_ptr()),Some(row_bytes.as_mut_ptr()),Some(&mut bytes)); }
+            let (upload,data) = host.texture_staging(bytes).unwrap();
+            let readback = host.read_back_buffer(bytes).unwrap();
+            let part = |texture: &ID3D12Resource, i: usize| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(texture) },
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+            };
+            let placed = |buffer: &ID3D12Resource, i: usize| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp[i] },
+            };
+            let cd = D3D12_RESOURCE_STATE_COPY_DEST;
+            let cs = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            let common = D3D12_RESOURCE_STATE_COMMON;
+            let init = host.new_list().unwrap();
+            unsafe { init.list.ResourceBarrier(&[crate::host::transition(&src.texture,common,cd),crate::host::transition(&dst.texture,common,cd)]); }
+            init.close();
+            host.execute(&[&init]);
+            let mut expected = vec![0u8; bytes as usize];
+            for block in 0..blocks {
+                let order = match block % 4 {
+                    0 => [0,1,1,0,2,3], 1 => [1,0,0,1,3,2],
+                    2 => [2,3,0,1,1,0], _ => [3,2,1,0,0,1],
+                };
+                let selected: Vec<usize> = if block % 3 == 0 { (0..6).collect() }
+                    else if block % 3 == 1 { vec![1,5] } else { vec![0,3] };
+                let mut times = [0u128;6];
+                for (slot, &arm) in order.iter().enumerate() {
+                    let mode = usize::from(arm == 1);
+                    for &i in &selected {
+                        for y in 0..rows[i] as usize {
+                            let at = fp[i].Offset as usize + y * fp[i].Footprint.RowPitch as usize;
+                            let len = row_bytes[i] as usize;
+                            for x in 0..len {
+                                expected[at+x] = (x.wrapping_mul(73) ^ y ^ (i*19) ^ (block*29) ^ slot) as u8;
+                            }
+                            unsafe { std::ptr::copy_nonoverlapping(expected[at..].as_ptr(),data.add(at),len); }
+                        }
+                    }
+                    let fill = host.new_list().unwrap();
+                    unsafe {
+                        for &i in &selected { fill.list.CopyTextureRegion(&part(&src.texture,i),0,0,0,&placed(&upload,i),None); }
+                        fill.list.ResourceBarrier(&[crate::host::transition(&src.texture,cd,cs)]);
+                    }
+                    fill.close(); host.execute(&[&fill]);
+                    let list = host.new_list().unwrap();
+                    let plan = &plans[mode];
+                    let parts: Vec<_> = selected.iter().map(|&i| &plan.parts[i]).collect();
+                    let start = Instant::now();
+                    record_twin_parts(&list.list,plan,&src.texture,&dst.texture,&parts);
+                    if let Some(buffer) = &plan.buffer { list.keep(buffer); }
+                    list.close(); host.execute(&[&list]);
+                    times[slot] = start.elapsed().as_nanos();
+                    let verify = host.new_list().unwrap();
+                    unsafe {
+                        verify.list.ResourceBarrier(&[crate::host::transition(&dst.texture,cd,cs)]);
+                        for i in 0..6 { verify.list.CopyTextureRegion(&placed(&readback,i),0,0,0,&part(&dst.texture,i),None); }
+                        verify.list.ResourceBarrier(&[crate::host::transition(&src.texture,cs,cd),crate::host::transition(&dst.texture,cs,cd)]);
+                    }
+                    verify.close(); host.execute(&[&verify]);
+                    unsafe {
+                        host.device.GetDeviceRemovedReason().unwrap();
+                        let mut out = std::ptr::null_mut();
+                        readback.Map(0,None,Some(&mut out)).unwrap();
+                        let out = out.cast::<u8>();
+                        for i in 0..6 {
+                            for y in 0..rows[i] as usize {
+                                let at = fp[i].Offset as usize + y * fp[i].Footprint.RowPitch as usize;
+                                let len = row_bytes[i] as usize;
+                                assert_eq!(std::slice::from_raw_parts(out.add(at),len),&expected[at..at+len]);
+                            }
+                        }
+                        readback.Unmap(0,None);
+                    }
+                }
+                println!("TWIN_BLOCK format={format} width={width} block={block} order={order:?} ns={times:?} copied={} exact=1",selected.len());
+            }
+            println!("TWIN_COMPLETE format={format} width={width} blocks={blocks} physical={physical} exact=1");
+        }
     }
 }
