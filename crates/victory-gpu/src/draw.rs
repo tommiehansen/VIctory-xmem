@@ -132,6 +132,13 @@ pub(crate) struct IndexView {
     format: u32,
 }
 
+#[cfg(test)]
+impl IndexView {
+    pub(crate) fn for_test(address: u64, size: u32, format: u32) -> Self {
+        Self { address, size, format }
+    }
+}
+
 // Only direct indexed draws have CPU-known index intervals. Unknown formats,
 // invalid ranges and indirect arguments retain the full-view request.
 fn index_demand_range(view: IndexView, direct: Option<(u32, u32)>) -> (u64, u64) {

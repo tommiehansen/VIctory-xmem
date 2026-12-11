@@ -2405,6 +2405,206 @@ mod tests {
         at
     }
 
+
+    /// Actual State::draw_indexed raster activation, without title shaders.
+    #[test]
+    #[ignore = "requires physical AMD GPU, patched RADV and VICTORY_PAGES=1"]
+    fn sgm_index_demand_raster_exact() {
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::s;
+        let mode = std::env::var("VICTORY_BOUNDED_INDEX_DEMAND").unwrap();
+        assert!(mode == "0" || mode == "1");
+        let bounded = mode == "1";
+        let stride: usize = std::env::var("SGM_INDEX_STRIDE").unwrap().parse().unwrap();
+        let format = match stride {
+            2 => DXGI_FORMAT_R16_UINT,
+            4 => DXGI_FORMAT_R32_UINT,
+            _ => panic!("unsupported index stride"),
+        };
+        let um = get().expect("requires actual unified memory");
+        assert!(um.paging() && demand::on());
+        let host = crate::host::host().expect("requires D3D12");
+        let bytes = 4 << 20;
+        let (id, _) = pool(bytes as u64, false, true).expect("physical pool");
+        let window = pool_to_card(id).expect("64 KiB demand conversion");
+        assert!(is_demand_pool(id));
+        let aliases = [title_range(bytes), title_range(bytes)];
+        for at in aliases {
+            assert!(alias(id, 0, bytes, at));
+            span(at, bytes);
+            mirror_over(at as u64, bytes as u64).expect("actual mirror");
+        }
+        let pages = [3usize, 5, 11];
+        {
+            let _hold = hold_window(window, bytes);
+            window_written(window, bytes);
+            unsafe {
+                std::ptr::write_bytes(window as *mut u8, 0xff, bytes);
+                for (i, page) in pages.into_iter().enumerate() {
+                    let at = window + page * K64;
+                    for k in 0..3 {
+                        let value = (3 * i + k) as u32;
+                        if stride == 2 {
+                            ((at + k * stride) as *mut u16).write(value as u16);
+                        } else {
+                            ((at + k * stride) as *mut u32).write(value);
+                        }
+                    }
+                }
+                std::sync::atomic::fence(Ordering::SeqCst);
+            }
+        }
+        assert!((0..bytes).step_by(K64).all(|off| !window_on_card(window + off, K64)));
+        const SHADER: &str = r#"
+struct V { float4 pos : SV_Position; nointerpolation float value : TEXCOORD0; };
+[RootSignature("RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)")]
+V corner(uint i : SV_VertexID) {
+    V v;
+    uint k = i % 3;
+    v.pos = float4(k == 1 ? 3.0 : -1.0, k == 2 ? 3.0 : -1.0, 0.0, 1.0);
+    v.value = i < 9 ? float((i / 3 + 1) * 64) / 255.0 : 0.0;
+    return v;
+}
+float lit(V v) : SV_Target { return v.value; }
+"#;
+        let vs = crate::host::compile(SHADER, s!("corner"), s!("vs_5_1")).unwrap();
+        let ps = crate::host::compile(SHADER, s!("lit"), s!("ps_5_1")).unwrap();
+        let code = |b: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: b.as_ptr().cast(), BytecodeLength: b.len(),
+        };
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
+        let mut formats = [DXGI_FORMAT_UNKNOWN; 8];
+        formats[0] = DXGI_FORMAT_R8_UNORM;
+        let (root, pso) = unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &vs[..]).unwrap();
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: code(&vs), PS: code(&ps), BlendState: blend,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(), ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1, RTVFormats: formats,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = host.device.CreateGraphicsPipelineState(&desc).unwrap();
+            (root, pso)
+        };
+        let pipe = crate::pipeline::host::HostPipeline {
+            compute: false, mesh: false, pso, root, stages: Vec::new(),
+            run_stages: crate::waits::DRAWS, uav_stages: 0, slots: 0, inputs: Vec::new(),
+            rects: false, samples: 1, sample_mask: u32::MAX,
+            name: "sgm index raster fixture".into(), state: String::new(),
+        };
+        let target = unsafe {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 4, Height: 4,
+                DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_R8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut made).unwrap();
+            made.unwrap()
+        };
+        let back = host.read_back_buffer(4 * 1024).unwrap();
+        let rtv = host.rtv(Some(&target), None);
+        let list = host.new_list().unwrap();
+        crate::pipeline::with_host_pipeline_for_test(pipe, |pipeline| {
+            let mut state = crate::draw::State::default();
+            state.set_pipeline(pipeline);
+            state.set_topology(&list, 4);
+            state.set_viewports(&list, &[D3D12_VIEWPORT {
+                Width: 4.0, Height: 4.0, MaxDepth: 1.0, ..Default::default()
+            }]);
+            state.set_scissors(&list, &[RECT { left: 0, top: 0, right: 4, bottom: 4 }]);
+            let bind = |state: &mut crate::draw::State, at: usize| {
+                state.set_index_buffer(Some(&crate::draw::IndexView::for_test(
+                    at as u64, bytes as u32, format.0 as u32)));
+            };
+            bind(&mut state, aliases[0]);
+            for draw in 0..4 {
+                // Three distinct index offsets; the second reuses the cached binding.
+                // The fourth rebinds the other alias and draws the first offset again.
+                if draw == 3 { bind(&mut state, aliases[1]); }
+                let page = pages[draw % 3];
+                unsafe {
+                    list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                    list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                }
+                state.draw_indexed(&list, 3, 1, (page * K64 / stride) as u32, 0, 0);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&target) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: unsafe { std::mem::transmute_copy(&back) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: draw as u64 * 1024, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8_UNORM, Width: 4, Height: 4, Depth: 1, RowPitch: 256,
+                        }
+                    }},
+                };
+                unsafe {
+                    list.list.ResourceBarrier(&[crate::host::transition(&target,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                    list.list.ResourceBarrier(&[crate::host::transition(&target,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                }
+            }
+            list.close();
+            // The production draw should have requested exactly the touched pages.
+            let expected = |page: usize| !bounded || pages.contains(&page);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while !(0..bytes / K64).all(|page|
+                !expected(page) || window_on_card(window + page * K64, K64)) {
+                assert!(Instant::now() < deadline, "actual indexed demand timed out");
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+            for page in 0..bytes / K64 {
+                assert_eq!(window_on_card(window + page * K64, K64), expected(page),
+                    "actual draw residency page {page}");
+            }
+            let hold = hold_window(window, bytes);
+            host.execute(&[&list]);
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut ptr)).unwrap();
+                assert!(!ptr.is_null());
+                let read = std::slice::from_raw_parts(ptr.cast::<u8>(), 4096);
+                for draw in 0..4 {
+                    let expected = ((draw % 3 + 1) * 64) as u8;
+                    for row in 0..4 {
+                        let at = draw * 1024 + row * 256;
+                        assert_eq!(&read[at..at + 4], &[expected; 4], "draw {draw} row {row}");
+                    }
+                }
+                back.Unmap(0, None);
+            }
+            drop(hold);
+            list.reset();
+        });
+        drop(list);
+        pool_gone(id);
+        for at in aliases {
+            assert!(unalias(at, bytes));
+            span_gone(at);
+        }
+        assert!(um.state().pools[id as usize].is_none());
+        println!("SGM_INDEX_RASTER_EXACT bounded={bounded} stride={stride} draws=4 pixels=64 promoted_bytes={}",
+            if bounded { pages.len() * K64 } else { bytes });
+    }
+
     /// Demand index request census: use the real geometry binding and index request
     /// helpers with exact GPU copies. This is not a raster draw benchmark.
     #[test]

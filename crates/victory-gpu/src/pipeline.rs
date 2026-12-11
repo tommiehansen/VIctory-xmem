@@ -747,6 +747,23 @@ pub(crate) fn create_native_graphics(
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
 }
 
+#[cfg(all(test, windows))]
+pub(crate) fn with_host_pipeline_for_test<T>(host: host::HostPipeline, f: impl FnOnce(This) -> T) -> T {
+    let pipeline = Box::new(Pipeline {
+        object: Object::new(&FUNCTIONS),
+        packet: [0; 8],
+        host: Arc::new(make::Pending::ready_for_test(host)),
+        quad: OnceLock::new(),
+        sample_masks: OnceLock::new(),
+        coverage_pipeline: OnceLock::new(),
+        builder: false,
+        native: None,
+        shaders: Vec::new(),
+        bound: std::sync::atomic::AtomicBool::new(false),
+    });
+    f(std::ptr::from_ref(pipeline.as_ref()).cast())
+}
+
 #[cfg(windows)]
 pub(crate) fn is_native_graphics(this: This) -> bool {
     !this.is_null() && pipeline(this).native.is_some()

@@ -150,6 +150,14 @@ impl Pending {
         HostPipeline::new(&shaders, base.graphics.as_deref(), false)
     }
 
+    #[cfg(test)]
+    pub(crate) fn ready_for_test(host: HostPipeline) -> Pending {
+        let p = Pending::new(Vec::new(), None);
+        let _ = p.made.set(Some(host));
+        p.used.store(true, Ordering::Relaxed);
+        p
+    }
+
     pub(crate) fn without_host() -> Pending {
         let p = Pending::new(Vec::new(), None);
         let _ = p.made.set(None);
