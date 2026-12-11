@@ -271,6 +271,8 @@ fn reuse_mode() -> ReuseMode {
 }
 
 static REUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static TAKE_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn memory(host: &Host, size: u64, readable: bool) -> Option<Memory> {
     COUNTS[LARGEST].fetch_max(size, Ordering::Relaxed);
@@ -483,6 +485,8 @@ pub(super) fn take(
     if memory.readable {
         memory.snapshot_bytes = single.map_or(0, |(_, n)| n);
     }
+    #[cfg(test)]
+    TAKE_NANOS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }
@@ -751,5 +755,69 @@ mod immutable_send_tests {
         assert_eq!(host.log_messages(), None);
         assert_eq!(verified, 7798784);
         println!("IMMUTABLE_SEND_COMPLETE cases=8 bytes={verified}");
+    }
+
+    #[test]
+    #[ignore = "physical paired send source benchmark"]
+    fn immutable_send_reuse_timed() {
+        let mode = reuse_mode();
+        let arm = match mode { ReuseMode::Off => "off", ReuseMode::Copy => "copy", ReuseMode::Compare => "compare" };
+        let host = host().expect("D3D12 device");
+        if mode != ReuseMode::Off {
+            assert!(host.upload_in(65536, true).is_some(), "write-back upload required");
+        }
+        let mut count = 0u64;
+        let mut checked = 0u64;
+        for size in [65536usize, 1048576] {
+            let source = Watched::new(size);
+            let shadow = crate::shadow::find(source.at as u64, size as u64).expect("shadow");
+            assert!(!shadow.in_place());
+            let back = host.read_back_buffer(size as u64).expect("readback");
+            let list = host.new_list().expect("list");
+            for (shape, divisor, seed) in [("changed", 1usize, 11u8), ("mixed", 2, 77), ("repeat", 0, 149)] {
+                for frame in 0..36usize {
+                    let generation = if divisor == 0 { 0 } else { frame / divisor };
+                    let payload: Vec<u8> = (0..size).map(|i|
+                        (i as u8).wrapping_mul(17).wrapping_add(seed).wrapping_add(generation as u8)).collect();
+                    unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), source.at as *mut u8, size); }
+                    let before = REUSED.load(Ordering::Relaxed);
+                    let sent_before = crate::shadow::CARD_STATS[0].load(Ordering::Relaxed);
+                    let take_before = TAKE_NANOS.load(Ordering::Relaxed);
+                    let began = std::time::Instant::now();
+                    shadow.refresh(&list, source.at as u64, size as u64);
+                    list.keep(&shadow.buffer);
+                    list.keep(&back);
+                    unsafe { list.list.CopyBufferRegion(&back, 0, &shadow.buffer, 0, size as u64); }
+                    list.close();
+                    host.execute(&[&list]);
+                    let wall_ns = began.elapsed().as_nanos() as u64;
+                    let take_ns = TAKE_NANOS.load(Ordering::Relaxed) - take_before;
+                    let reused = REUSED.load(Ordering::Relaxed) - before;
+                    let sent = crate::shadow::CARD_STATS[0].load(Ordering::Relaxed) - sent_before;
+                    assert_eq!(sent, size as u64);
+                    let want = if mode == ReuseMode::Compare && frame > 0
+                        && (divisor == 0 || frame % divisor != 0) { size as u64 } else { 0 };
+                    assert_eq!(reused, want, "{arm} {shape} {size} {frame}");
+                    assert!(take_ns > 0 && wall_ns >= take_ns);
+                    list.reset();
+                    let mut p = std::ptr::null_mut();
+                    unsafe {
+                        back.Map(0, None, Some(&mut p)).expect("map");
+                        assert!(!p.is_null());
+                        assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), size), payload.as_slice());
+                        back.Unmap(0, None);
+                    }
+                    if frame >= 4 {
+                        count += 1;
+                        checked += size as u64;
+                        println!("SEND_TIMED arm={arm} shape={shape} size={size} sample={} take_ns={take_ns} wall_ns={wall_ns} reused={reused} sent={sent}", frame - 4);
+                    }
+                }
+            }
+        }
+        assert_eq!(count, 192);
+        assert_eq!(checked, 106954752);
+        assert_eq!(host.log_messages(), None);
+        println!("SEND_TIMED_COMPLETE arm={arm} samples={count} bytes={checked}");
     }
 }
