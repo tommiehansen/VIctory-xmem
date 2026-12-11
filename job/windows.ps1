@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = '78acce5605fbb06e36e874fd11ab516714bcf176'
+$base = 'e30bcaf694735e25edaba980d951bf23a8df00c0'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-root-table-current'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -10,7 +10,7 @@ git -C $root config core.autocrlf false
 git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git $base
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
-$fixture = '743150c2538ad76a03bf5dc03960a7dbde34c500'
+$fixture = '7d55fe9effa9c223a2308b90913dcc3810ee3101'
 if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/draw.rs').Trim() -ne $fixture) { throw 'fixture mismatch' }
 $env:VICTORY_D3D12_WARP = '1'
 Remove-Item Env:VICTORY_ROOT_TABLE_PHYSICAL -ErrorAction SilentlyContinue
