@@ -1,17 +1,17 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "2b9623af65dd9ea92f91aa20b67977a9e14ff8af",
-  "test_family": "sgm-pooled-concurrent-v1",
+  "candidate": "f05b3fc5364cb5f097cbb9f8a4c051446fb676d5",
+  "test_family": "sgm-core-cardplan-v1",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "a91f0e795b4c2a6758ce54a500a11273b523adf8",
     "crates/victory-gpu/src/list.rs": "e09fe3ae13128111123c48dc8df98a69b683b50f",
-    "crates/victory-gpu/src/host/event_snapshot.rs": "cbed2d1f2a5b7d93e7b74d12fb362241aa66a038",
+    "crates/victory-gpu/src/host/event_snapshot.rs": "daf3d7ebdc3eb696c291b58a326e6fce4e9b0e78",
     "crates/victory-gpu/src/host/send.rs": "2757ef8e7d815b5583496eb519ceed9eb18b72e7"
   },
   "inputs": {
-    "job/windows.ps1": "0d153958dbebf12546c20cd7fb128ddba47b0b1f"
+    "job/windows.ps1": "25fd06120acb94cd685b7eaf85bdf82da3131cfe"
   },
   "diagnostic_only": true,
-  "scope": "18 isolated synthetic WARP tests including concurrent eight worker snapshot capture and exact three 64MiB rounds, cap rejection and fence retention. Diagnostic only; no timing qualification."
+  "scope": "19 isolated WARP checks including actual CardPlan delayed two-generation test. No production modification or performance qualification."
 }
