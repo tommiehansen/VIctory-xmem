@@ -5,7 +5,7 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=9ae99ac8301f27b8ac9d378d1d7f50abf8ffbba4
+pin=2b9623af65dd9ea92f91aa20b67977a9e14ff8af
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-snapshot-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
@@ -13,7 +13,7 @@ git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = a91f0e795b4c2a6758ce54a500a11273b523adf8
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = e2f36eaf4af949f4da25fea094cf076b41a00959
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = cbed2d1f2a5b7d93e7b74d12fb362241aa66a038
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/list.rs)" = e09fe3ae13128111123c48dc8df98a69b683b50f
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = 2757ef8e7d815b5583496eb519ceed9eb18b72e7
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/list.rs crates/victory-gpu/src/host/event_snapshot.rs crates/victory-gpu/src/host/send.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
@@ -64,6 +64,12 @@ grep -Fx 'host::event_snapshot::tests::pooled_snapshot_mixed_budget_exact: test'
 "$out/gpu-tests.exe" --exact host::event_snapshot::tests::pooled_snapshot_mixed_budget_exact --ignored --nocapture --test-threads=1 2>&1 | tee "$out/mixed-budget.log"
 grep -F '1 passed; 0 failed' "$out/mixed-budget.log"
 test "$(grep -c 'SGM_POOL_BUDGET .*exact=1' "$out/mixed-budget.log")" -eq 3
+
+
+grep -Fx 'host::event_snapshot::tests::pooled_snapshot_concurrent_budget_exact: test' "$out/tests.txt"
+"$out/gpu-tests.exe" --exact host::event_snapshot::tests::pooled_snapshot_concurrent_budget_exact --ignored --nocapture --test-threads=1 2>&1 | tee "$out/concurrent-budget.log"
+grep -F '1 passed; 0 failed' "$out/concurrent-budget.log"
+test "$(grep -c 'SGM_POOL_CONCURRENT .*workers=8 active_peak=67108864 .*exact=1' "$out/concurrent-budget.log")" -eq 3
 
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
