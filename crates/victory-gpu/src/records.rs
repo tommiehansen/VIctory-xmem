@@ -548,6 +548,20 @@ fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
         for i in 0..overflow_n {
             descs[i] = read_canon_desc(overflow_small[i], null_tsharp);
         }
+        if overflow_n >= 3 {
+            if overflow_n <= 4 {
+                scan_small_tsharp_overflow::<false>(
+                    cells, len, tex_words, tdst_base, &overflow_small,
+                    &descs, overflow_n, min_slot, max_slot,
+                );
+            } else {
+                scan_small_tsharp_overflow::<true>(
+                    cells, len, tex_words, tdst_base, &overflow_small,
+                    &descs, overflow_n, min_slot, max_slot,
+                );
+            }
+            return;
+        }
         let small_slice = &overflow_small[..overflow_n];
         for w_idx in 0..tex_words {
             let mut mask = HEAP_COPY_HAS_TEX[w_idx].load(Acquire);
@@ -611,6 +625,62 @@ fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
         }
     }
 }
+
+// x86-64 guarantees SSE2. Only compares membership; descriptor snapshots
+// retain the same seqlock reads and publication order as the scalar path.
+#[inline]
+fn scan_small_tsharp_overflow<const HIGH: bool>(
+    cells: &[AtomicU32], len: usize, tex_words: usize, tdst_base: usize,
+    targets: &[u32; 8], descs: &[[u32; 8]; 8], n: usize,
+    min_slot: u32, max_slot: u32,
+) {
+    use std::arch::x86_64::{
+        __m128i, _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_loadu_si128,
+        _mm_movemask_ps, _mm_set1_epi32,
+    };
+    // SAFETY: targets contains eight initialized u32s; both loads fit.
+    let low = unsafe { _mm_loadu_si128(targets.as_ptr().cast::<__m128i>()) };
+    let high = if HIGH {
+        unsafe { _mm_loadu_si128(targets.as_ptr().add(4).cast::<__m128i>()) }
+    } else {
+        low
+    };
+    let valid = (1u32 << n) - 1;
+    for w_idx in 0..tex_words {
+        let mut mask = HEAP_COPY_HAS_TEX[w_idx].load(Acquire);
+        while mask != 0 {
+            let b = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let lo = ((w_idx << 6) | b) << 6;
+            let hi = (lo + 64).min(len);
+            for index in lo..hi {
+                let cslot = cells[index].load(Relaxed);
+                if cslot < min_slot || cslot > max_slot {
+                    continue;
+                }
+                // SAFETY: SSE2 is a baseline feature on x86-64.
+                let matches = unsafe {
+                    let key = _mm_set1_epi32(cslot as i32);
+                    let mut bits = _mm_movemask_ps(_mm_castsi128_ps(
+                        _mm_cmpeq_epi32(low, key),
+                    )) as u32;
+                    if HIGH {
+                        bits |= (_mm_movemask_ps(_mm_castsi128_ps(
+                            _mm_cmpeq_epi32(high, key),
+                        )) as u32) << 4;
+                    }
+                    bits & valid
+                };
+                if matches != 0 {
+                    let i = matches.trailing_zeros() as usize;
+                    // SAFETY: same mapped mirror slot and bounds as scalar scan.
+                    unsafe { write_slot_32(tdst_base + index * 32, &descs[i]) };
+                }
+            }
+        }
+    }
+}
+
 
 #[inline]
 fn in_vsharp_region(ptr: usize) -> bool {
@@ -3538,5 +3608,285 @@ mod tests {
             );
         }
         reset_tsharp_hints(OVERFLOW_CSLOT);
+    }
+}
+
+
+#[cfg(test)]
+mod tsharp_overflow_paired {
+    use super::*;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn propagate_baseline(at: usize, count: u32, cells: &[AtomicU32]) {
+        let _lock = TSHARP_SYNC.write().unwrap_or_else(|e| e.into_inner());
+        if !TSHARP_ANY_DIRTY.swap(false, AcqRel) {
+            return;
+        }
+        let len = (count as usize).min(cells.len());
+        if len == 0 {
+            // Still drain the dirty bits so they don't linger.
+            for (l1_idx, l1_word) in TSHARP_DIRTY_L1.iter().enumerate() {
+                if l1_word.load(Relaxed) == 0 {
+                    continue;
+                }
+                let mut l1_bits = l1_word.swap(0, AcqRel);
+                while l1_bits != 0 {
+                    let b = l1_bits.trailing_zeros() as usize;
+                    l1_bits &= l1_bits - 1;
+                    TSHARP_DIRTY_CSLOTS[(l1_idx << 6) | b].swap(0, AcqRel);
+                }
+            }
+            return;
+        }
+        let slots = tsharp_slots();
+        let null_tsharp = crate::descriptor::host::tsharp_null_desc();
+        let tdst_base = at + victory_shader::emit::TSHARP_DELTA as usize * 32;
+        let mut overflow_small = [0u32; 8];
+        let mut overflow_n = 0usize;
+        let mut overflow_extra: Vec<u32> = Vec::new();
+        let mut min_slot = u32::MAX;
+        let mut max_slot = 0u32;
+        for (l1_idx, l1_word) in TSHARP_DIRTY_L1.iter().enumerate() {
+            if l1_word.load(Relaxed) == 0 {
+                continue;
+            }
+            let mut l1_bits = l1_word.swap(0, AcqRel);
+            while l1_bits != 0 {
+                let b = l1_bits.trailing_zeros() as usize;
+                l1_bits &= l1_bits - 1;
+                let w_idx = (l1_idx << 6) | b;
+                let mut bits = TSHARP_DIRTY_CSLOTS[w_idx].swap(0, AcqRel);
+                let base = (w_idx as u32) << 6;
+                while bits != 0 {
+                    let cslot = base + bits.trailing_zeros();
+                    bits &= bits - 1;
+                    let slot = &slots[cslot as usize];
+                    let hlen = slot.hint_len.load(Acquire);
+                    if hlen < TSHARP_HINTS_OVERFLOW {
+                        if hlen != 0 {
+                            let desc = read_canon_desc(cslot, null_tsharp);
+                            for i in 0..(hlen as usize) {
+                                let enc = slot.hints[i].load(Acquire);
+                                if enc != 0 {
+                                    let idx = (enc - 1) as usize;
+                                    if idx < len && cells[idx].load(Relaxed) == cslot {
+                                        // SAFETY: `tdst_base + idx * 32` is mapped in `HostHeap`'s `T#` mirror.
+                                        unsafe { write_slot_32(tdst_base + idx * 32, &desc) };
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        min_slot = min_slot.min(cslot);
+                        max_slot = max_slot.max(cslot);
+                        if overflow_n < overflow_small.len() {
+                            overflow_small[overflow_n] = cslot;
+                        } else {
+                            overflow_extra.push(cslot);
+                        }
+                        overflow_n += 1;
+                    }
+                }
+            }
+        }
+        if overflow_n == 0 {
+            return;
+        }
+        let tex_words = len.div_ceil(64).div_ceil(64).min(HEAP_COPY_TEX_WORDS);
+        if overflow_n <= overflow_small.len() {
+            let mut descs = [[0u32; 8]; 8];
+            for i in 0..overflow_n {
+                descs[i] = read_canon_desc(overflow_small[i], null_tsharp);
+            }
+            let small_slice = &overflow_small[..overflow_n];
+            for w_idx in 0..tex_words {
+                let mut mask = HEAP_COPY_HAS_TEX[w_idx].load(Acquire);
+                while mask != 0 {
+                    let b = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let lo = ((w_idx << 6) | b) << 6;
+                    let hi = (lo + 64).min(len);
+                    for index in lo..hi {
+                        let cslot = cells[index].load(Relaxed);
+                        if cslot >= min_slot && cslot <= max_slot {
+                            for (i, &target) in small_slice.iter().enumerate() {
+                                if cslot == target {
+                                    // SAFETY: `tdst_base + index * 32` is mapped in `HostHeap`'s `T#` mirror.
+                                    unsafe { write_slot_32(tdst_base + index * 32, &descs[i]) };
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            const WORDS: usize = SLOTS as usize / 64;
+            static SCRATCH: OnceLock<Mutex<Box<[u64]>>> = OnceLock::new();
+            let mut dirty = SCRATCH
+                .get_or_init(|| Mutex::new(vec![0u64; WORDS].into_boxed_slice()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut dirty_words: Vec<usize> = Vec::with_capacity(overflow_n);
+            for &cslot in overflow_small.iter().chain(overflow_extra.iter()) {
+                let w = (cslot >> 6) as usize;
+                if dirty[w] == 0 {
+                    dirty_words.push(w);
+                }
+                dirty[w] |= 1u64 << (cslot & 63);
+            }
+            for w_idx in 0..tex_words {
+                let mut mask = HEAP_COPY_HAS_TEX[w_idx].load(Acquire);
+                while mask != 0 {
+                    let b = mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let lo = ((w_idx << 6) | b) << 6;
+                    let hi = (lo + 64).min(len);
+                    for index in lo..hi {
+                        let cslot = cells[index].load(Relaxed);
+                        if cslot >= min_slot && cslot <= max_slot {
+                            // SAFETY: `cslot <= max_slot < SLOTS`, so `(cslot >> 6) < WORDS`.
+                            let w = unsafe { *dirty.get_unchecked((cslot >> 6) as usize) };
+                            if (w >> (cslot & 63)) & 1 != 0 {
+                                let desc = read_canon_desc(cslot, null_tsharp);
+                                // SAFETY: `tdst_base + index * 32` is mapped in `HostHeap`'s `T#` mirror.
+                                unsafe { write_slot_32(tdst_base + index * 32, &desc) };
+                            }
+                        }
+                    }
+                }
+            }
+            for w_idx in dirty_words {
+                dirty[w_idx] = 0;
+            }
+        }
+    }
+    
+
+    type Propagate = fn(usize, u32, &[AtomicU32]);
+
+    fn rng(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    #[test]
+    #[ignore = "release physical paired benchmark"]
+    fn actual_overflow_ab_aa() {
+        const LEN: usize = victory_shader::emit::VSHARP_HEAP_SLOTS as usize;
+        const SENTINEL: [u32; 8] = [0xCAFE_BABE; 8];
+        // count, active block stride, hot-match divisor, in-range-miss divisor
+        let shapes = [
+            ("target4_sparse", 4usize, 4usize, 8u64, 1u64),
+            ("target4_dense", 4, 1, 8, 1),
+            ("target8_sparse", 8, 4, 8, 1),
+            ("target8_dense", 8, 1, 8, 1),
+            ("control1", 1, 4, 8, 1),
+            ("control2", 2, 4, 8, 1),
+            ("control9", 9, 4, 8, 1),
+            ("control16", 16, 4, 8, 1),
+            ("control4_hot", 4, 4, 2, 1),
+            ("control8_hot", 8, 4, 2, 1),
+            ("control4_outside", 4, 4, 8, 16),
+            ("control8_outside", 8, 4, 8, 16),
+        ];
+        // Run alone in its test process. Clear the global publication scratch
+        // before each independently seeded heap and after the benchmark.
+        assert_eq!(READY.load(Acquire), 0);
+        let reset = || {
+            TSHARP_ANY_DIRTY.store(false, Release);
+            for w in &TSHARP_DIRTY_L1 { w.store(0, Relaxed); }
+            for w in &TSHARP_DIRTY_CSLOTS { w.store(0, Relaxed); }
+            for w in &HEAP_COPY_HAS_TEX { w.store(0, Relaxed); }
+        };
+        let base_fn: Propagate = propagate_baseline;
+        let fast_fn: Propagate = super::propagate_dirty_tsharps;
+        for (shape, n, stride, hot, inside) in shapes {
+            for seed in 0..2u64 {
+                reset();
+                let mut random = 0xD1B5_4A32_D192_ED03u64 ^ (seed + 1);
+                let first = SLOTS - 4096;
+                let slots: Vec<u32> = (0..n).map(|k| first + k as u32 * 64).collect();
+                for &slot in &slots {
+                    reset_tsharp_hints(slot);
+                    for i in 0..7 { record_tsharp_hint(slot, i); }
+                    assert_eq!(tsharp_slots()[slot as usize].hint_len.load(Acquire),
+                        TSHARP_HINTS_OVERFLOW);
+                }
+                let cells: Vec<AtomicU32> = (0..LEN).map(|_| AtomicU32::new(0)).collect();
+                let mut hits = Vec::<(usize, usize)>::new();
+                for block in (0..LEN.div_ceil(64)).step_by(stride) {
+                    let lo = block * 64;
+                    mark_heap_copy_has_tex(lo);
+                    for index in lo..(lo + 64).min(LEN) {
+                        let value = rng(&mut random);
+                        let k = ((value >> 16) % n as u64) as usize;
+                        let slot = if value % hot == 0 {
+                            hits.push((index, k));
+                            slots[k]
+                        } else if n > 1 && (value >> 8) % inside == 0 {
+                            first + ((value >> 24) % ((n - 1) as u64 * 64)) as u32 / 64 * 64
+                                + 1 + ((value >> 32) % 63) as u32
+                        } else {
+                            first - 1
+                        };
+                        cells[index].store(slot, Relaxed);
+                    }
+                }
+                assert!(hits.len() > 7 * n);
+                let mut backing = vec![SENTINEL; LEN];
+                let mut expected = vec![SENTINEL; LEN];
+                let addr = backing.as_mut_ptr() as usize;
+                let delta = victory_shader::emit::TSHARP_DELTA as usize * 32;
+                assert!(addr >= delta);
+                let at = addr - delta;
+                let mut epoch = 0u32;
+                let mut sample = |f: Propagate| {
+                    let mut ns = [0u64; 3];
+                    for elapsed in &mut ns {
+                        epoch += 1;
+                        let descs: Vec<[u32; 8]> = slots.iter().map(|&slot| {
+                            [slot, epoch, !epoch, 0x1234, slot ^ epoch, 0x4321, 0, 7]
+                        }).collect();
+                        for (&slot, &desc) in slots.iter().zip(&descs) {
+                            on_canon_descriptor_write(slot, desc);
+                        }
+                        assert!(TSHARP_ANY_DIRTY.load(Acquire));
+                        for &(i, k) in &hits { expected[i] = descs[k]; }
+                        let start = Instant::now();
+                        black_box(f)(at, LEN as u32, black_box(&cells));
+                        *elapsed = start.elapsed().as_nanos().max(1) as u64;
+                        assert!(!TSHARP_ANY_DIRTY.load(Acquire));
+                        assert_eq!(black_box(&backing) == black_box(&expected), true,
+                            "mirror differs shape={shape} seed={seed} epoch={epoch}");
+                    }
+                    ns.sort_unstable();
+                    ns[1]
+                };
+                // warm both implementations before the predeclared blocks.
+                sample(base_fn);
+                sample(fast_fn);
+                for block in 0..13 {
+                    let aa = block >= 10;
+                    let order = if block % 2 == 0 {
+                        [false, true, true, false]
+                    } else {
+                        [true, false, false, true]
+                    };
+                    for (leg, candidate) in order.into_iter().enumerate() {
+                        let f = if candidate && !aa { fast_fn } else { base_fn };
+                        let ns = sample(f);
+                        println!("TSHARP_PAIR shape={shape} seed={seed} block={block} family={} leg={leg} candidate={candidate} ns={ns} exact=1 hits={} cells={LEN}",
+                            if aa { "aa" } else { "ab" }, hits.len());
+                    }
+                }
+                drop(sample);
+                for slot in slots { reset_tsharp_hints(slot); }
+            }
+        }
+        reset();
     }
 }
