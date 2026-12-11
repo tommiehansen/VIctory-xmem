@@ -2428,6 +2428,7 @@ mod tests {
         let mode = std::env::var("VICTORY_BOUNDED_INDEX_DEMAND").unwrap();
         assert!(mode == "0" || mode == "1");
         let bounded = mode == "1";
+        let no_wait = std::env::var("SGM_INDEX_RASTER_NO_WAIT").is_ok_and(|v| v == "1");
         let stride: usize = std::env::var("SGM_INDEX_STRIDE").unwrap().parse().unwrap();
         let format = match stride {
             2 => DXGI_FORMAT_R16_UINT,
@@ -2614,7 +2615,7 @@ float lit(V v) : SV_Target { return v.value; }
             let mut first_record_ns = 0;
             let mut intermediate_ready_ns = 0;
             for draw in 0..draws {
-                if draw == 4 && round == 0 {
+                if draw == 4 && round == 0 && !no_wait {
                     let ready = Instant::now();
                     assert_residency(false);
                     intermediate_ready_ns = ready.elapsed().as_nanos();
@@ -2661,7 +2662,7 @@ float lit(V v) : SV_Target { return v.value; }
             let record_ns = begin.elapsed().as_nanos();
             // The direct-only path stays bounded. Unknown indirect counts
             // must instead promote the complete cached index view.
-            let ready_ns = if round == 0 {
+            let ready_ns = if round == 0 && !no_wait {
                 let ready = Instant::now();
                 assert_residency(indirect);
                 let elapsed = ready.elapsed().as_nanos();
@@ -2675,7 +2676,18 @@ float lit(V v) : SV_Target { return v.value; }
             host.execute(&[&list]);
             let execute_ns = execute.elapsed().as_nanos();
             let total_ns = begin.elapsed().as_nanos();
-            if round != 0 { assert_residency(indirect); }
+            // No-wait mode measures real submit and fence completion first.
+            // Placement is still verified, but separately from the critical path.
+            let post_ready_ns = if round == 0 && no_wait {
+                let ready = Instant::now();
+                assert_residency(indirect);
+                let elapsed = ready.elapsed().as_nanos();
+                retained = Some(hold_window(window, bytes));
+                elapsed
+            } else {
+                if round != 0 { assert_residency(indirect); }
+                0
+            };
             unsafe {
                 let mut ptr = std::ptr::null_mut();
                 back.Map(0, None, Some(&mut ptr)).unwrap();
@@ -2692,7 +2704,7 @@ float lit(V v) : SV_Target { return v.value; }
             }
             list.reset();
             if repeats > 1 {
-                println!("SGM_INDEX_RASTER_TIMING bounded={bounded} stride={stride} mib={mib} indirect={indirect} round={round} first_record_ns={first_record_ns} record_ns={record_ns} intermediate_ready_ns={intermediate_ready_ns} ready_ns={ready_ns} execute_ns={execute_ns} total_ns={total_ns} pixels={} promoted_bytes={} exact=1", draws * 16, if indirect || !bounded { bytes } else { pages.len() * K64 });
+                println!("SGM_INDEX_RASTER_TIMING bounded={bounded} stride={stride} mib={mib} indirect={indirect} round={round} first_record_ns={first_record_ns} record_ns={record_ns} intermediate_ready_ns={intermediate_ready_ns} ready_ns={ready_ns} execute_ns={execute_ns} total_ns={total_ns} no_wait={no_wait} post_ready_ns={post_ready_ns} pixels={} promoted_bytes={} exact=1", draws * 16, if indirect || !bounded { bytes } else { pages.len() * K64 });
             }
             }
             drop(retained);
