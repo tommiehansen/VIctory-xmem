@@ -407,3 +407,80 @@ mod tests {
         drop(buf);
     }
 }
+
+
+#[cfg(test)]
+mod room_profile_tests {
+	use super::*;
+	use std::hint::black_box;
+	use std::time::Instant;
+
+	// test-only baseline of the real pool selection with real D3D12 heaps
+	#[test]
+	#[ignore = "physical pool room selection profiling"]
+	fn room_selection_physical_profile() {
+		let host = crate::host::host().expect("real D3D12 host required");
+		let make_heap = || {
+			let desc = D3D12_HEAP_DESC {
+				SizeInBytes: BLOCK,
+				Properties: D3D12_HEAP_PROPERTIES {
+					Type: D3D12_HEAP_TYPE_DEFAULT,
+					..Default::default()
+				},
+				Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+				Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+			};
+			let mut heap = None;
+			unsafe { host.device.CreateHeap(&desc, &mut heap) }.expect("real 4MiB heap");
+			heap.expect("heap")
+		};
+		for blocks in [1usize, 2, 4, 8, 16, 32] {
+			let mut pool = Pool::default();
+			for _ in 0..blocks {
+				pool.blocks.push(Block { heap: make_heap(), used: 0 });
+			}
+			for (scenario, mask) in [
+				("empty", 0u64),
+				("fragmented", 0xaaaa_aaaa_aaaa_aaaau64),
+				("dense_one", u64::MAX ^ (1u64 << 63)),
+				("full", u64::MAX),
+			] {
+				for (i, block) in pool.blocks.iter_mut().enumerate() {
+					block.used = mask.rotate_left(((i * 3) & 63) as u32);
+				}
+				for slots in 1..=4u32 {
+					let mut expected = None;
+					for (i, block) in pool.blocks.iter().enumerate() {
+						if let Some(first) = (0..=SLOTS - slots)
+							.find(|&first| block.used & mask(first, slots) == 0)
+						{
+							let filled = block.used.count_ones();
+							if expected.is_none_or(|(most, _, _)| filled >= most) {
+								expected = Some((filled, i, first));
+							}
+						}
+					}
+					assert_eq!(
+						pool.room(slots),
+						expected.map(|(_, i, first)| (i, first)),
+						"scenario={scenario} blocks={blocks} slots={slots}"
+					);
+					const ROUNDS: usize = 4096;
+					let mut elapsed = 0u128;
+					for _ in 0..4 {
+						let start = Instant::now();
+						for _ in 0..ROUNDS {
+							black_box(pool.room(black_box(slots)));
+						}
+						elapsed += start.elapsed().as_nanos();
+					}
+					println!(
+						"CARD_ROOM_PROFILE scenario={scenario} blocks={blocks} slots={slots} calls={} ns_per_call={} exact=1",
+						4 * ROUNDS,
+						elapsed / (4 * ROUNDS) as u128
+					);
+				}
+			}
+		}
+	}
+}
