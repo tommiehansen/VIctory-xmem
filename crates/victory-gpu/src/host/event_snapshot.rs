@@ -246,4 +246,76 @@ mod tests {
         assert_eq!(LIVE.load(Ordering::Acquire), before);
     }
 
+
+    #[test]
+    #[ignore = "requires isolated native D3D12 host and real relay"]
+    fn snapshot_retained_until_engine_flight_finishes() {
+        use std::time::{Duration, Instant};
+        use super::super::{fence_completed, fence_sent, submissions};
+
+        let host = super::super::host().expect("requires D3D12");
+        let list = host.new_list().unwrap();
+        let data: Vec<u8> = (0..65536).map(|i| (i ^ (i >> 7)) as u8).collect();
+        let before = LIVE.load(Ordering::Acquire);
+        let snap = Snapshot::capture(host, &data).unwrap();
+        let weak = Arc::downgrade(&snap.0);
+        let back = host.read_back_buffer(data.len() as u64).unwrap();
+        unsafe { assert!(snap.record_copy(&list, &back, 0, 0, data.len())); }
+        drop(snap);
+        list.close();
+
+        // The real host queue, not the independent diagnostic queue.
+        // Abort the isolated process if a wait unexpectedly blocks rather
+        // than unwinding with potentially live GPU resources.
+        let (stop, watch) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if watch.recv_timeout(Duration::from_secs(15)).is_err() {
+                eprintln!("engine flight completion not proven before timeout");
+                std::process::abort();
+            }
+        });
+        let (started_before, finished_before) = submissions();
+        assert_eq!(started_before, finished_before);
+        let sent_before = fence_sent();
+        let gate: ID3D12Fence = unsafe {
+            host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()
+        };
+        unsafe { host.queue.Wait(&gate, 1).unwrap(); }
+        let number = host.execute_own(&list);
+        let sent = fence_sent();
+        let completed = fence_completed();
+        let pending = number > started_before && sent > sent_before &&
+            completed != u64::MAX && completed < sent && submissions().1 < number;
+        let retained = weak.upgrade().is_some() &&
+            LIVE.load(Ordering::Acquire) == before + GRANULE;
+        // Release the gate before checking assertions or unwinding.
+        if unsafe { gate.Signal(1) }.is_err() { std::process::abort(); }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let device_ok = unsafe { host.device.GetDeviceRemovedReason() }.is_ok();
+            let completed = fence_completed();
+            if fence_completion_proven(completed, sent, device_ok) &&
+                submissions().1 >= number { break; }
+            if !device_ok || completed == u64::MAX || Instant::now() >= deadline {
+                std::process::abort();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        stop.send(()).unwrap();
+        watchdog.join().unwrap();
+        assert!(pending && retained, "engine flight must retain pending snapshot");
+        assert!(weak.upgrade().is_some());
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut ptr)).unwrap();
+            assert!(!ptr.is_null());
+            let exact = std::slice::from_raw_parts(ptr.cast::<u8>(), data.len()) == data.as_slice();
+            back.Unmap(0, None);
+            assert!(exact);
+        }
+        list.reset();
+        assert!(weak.upgrade().is_none());
+        assert_eq!(LIVE.load(Ordering::Acquire), before);
+    }
+
 }
