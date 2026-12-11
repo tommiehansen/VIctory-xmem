@@ -3377,3 +3377,71 @@ fn wide_scalar_cbv_current_exact() {
     assert_eq!(wrapped,11);
     println!("WIDE_CBV_CURRENT_COMPLETE arms={arms} paired_words={words} valid_words={valid} wrapped_cases={wrapped}");
 }
+
+#[test]
+#[ignore = "physical wide scalar CBV GPU timestamp screen"]
+fn wide_scalar_cbv_current_physical() {
+    let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(false).expect("physical GPU required");
+    assert!(host.translation_caps().is_some_and(|(_,amd)|amd));
+    println!("WIDE_CBV_ADAPTER name={:?}",host.adapter_name());
+    let data:Vec<u32>=(0..256u32).map(|i|i.wrapping_mul(0x9e3779b9)^0x1234abcd).collect();
+    let mut samples=0;
+    for (case,&(count,offset,mode)) in WIDE_CBV_CURRENT_CASES.iter().enumerate() {
+        let expected=if count==16 && mode==0 {(offset+4*(count-1))/16+1} else {0};
+        super::TEST_WIDE_SCALAR_CBV_ROWS.set(Some(false));
+        super::TEST_WIDE_SCALAR_CBV_BATCHES.set(0);
+        let baseline=wide_cbv_current_shader(case);
+        assert_eq!(super::TEST_WIDE_SCALAR_CBV_BATCHES.get(),0);
+        super::TEST_WIDE_SCALAR_CBV_ROWS.set(Some(true));
+        super::TEST_WIDE_SCALAR_CBV_BATCHES.set(0);
+        let candidate=wide_cbv_current_shader(case);
+        assert_eq!(super::TEST_WIDE_SCALAR_CBV_BATCHES.get(),expected);
+        super::TEST_WIDE_SCALAR_CBV_ROWS.set(None);
+        if expected==0 {assert_eq!(baseline.dxil,candidate.dxil);}
+        let shaders=[baseline,candidate];
+        let pipes:Vec<_>=shaders.iter().map(|s|host.compute_pipeline(s).expect("pipeline")).collect();
+        let inputs=if expected>0 {vec![("linear",3u32),("wrap",0x0fff_ffff)]}else{vec![("linear",3u32)]};
+        for (shape,input) in inputs {
+            let value=if mode==1 {(input&15)*4}else{input};
+            let byte=offset.wrapping_add(match mode {0=>input.wrapping_mul(16),1=>value,_=>0});
+            let nrows=((byte&15)+4*(count-1))/16+1;
+            assert_eq!(shape=="wrap",expected>0 && byte>>4>0x0fff_ffff-(nrows-1));
+            let mut reference=None;
+            let mut execute=|arm:usize,repeats:u32| {
+                let shader=&shaders[arm];
+                let (root,pso)=&pipes[arm];
+                let mut ud=vec![0u32;shader.user_data_dwords() as usize];
+                for u in &shader.user_data {
+                    if u.root==RootType::Constants && u.dword==0 {ud[u.index as usize]=value;}
+                }
+                let (out,timing)=host.dispatch_profile(root,pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))],
+                    views:&[View::Cbv(&data),View::Cbv(&data),View::RawUav(count)],
+                    samplers:&[],groups:[1,1,1],
+                },repeats).expect("dispatch");
+                assert_eq!(out.len(),1);
+                assert_eq!(out[0].len(),count as usize);
+                for k in 0..count {
+                    let at=(byte.wrapping_add(4*k)/4) as usize;
+                    if at<data.len() {assert_eq!(out[0][k as usize],data[at]);}
+                }
+                if let Some(ref prior)=reference {assert_eq!(&out[0],prior);}else{reference=Some(out[0].clone());}
+                samples+=1;
+                timing
+            };
+            for arm in [0,1] {execute(arm,0);}
+            println!("WIDE_CBV_PHYSICAL_EXACT case={case} shape={shape} rows={expected}");
+            for block in 0..12 {
+                let order=match block%4 {0=>[0,1,1,0,2,3],1=>[1,0,0,1,3,2],2=>[2,3,0,1,1,0],_=>[3,2,1,0,0,1]};
+                let mut ticks=[(0u64,0u64,0u64,0u128);6];
+                for (i,arm) in order.into_iter().enumerate() {
+                    ticks[i]=execute(usize::from(arm==1),64).expect("timestamp");
+                }
+                println!("WIDE_CBV_BLOCK case={case} shape={shape} block={block} order={order:?} ticks={ticks:?} repeats=64 exact=1");
+            }
+        }
+    }
+    assert_eq!(samples,962);
+    println!("WIDE_CBV_PHYSICAL_COMPLETE exact={samples}");
+}
