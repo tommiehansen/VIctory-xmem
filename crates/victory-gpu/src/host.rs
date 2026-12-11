@@ -9528,6 +9528,8 @@ impl Meter {
             late_line(frames);
             command_memory_line();
             crate::queue::behind_line(frames);
+            #[cfg(feature = "diagnostics")]
+            crate::fence::profile_line(frames);
             card_clock_line(frames, ms, lengths);
             crate::framegen::direct_line(frames * ms / 1000.0);
             rec::line(frames);

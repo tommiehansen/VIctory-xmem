@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::object::{self, E_NOTIMPL, FENCE, HRESULT, Iid, Object, S_OK, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
+#[cfg(all(windows, feature = "diagnostics"))]
+mod profile;
+
 pub(crate) const FENCE_IIDS: [Iid; 5] = [
     guid(
         0x0a753dcf,
@@ -127,6 +130,12 @@ extern "system" fn completed_called(this: This) -> u64 {
 }
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c_void) -> HRESULT {
     let fence = fence(this);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let mut waiters = profile::lock(&fence.waiters, profile::REGISTER);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let mut waiters = profile::lock(&fence.waiters, profile::SIGNAL);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     let met = fence.value.load(Ordering::Acquire) >= value;
     #[cfg(windows)]
@@ -276,4 +285,9 @@ mod tests {
         assert_eq!(slot::<Release>(queried, 0x10)(queried), 1);
         assert_eq!(slot::<Release>(f, 0x10)(f), 0);
     }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn profile_line(frames: f64) {
+    profile::line(frames);
 }
