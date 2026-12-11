@@ -15,8 +15,8 @@ pub(super) const CASES: [Case;6] = [
     Case { name:"multiply",address:0x10000,form:1,offsets:&[0,4,8,12],expected:[4,1] },
     Case { name:"shifted_missing",address:0x30000,form:0,offsets:&[0,4,8,12],expected:[4,1] },
     Case { name:"stride_cross",address:0x10000,form:0,offsets:&[12,16],expected:[2,2] },
-    Case { name:"page_cross",address:0x1fffc,form:2,offsets:&[0,4],expected:[2,2] },
-    Case { name:"existing_aligned",address:0x10000,form:2,offsets:&[0,4,8,12],expected:[1,1] },
+    Case { name:"page_cross",address:0x1fffc,form:0,offsets:&[0,4],expected:[2,2] },
+    Case { name:"insufficient_alignment",address:0x10000,form:2,offsets:&[0,4],expected:[2,2] },
 ];
 
 pub(super) fn program(wave64:bool,case:Case)->NativeProgram {
@@ -25,7 +25,7 @@ pub(super) fn program(wave64:bool,case:Case)->NativeProgram {
     match case.form {
         0=>words.extend([0x3404_0084,0x7E08_02FF,case.address,0x4A04_0504]), // shift and add aligned base
         1=>words.extend([0xD569_0002,0x0001_2100,0x7E08_02FF,case.address,0x4A04_0504]), // multiply and add
-        2=>words.extend([0x7E04_02FF,case.address]),
+        2=>words.extend([0x3404_0082,0x7E08_02FF,case.address,0x4A04_0504]), // four-byte lane stride, not enough for a pair
         _=>unreachable!(),
     }
     words.push(0x7E06_0284); // high dword = 4
