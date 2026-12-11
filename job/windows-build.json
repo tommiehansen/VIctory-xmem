@@ -1,0 +1,17 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
+  "candidate": "9ae99ac8301f27b8ac9d378d1d7f50abf8ffbba4",
+  "test_family": "sgm-pooled-budget-v1",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/host.rs": "a91f0e795b4c2a6758ce54a500a11273b523adf8",
+    "crates/victory-gpu/src/list.rs": "e09fe3ae13128111123c48dc8df98a69b683b50f",
+    "crates/victory-gpu/src/host/event_snapshot.rs": "e2f36eaf4af949f4da25fea094cf076b41a00959",
+    "crates/victory-gpu/src/host/send.rs": "2757ef8e7d815b5583496eb519ceed9eb18b72e7"
+  },
+  "inputs": {
+    "job/windows.ps1": "d823285bb74d959f281aaa6d83ce1cee24186fc5"
+  },
+  "diagnostic_only": true,
+  "scope": "17 isolated synthetic WARP tests, including mixed 64MiB snapshot allocation budget and ordinary/exact pool reuse and deterministic cache trim. Diagnostic only; no timing qualification."
+}
