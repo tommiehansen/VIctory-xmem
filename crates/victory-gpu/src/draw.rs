@@ -151,6 +151,17 @@ fn index_demand_range(view: IndexView, direct: Option<(u32, u32)>) -> (u64, u64)
     (view.address + offset, len)
 }
 
+fn request_index_demand(view: IndexView, direct: Option<(u32, u32)>) {
+    let (at, len) = index_demand_range(view, direct);
+    crate::um::demand::want(at as usize, len as usize);
+}
+
+#[cfg(test)]
+pub(crate) fn request_index_demand_for_test(address: u64, size: u32, format: u32,
+    direct: Option<(u32, u32)>) {
+    request_index_demand(IndexView { address, size, format }, direct);
+}
+
 fn bounded_index_demand() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BOUNDED_INDEX_DEMAND").is_some_and(|v| v == "1"))
@@ -6737,8 +6748,7 @@ impl State {
         let ran = !lost && self.prepare(list, true);
         if ran {
             if bounded_index_demand() && self.index_set == Some(self.index_stamp) {
-                let (at, len) = index_demand_range(self.index, Some((first, indices)));
-                crate::um::heat(at, len, crate::um::Reader::Geometry);
+                request_index_demand(self.index, Some((first, indices)));
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -7386,8 +7396,7 @@ impl State {
             // Indirect index counts and offsets are not known here. Request
             // the entire view even on a cached direct binding.
             if kind == INDEXED && bounded_index_demand() && self.index_set == Some(self.index_stamp) {
-                let (at, len) = index_demand_range(self.index, None);
-                crate::um::heat(at, len, crate::um::Reader::Geometry);
+                request_index_demand(self.index, None);
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {

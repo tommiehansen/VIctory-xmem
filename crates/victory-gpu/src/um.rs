@@ -2405,6 +2405,225 @@ mod tests {
         at
     }
 
+    /// Demand index request census: use the real geometry binding and index request
+    /// helpers with exact GPU copies. This is not a raster draw benchmark.
+    #[test]
+    #[ignore = "requires physical AMD GPU, patched RADV and VICTORY_PAGES=1"]
+    fn sgm_index_demand_helper_exact() {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let mode = std::env::var("SGM_WC_REQUEST").expect("whole or bounded");
+        assert!(["whole", "bounded", "indirect"].contains(&mode.as_str()));
+        let index_stride: usize = std::env::var("SGM_INDEX_STRIDE").expect("2 or 4").parse().unwrap();
+        let index_format = match index_stride {
+            2 => windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT.0 as u32,
+            4 => windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT.0 as u32,
+            _ => panic!("unsupported index stride"),
+        };
+        let grain: usize = std::env::var("SGM_WC_GRAIN").unwrap().parse().unwrap();
+        assert!([K64, demand::CHUNK_2M].contains(&grain));
+        let mib: usize = std::env::var("SGM_WC_MIB").unwrap().parse().unwrap();
+        let reuse: usize = std::env::var("SGM_WC_REUSE").unwrap().parse().unwrap();
+        assert!([4, 16, 64].contains(&mib));
+        assert!([1, 4, 16].contains(&reuse));
+        let updates: usize = std::env::var("SGM_WC_UPDATES").unwrap().parse().unwrap();
+        let coverage: usize = std::env::var("SGM_WC_COVERAGE").unwrap().parse().unwrap();
+        assert!([1, 4, 16].contains(&updates));
+        assert!([0, 1, 16, 100].contains(&coverage));
+        assert_eq!(std::env::var("VICTORY_PAGES").as_deref(), Ok("1"));
+        let um = get().expect("requires actual unified memory");
+        assert!(um.paging() && demand::on());
+        let host = crate::host::host().expect("requires D3D12 host");
+        let bytes = mib << 20;
+        let before = um.usage().expect("driver usage");
+        let started = Instant::now();
+        let (id, window) = if grain == K64 {
+            let (id, _) = pool(bytes as u64, false, true).expect("physical pool");
+            (id, pool_to_card(id).expect("64 KiB demand conversion"))
+        } else {
+            pool(bytes as u64, true, true).expect("2 MiB demand pool")
+        };
+        assert!(is_demand_pool(id));
+        let pool_ns = started.elapsed().as_nanos();
+        {
+            let state = um.state();
+            let p = state.pools[id as usize].as_ref().unwrap();
+            assert_eq!(p.bytes, bytes as u64);
+            assert!(!p.vram && !p.card);
+            assert!(p.paged && p.demand && p.views == 0);
+        }
+        assert!((0..bytes).step_by(grain).all(|off| !window_on_card(window + off, grain)));
+        let aliases = [title_range(bytes), title_range(bytes)];
+        assert_ne!(aliases[0], aliases[1]);
+        for at in aliases {
+            assert!(alias(id, 0, bytes, at));
+            span(at, bytes);
+        }
+        // Create only the mirror handles; validation must not request promotion.
+        let mirrors = aliases.map(|at| {
+            assert!(covers(at as u64, bytes as u64));
+            mirror_over(at as u64, bytes as u64).expect("actual mirror")
+        });
+        let placed = um.usage().expect("driver usage after mapping");
+        println!("SGM_INDEX_SETUP mode={mode} stride={index_stride} grain={grain} mib={mib} reuse={reuse} updates={updates} coverage={coverage} pool_ns={pool_ns} usage_before={:?} usage_placed={:?}", before, placed);
+        // Keep queue, list, fence and readback allocations out of measured samples.
+        let back = host.read_back_buffer((2 * bytes) as u64).expect("readback");
+        let mut expected = vec![0u8; bytes];
+        let mut alternate = vec![0u8; bytes];
+        let page_count = bytes / K64;
+        let selected = if coverage == 0 { 0 } else { (page_count * coverage).div_ceil(100) };
+        let ranges: Vec<(usize, usize)> = if coverage == 100 {
+            vec![(0, bytes)]
+        } else {
+            (0..selected).map(|i| (i * page_count / selected * K64, K64)).collect()
+        };
+        let read_bytes: usize = ranges.iter().map(|&(_, len)| len).sum();
+        let wanted: Vec<bool> = (0..bytes).step_by(grain).map(|off| {
+            !ranges.is_empty() && (mode != "bounded" ||
+                ranges.iter().any(|&(at, len)| at < off + grain && off < at + len))
+        }).collect();
+        let promoted_bytes = wanted.iter().filter(|&&v| v).count() * grain;
+        let check_placement = || {
+            for (i, &expected) in wanted.iter().enumerate() {
+                assert_eq!(window_on_card(window + i * grain, grain), expected,
+                    "chunk {i} actual demand residency");
+            }
+        };
+        assert!((0..bytes).step_by(grain).all(|off| !window_on_card(window + off, grain)),
+            "no demand before first consumer");
+        let mut fence_value = 0u64;
+        unsafe {
+            let device = &host.device;
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            }).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            for frame in 0..4 {
+                // Source preparation and byte validation are outside timed phases.
+                for (i, dst) in expected.chunks_exact_mut(8).enumerate() {
+                    dst.copy_from_slice(&word((frame + 1) as u64, i / (K64 / 8), i % (K64 / 8)).to_le_bytes());
+                }
+                for (dst, src) in alternate.iter_mut().zip(&expected) {
+                    *dst = !*src;
+                }
+                let t = Instant::now();
+                for update in 0..updates {
+                    let source = if (updates - update) % 2 == 1 { &expected } else { &alternate };
+                    let _hold = hold_window(window, bytes);
+                    window_written(window, bytes);
+                    std::ptr::copy_nonoverlapping(source.as_ptr(), window as *mut u8, bytes);
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                }
+                let write_ns = t.elapsed().as_nanos();
+                // Request the real pager only for timed consumers. The warmup records
+                // promotion separately; no test-side driver move or forced flush.
+                let requested = Instant::now();
+                if frame == 0 && !ranges.is_empty() {
+                    for at in aliases {
+                        if mode == "whole" {
+                            gpu_at(at as u64, bytes as u64).expect("whole geometry binding");
+                        } else {
+                            gpu_at_geometry_mapped(at as u64, bytes as u64).expect("full view mapping");
+                            if mode == "indirect" {
+                                crate::draw::request_index_demand_for_test(at as u64, bytes as u32,
+                                    index_format, None);
+                            } else {
+                                for &(off, len) in &ranges {
+                                    assert_eq!(off % index_stride, 0);
+                                    assert_eq!(len % index_stride, 0);
+                                    crate::draw::request_index_demand_for_test(at as u64, bytes as u32,
+                                        index_format, Some(((off / index_stride) as u32,
+                                            (len / index_stride) as u32)));
+                                }
+                            }
+                        }
+                    }
+                    let request_ns = requested.elapsed().as_nanos();
+                    let deadline = requested + std::time::Duration::from_secs(5);
+                    while !wanted.iter().enumerate().all(|(i, &v)|
+                        !v || window_on_card(window + i * grain, grain)) {
+                        assert!(Instant::now() < deadline, "demand promotion timed out");
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                    println!("SGM_INDEX_PROMOTION mode={mode} stride={index_stride} grain={grain} mib={mib} updates={updates} coverage={coverage} reuse={reuse} requested_bytes={} promoted_bytes={promoted_bytes} request_ns={request_ns} ready_ns={}", if mode != "bounded" { bytes } else { read_bytes }, requested.elapsed().as_nanos());
+                } else if frame == 0 {
+                    println!("SGM_INDEX_PROMOTION mode={mode} stride={index_stride} grain={grain} mib={mib} updates={updates} coverage={coverage} reuse={reuse} requested_bytes=0 promoted_bytes=0 request_ns=0 ready_ns=0");
+                }
+                check_placement();
+                let mut read_ns = 0u128;
+                // Validate each timed sparse read; validate the entire pool separately.
+                for read_index in 0..=reuse {
+                    let full = read_index == reuse;
+                    if !full && ranges.is_empty() {
+                        continue;
+                    }
+                    let all = [(0usize, bytes)];
+                    let active = if full { &all[..] } else { &ranges[..] };
+                    let _hold = hold_window(window, bytes);
+                    let t = Instant::now();
+                    allocator.Reset().unwrap();
+                    list.Reset(&allocator, None).unwrap();
+                    for (i, (mirror, offset)) in mirrors.iter().enumerate() {
+                        for &(at, len) in active {
+                            list.CopyBufferRegion(&back, (i * bytes + at) as u64, mirror, *offset + at as u64, len as u64);
+                        }
+                    }
+                    list.Close().unwrap();
+                    queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                    fence_value += 1;
+                    queue.Signal(&fence, fence_value).unwrap();
+                    fence.SetEventOnCompletion(fence_value, event).unwrap();
+                    assert_eq!(WaitForSingleObject(event, 30_000), WAIT_OBJECT_0);
+                    let completed = fence.GetCompletedValue();
+                    assert!(completed >= fence_value && completed != u64::MAX);
+                    if !full {
+                        read_ns += t.elapsed().as_nanos();
+                    }
+                    let mut data = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut data)).unwrap();
+                    assert!(!data.is_null());
+                    let read = std::slice::from_raw_parts(data.cast::<u8>(), 2 * bytes);
+                    for i in 0..2 {
+                        for &(at, len) in active {
+                            assert!(read[i * bytes + at..i * bytes + at + len] == expected[at..at + len], "alias {i} frame {frame}");
+                        }
+                    }
+                    back.Unmap(0, None);
+                }
+                check_placement();
+                if frame != 0 {
+                    println!("SGM_INDEX_SAMPLE mode={mode} stride={index_stride} grain={grain} mib={mib} reuse={reuse} updates={updates} coverage={coverage} frame={frame} write_ns={write_ns} read_ns={read_ns} timed_bytes={} validated_bytes={}", 2 * read_bytes * reuse, 2 * (bytes + read_bytes * reuse));
+                }
+            }
+            CloseHandle(event).unwrap();
+        }
+        drop(back);
+        drop(mirrors);
+        // Close the owner first. Both aliases must retain the pool until unmap.
+        pool_gone(id);
+        for (i, at) in aliases.into_iter().enumerate() {
+            {
+                let state = um.state();
+                let p = state.pools[id as usize].as_ref().expect("live alias retains pool");
+                assert!(p.dead);
+                assert_eq!(p.views, 2 - i as u64);
+            }
+            assert!(unalias(at, bytes));
+            span_gone(at);
+        }
+        assert!(um.state().pools[id as usize].is_none());
+        assert!((0..bytes).step_by(grain).all(|off| !window_on_card(window + off, grain)));
+        assert_eq!(fence_value, 4 * (1 + if coverage == 0 { 0 } else { reuse as u64 }));
+        let after = um.usage().expect("driver usage after retirement");
+        println!("SGM_INDEX_EXACT mode={mode} stride={index_stride} grain={grain} mib={mib} reuse={reuse} updates={updates} coverage={coverage} frames=4 fences={fence_value} usage_after={after:?}");
+    }
+
     /// Pages of known bytes move from RAM to the card and back through the
     /// unified memory layer ([`Um::place`], [`Um::settle`]); the bytes are
     /// then the same seen by the CPU (pool window, title addresses) and read
