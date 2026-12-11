@@ -14414,6 +14414,40 @@ impl<'a> Lower<'a> {
             };
             self.src0 = Some(x);
         }
+        // All lanes (including helpers) hold the same literal in this straight-line case.
+        // Leave guarded, varying and waterfall reads on their original path.
+        if self.s.pixel
+            && !self.x.native.wave64
+            && name == "v_readfirstlane_b32"
+            && super::shader_opt() & super::bitcode::opt::FIRST != 0
+            && guard.is_none()
+            && self.x.p.blocks.len() == 1
+            && self.x.st.guards[b][..=i].iter().all(Option::is_none)
+            && v.dpp.is_none()
+            && v.sdwa.is_none()
+            && !v.clamp
+            && v.omod == 0
+            && v.neg == 0
+            && v.abs == 0
+            && v.src.len() == 1
+            && let Some(&Operand::Vector { reg, .. }) = v.src.first()
+            && let Some(value) = inst.read(Reg::V(reg))
+            && let Some(prev) = i.checked_sub(1).map(|j| &self.x.p.blocks[b].insts[j])
+            && prev.name() == "v_mov_b32"
+            && prev.writes.as_slice() == [(Reg::V(reg), value)]
+            && let Fields::Valu(m) = &prev.fields
+            && m.dpp.is_none()
+            && m.sdwa.is_none()
+            && !m.clamp
+            && m.omod == 0
+            && m.neg == 0
+            && m.abs == 0
+            && m.src.len() == 1
+            && matches!(m.src.first(), Some(Operand::Const(128..=192) | Operand::Literal(_)))
+        {
+            let x = self.src(inst, 0)?;
+            return self.write_i(inst, x, None);
+        }
         let r = self.valu_op(inst, guard);
         self.src0 = None;
         r
