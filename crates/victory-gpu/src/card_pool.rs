@@ -430,7 +430,7 @@ mod room_profile_tests {
 				Alignment: D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
 				Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
 			};
-			let mut heap = None;
+			let mut heap: Option<ID3D12Heap> = None;
 			unsafe { host.device.CreateHeap(&desc, &mut heap) }.expect("real 4MiB heap");
 			heap.expect("heap")
 		};
@@ -449,7 +449,7 @@ mod room_profile_tests {
 					block.used = used_bits.rotate_left(((i * 3) & 63) as u32);
 				}
 				for slots in 1..=4u32 {
-					let mut expected = None;
+					let mut expected: Option<(u32, usize, u32)> = None;
 					for (i, block) in pool.blocks.iter().enumerate() {
 						if let Some(first) = (0..=SLOTS - slots)
 							.find(|&first| block.used & mask(first, slots) == 0)
