@@ -63,6 +63,8 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides ([`by_address`]): `buffer` is the side
     /// shaders see, and this is the rest of the copy.
     card: Option<Card>,
+    #[cfg(feature = "diagnostics")]
+    zero_source: bool,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -1106,6 +1108,30 @@ impl Shadow {
         self.place.is_some()
     }
 
+    #[cfg(feature = "diagnostics")]
+    fn geometry_backing_kind(placed: bool, on_card: Option<bool>, zero_source: bool) -> &'static str {
+        if placed {
+            "placed"
+        } else if zero_source {
+            "zero-filled-host-visible"
+        } else {
+            match on_card {
+                Some(true) => "two-sided-device-local",
+                Some(false) => "two-sided-host-visible",
+                None => "single-sided-shadow",
+            }
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn geometry_backing(&self) -> &'static str {
+        Self::geometry_backing_kind(
+            self.place.is_some(),
+            self.card.as_ref().map(|card| card.on_card),
+            self.zero_source,
+        )
+    }
+
     /// Whether this is an unsized loose 4 MiB window outside any title buffer.
     pub(crate) fn is_window(&self) -> bool {
         self.window
@@ -1170,6 +1196,8 @@ impl Shadow {
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
+        #[cfg(feature = "diagnostics")]
+        { shadow.zero_source = true; }
         Some(shadow)
     }
 
@@ -1210,6 +1238,8 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             card: None,
+            #[cfg(feature = "diagnostics")]
+            zero_source: false,
             window: false,
             changes_only: Default::default(),
             place: None,
@@ -1950,6 +1980,23 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// while that has room. `by_address`: memory the programs that find it by
 /// address read ([`by_address`]); else a buffer's (the lists' upload memory,
 /// `crate::upload`), of which the pages written go up whole.
+#[cfg(all(test, feature = "diagnostics"))]
+thread_local! {
+    static GEOMETRY_HOST_VISIBLE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) fn geometry_host_visible_only<T>(f: impl FnOnce() -> T) -> T {
+    GEOMETRY_HOST_VISIBLE_ONLY.with(|flag| {
+        struct Reset<'a>(&'a std::cell::Cell<bool>, bool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) { self.0.set(self.1); }
+        }
+        let _reset = Reset(flag, flag.replace(true));
+        f()
+    })
+}
+
 fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     // At most so much on the card's own memory, and while it has room; past
@@ -1959,6 +2006,8 @@ fn two_sided(start: u64, len: u64, by_address: bool) -> Option<Arc<Shadow>> {
     let room = host
         .video_memory()
         .is_none_or(|[budget, used, ..]| used + size < budget / 100 * 97);
+    #[cfg(all(test, feature = "diagnostics"))]
+    let room = room && !GEOMETRY_HOST_VISIBLE_ONLY.with(|flag| flag.get());
     let (staging, data) = host.shared_buffer(size)?;
     let on_card = if room {
         reserve_card(&CARD_RESERVED, size, most, || host.uav_buffer(size))
@@ -2231,4 +2280,20 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod geometry_provenance_tests {
+    use super::Shadow;
+
+    #[test]
+    fn geometry_backing_classifies_real_and_zero_sources() {
+        let kind = Shadow::geometry_backing_kind;
+        assert_eq!(kind(true, None, false), "placed");
+        assert_eq!(kind(false, Some(true), false), "two-sided-device-local");
+        assert_eq!(kind(false, Some(false), false), "two-sided-host-visible");
+        assert_eq!(kind(false, None, false), "single-sided-shadow");
+        assert_eq!(kind(false, None, true), "zero-filled-host-visible");
+        assert_eq!(kind(true, None, true), "placed");
+    }
 }

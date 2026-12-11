@@ -3270,6 +3270,26 @@ pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 =
 /// have their own.
 static CARD_LISTS: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
+// Test-only, synchronous submission telemetry, scoped to the calling thread.
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) struct GeometryUploadTrace {
+    query: ID3D12QueryHeap,
+    back: ID3D12Resource,
+    offset: u64,
+    pub(crate) refresh_ns: u128,
+    pub(crate) card_prepare_ns: u128,
+    pub(crate) card_record_ns: u128,
+    pub(crate) bytes: u64,
+    pub(crate) ranges: usize,
+    pub(crate) copies: usize,
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+thread_local! {
+    static GEOMETRY_UPLOAD_TRACE: std::cell::RefCell<Option<GeometryUploadTrace>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
     /// The copies whose card side was brought up to date, alive until the
@@ -4955,9 +4975,17 @@ impl Host {
     /// is nothing to do.
     fn card_before(&self) -> Option<CardPlan> {
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
+        #[cfg(all(test, feature = "diagnostics"))]
+        let trace_prepare = std::time::Instant::now();
         let dirty = crate::shadow::card_dirty();
         gathering.end();
         if dirty.is_empty() {
+            #[cfg(all(test, feature = "diagnostics"))]
+            GEOMETRY_UPLOAD_TRACE.with(|slot| {
+                if let Some(t) = slot.borrow_mut().as_mut() {
+                    t.card_prepare_ns = trace_prepare.elapsed().as_nanos();
+                }
+            });
             return None;
         }
         // The bytes as they are now, whatever later submissions put there.
@@ -4972,6 +5000,19 @@ impl Host {
         };
         let _recording = crate::timeline::span("copies in the card's memory: the list");
         let (allocator, list) = &sync;
+        #[cfg(all(test, feature = "diagnostics"))]
+        let trace_query = GEOMETRY_UPLOAD_TRACE.with(|slot| {
+            slot.borrow_mut().as_mut().map(|t| {
+                assert_eq!(t.copies, 0, "one card prelude per traced submission");
+                t.card_prepare_ns = trace_prepare.elapsed().as_nanos();
+                t.copies = dirty.len();
+                t.ranges = dirty.iter().map(|(_, r)| r.len()).sum();
+                t.bytes = dirty.iter().flat_map(|(_, r)| r).map(|&(a, b)| (b - a) as u64).sum();
+                (t.query.clone(), t.back.clone(), t.offset)
+            })
+        });
+        #[cfg(all(test, feature = "diagnostics"))]
+        let trace_record = std::time::Instant::now();
         // SAFETY: the list's last run finished (it ran ahead of a
         // submission that was waited for, and came back after that);
         // live buffers, and the ranges lie in them.
@@ -4979,6 +5020,10 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 allocator.Reset()?;
                 list.Reset(allocator, None)?;
+                #[cfg(all(test, feature = "diagnostics"))]
+                if let Some((query, _, _)) = &trace_query {
+                    list.EndQuery(query, D3D12_QUERY_TYPE_TIMESTAMP, 8);
+                }
                 if let Some(own) = &own {
                     own.record(self, list, &dirty);
                 }
@@ -5003,7 +5048,18 @@ impl Host {
                     #[cfg(feature = "diagnostics")]
                     traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
                 }
+                #[cfg(all(test, feature = "diagnostics"))]
+                if let Some((query, back, offset)) = &trace_query {
+                    list.EndQuery(query, D3D12_QUERY_TYPE_TIMESTAMP, 9);
+                    list.ResolveQueryData(query, D3D12_QUERY_TYPE_TIMESTAMP, 8, 2, back, *offset);
+                }
                 list.Close()?;
+                #[cfg(all(test, feature = "diagnostics"))]
+                GEOMETRY_UPLOAD_TRACE.with(|slot| {
+                    if let Some(t) = slot.borrow_mut().as_mut() {
+                        t.card_record_ns = trace_record.elapsed().as_nanos();
+                    }
+                });
                 self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                 EXECUTES[0].fetch_add(1, Ordering::Relaxed);
                 Ok(())
@@ -5147,6 +5203,34 @@ impl Host {
 
     /// Runs closed lists and waits for them, and with [`Flight`] for
     /// everything sent to the card before them, which is settled first.
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn geometry_timestamp_frequency(&self) -> u64 {
+        unsafe { self.queue.GetTimestampFrequency().expect("timestamp frequency") }
+    }
+
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn execute_geometry_trace(
+        &self, list: &HostList, query: &ID3D12QueryHeap, back: &ID3D12Resource, offset: u64,
+    ) -> GeometryUploadTrace {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                GEOMETRY_UPLOAD_TRACE.with(|slot| { slot.borrow_mut().take(); });
+            }
+        }
+        GEOMETRY_UPLOAD_TRACE.with(|slot| {
+            assert!(slot.borrow().is_none());
+            *slot.borrow_mut() = Some(GeometryUploadTrace {
+                query: query.clone(), back: back.clone(), offset,
+                refresh_ns: 0, card_prepare_ns: 0, card_record_ns: 0,
+                bytes: 0, ranges: 0, copies: 0,
+            });
+        });
+        let _reset = Reset;
+        self.execute(&[list]);
+        GEOMETRY_UPLOAD_TRACE.with(|slot| slot.borrow_mut().take().unwrap())
+    }
+
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
@@ -5433,7 +5517,15 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let feed_steps = spans::milestone();
         stage.next("submit: refreshes");
+        #[cfg(all(test, feature = "diagnostics"))]
+        let trace_refresh = std::time::Instant::now();
         batch.refresh_front(runs);
+        #[cfg(all(test, feature = "diagnostics"))]
+        GEOMETRY_UPLOAD_TRACE.with(|slot| {
+            if let Some(t) = slot.borrow_mut().as_mut() {
+                t.refresh_ns += trace_refresh.elapsed().as_nanos();
+            }
+        });
         stage.next("submit: the lists' steps");
         let merge_joints = late
             && one_execute()
@@ -5534,7 +5626,15 @@ impl Host {
         }
         batch.fill();
         stage.next("submit: the last refreshes");
+        #[cfg(all(test, feature = "diagnostics"))]
+        let trace_refresh = std::time::Instant::now();
         batch.flush();
+        #[cfg(all(test, feature = "diagnostics"))]
+        GEOMETRY_UPLOAD_TRACE.with(|slot| {
+            if let Some(t) = slot.borrow_mut().as_mut() {
+                t.refresh_ns += trace_refresh.elapsed().as_nanos();
+            }
+        });
         crate::watch::ask_once_end();
         split.part(split::STEPS);
         #[cfg(feature = "diagnostics")]

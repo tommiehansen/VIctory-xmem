@@ -778,6 +778,48 @@ impl Sent {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Default)]
+struct GeometryBind {
+    address: u64,
+    gpu: u64,
+    requested: u32,
+    bound: u32,
+    backing: &'static str,
+}
+
+#[cfg(feature = "diagnostics")]
+impl GeometryBind {
+    fn requested(address: u64, requested: u32) -> Self {
+        Self { address, requested, backing: "unbound", ..Self::default() }
+    }
+
+    fn selected(&mut self, gpu: u64, bound: u32, backing: &'static str) {
+        self.gpu = gpu;
+        self.bound = bound;
+        self.backing = backing;
+    }
+
+    fn report(self, draw: u64, slot: u32) {
+        // For aliases only, this is a title-page snapshot, not GPU traffic.
+        let title_card_bytes = if matches!(self.backing, "mirror" | "placed") {
+            crate::um::card_bytes(self.address as usize, self.bound as usize) as u64
+        } else {
+            0
+        };
+        tracing::info!(
+            draw, slot,
+            address = format_args!("{:#x}", self.address),
+            gpu = format_args!("{:#x}", self.gpu),
+            requested = self.requested,
+            bound = self.bound,
+            backing = self.backing,
+            title_card_bytes,
+            "geometry bind provenance"
+        );
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -896,6 +938,12 @@ pub(crate) struct State {
     rebinds: [u64; 2],
     vertex_set: Option<(u32, u32)>,
     index_set: Option<u32>,
+    #[cfg(feature = "diagnostics")]
+    geometry_vertex: [GeometryBind; 32],
+    #[cfg(feature = "diagnostics")]
+    geometry_index: GeometryBind,
+    #[cfg(feature = "diagnostics")]
+    geometry_slots: u32,
 }
 
 impl Drop for State {
@@ -2395,82 +2443,8 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
-        let l = &list.list;
-        // Vertex buffers the input layout reads.
-        if !(self.vertex_set == Some((self.vertex_stamp, p.slots))) {
-            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-            let mut count = 0;
-            let mut direct = true;
-            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-                if p.slots & 1 << slot == 0 {
-                    continue;
-                }
-                count = slot + 1;
-                if v.address == 0 || v.size == 0 {
-                    continue;
-                }
-                if !crate::um::cpu_ask(v.address, u64::from(v.size), "vertex buffer")
-                    && let Some(gpu) = crate::um::gpu_at(v.address, u64::from(v.size))
-                {
-                    *view = D3D12_VERTEX_BUFFER_VIEW {
-                        BufferLocation: gpu,
-                        SizeInBytes: v.size,
-                        StrideInBytes: v.stride,
-                    };
-                    continue;
-                }
-                direct = false;
-                let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
-                    continue;
-                };
-                shadow.refresh(list, v.address, u64::from(v.size));
-                *view = D3D12_VERTEX_BUFFER_VIEW {
-                    BufferLocation: shadow.gpu(v.address),
-                    SizeInBytes: v
-                        .size
-                        .min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                    StrideInBytes: v.stride,
-                };
-            }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
-                }
-            }
-            self.vertex_set = direct.then_some((self.vertex_stamp, p.slots));
-        }
-        if indexed && !(self.index_set == Some(self.index_stamp)) {
-            let v = self.index;
-            let direct = if !crate::um::cpu_ask(v.address, u64::from(v.size), "index buffer") {
-                crate::um::gpu_at(v.address, u64::from(v.size))
-            } else {
-                None
-            };
-            let view = match direct {
-                Some(gpu) => D3D12_INDEX_BUFFER_VIEW {
-                    BufferLocation: gpu,
-                    SizeInBytes: v.size,
-                    Format: DXGI_FORMAT(v.format as i32),
-                },
-                None => {
-                    let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
-                        return false;
-                    };
-                    shadow.refresh(list, v.address, u64::from(v.size));
-                    D3D12_INDEX_BUFFER_VIEW {
-                        BufferLocation: shadow.gpu(v.address),
-                        SizeInBytes: v
-                            .size
-                            .min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                        Format: DXGI_FORMAT(v.format as i32),
-                    }
-                }
-            };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
-            list.mark_indexed();
-            self.index_set = direct.is_some().then_some(self.index_stamp);
+        if !self.prepare_geometry(list, p.slots, indexed) {
+            return false;
         }
         const RENDER_TARGET: u32 = 0x4;
         // A view that writes neither plane keeps the texture readable:
@@ -2503,6 +2477,108 @@ impl State {
             crate::list::ensure_state(list, self.depth as This, state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
+        true
+    }
+
+    // Shared by ordinary draw preparation and the exact IA readback fixture.
+    #[inline]
+    fn prepare_geometry(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        let l = &list.list;
+        // Vertex buffers the input layout reads.
+        #[cfg(feature = "diagnostics")]
+        { self.geometry_slots = slots; }
+        if !(self.vertex_set == Some((self.vertex_stamp, slots))) {
+            #[cfg(feature = "diagnostics")]
+            { self.geometry_vertex = [GeometryBind::default(); 32]; }
+            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let mut count = 0;
+            let mut direct = true;
+            for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
+                if slots & 1 << slot == 0 {
+                    continue;
+                }
+                count = slot + 1;
+                #[cfg(feature = "diagnostics")]
+                { self.geometry_vertex[slot] = GeometryBind::requested(v.address, v.size); }
+                if v.address == 0 || v.size == 0 {
+                    continue;
+                }
+                if !crate::um::cpu_ask(v.address, u64::from(v.size), "vertex buffer")
+                    && let Some(gpu) = crate::um::gpu_at(v.address, u64::from(v.size))
+                {
+                    *view = D3D12_VERTEX_BUFFER_VIEW {
+                        BufferLocation: gpu,
+                        SizeInBytes: v.size,
+                        StrideInBytes: v.stride,
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    self.geometry_vertex[slot].selected(gpu, v.size, "mirror");
+                    continue;
+                }
+                direct = false;
+                let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
+                    continue;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                *view = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v
+                        .size
+                        .min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    StrideInBytes: v.stride,
+                };
+                #[cfg(feature = "diagnostics")]
+                self.geometry_vertex[slot].selected(view.BufferLocation, view.SizeInBytes, shadow.geometry_backing());
+            }
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe {
+                if count > 0 {
+                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                }
+            }
+            self.vertex_set = direct.then_some((self.vertex_stamp, slots));
+        }
+        if indexed && !(self.index_set == Some(self.index_stamp)) {
+            let v = self.index;
+            #[cfg(feature = "diagnostics")]
+            { self.geometry_index = GeometryBind::requested(v.address, v.size); }
+            let direct = if !crate::um::cpu_ask(v.address, u64::from(v.size), "index buffer") {
+                crate::um::gpu_at(v.address, u64::from(v.size))
+            } else {
+                None
+            };
+            let view = match direct {
+                Some(gpu) => {
+                    #[cfg(feature = "diagnostics")]
+                    self.geometry_index.selected(gpu, v.size, "mirror");
+                    D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: gpu,
+                        SizeInBytes: v.size,
+                        Format: DXGI_FORMAT(v.format as i32),
+                    }
+                },
+                None => {
+                    let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
+                        return false;
+                    };
+                    shadow.refresh(list, v.address, u64::from(v.size));
+                    let view = D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: shadow.gpu(v.address),
+                        SizeInBytes: v
+                            .size
+                            .min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                        Format: DXGI_FORMAT(v.format as i32),
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    self.geometry_index.selected(view.BufferLocation, view.SizeInBytes, shadow.geometry_backing());
+                    view
+                }
+            };
+            // SAFETY: an open list; the view names a live host buffer.
+            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            list.mark_indexed();
+            self.index_set = direct.is_some().then_some(self.index_stamp);
+        }
         true
     }
 
@@ -6546,6 +6622,27 @@ impl State {
         out
     }
 
+    #[cfg(feature = "diagnostics")]
+    fn report_geometry(&self, indexed: bool) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_GEOMETRY_BIND_DIAGNOSTIC").is_some_and(|v| v == "1")) {
+            return;
+        }
+        static DRAWS: AtomicU64 = AtomicU64::new(0);
+        let draw = DRAWS.fetch_add(1, Ordering::Relaxed);
+        if draw >= 4096 {
+            return;
+        }
+        for (slot, &binding) in self.geometry_vertex.iter().enumerate() {
+            if self.geometry_slots & (1 << slot) != 0 {
+                binding.report(draw, slot as u32);
+            }
+        }
+        if indexed {
+            self.geometry_index.report(draw, 32);
+        }
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -6588,6 +6685,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                 self.tiled(list, p, false, false, None);
+            }
+            #[cfg(feature = "diagnostics")]
+            if !rects {
+                self.report_geometry(false);
             }
             unsafe {
                 list.list
@@ -6702,6 +6803,8 @@ impl State {
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                 self.tiled(list, p, false, true, None);
             }
+            #[cfg(feature = "diagnostics")]
+            self.report_geometry(true);
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -8327,4 +8430,342 @@ pub(crate) fn b9_coverage_word_for_test(mask: u64, dword: u32) -> u32 {
     let mut state = State::default();
     state.set_quad_mask(mask);
     state.host_word(false, victory_shader::emit::USER_PIXEL_SAMPLES, 0, dword, None)
+}
+
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+mod geometry_ia_readback_tests {
+    use super::{IndexView, State, VertexView};
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+    use windows::core::s;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc,
+    };
+
+    // Exercise ordinary IA selection/refresh; a native test pipeline makes
+    // vertex and index reads observable without changing residency policy.
+    #[test]
+    fn ordinary_geometry_shadow_and_zero_readback() {
+        geometry_readback(false, false);
+        geometry_readback(false, true);
+    }
+
+    #[test]
+    #[ignore = "physical unified-memory driver required"]
+    fn ordinary_geometry_placed_mirror_cached_readback() {
+        geometry_readback(true, false);
+    }
+
+    fn geometry_readback(unified: bool, host_visible: bool) {
+        use windows_sys::Win32::System::Memory as mem;
+        let host = crate::host::host().expect("D3D12 host required");
+        let page = 64 << 10;
+        let mode = if unified { "unified" } else if host_visible { "host-visible" } else { "default" };
+        let pool = if unified {
+            assert_eq!(u32::from_le_bytes(host.adapter_id()[..4].try_into().unwrap()), 0x1002);
+            assert!(crate::um::active(), "actual unified memory required");
+            let bytes = 4 << 20;
+            let (id, _) = crate::um::pool(bytes as u64, false, true).expect("RAM pool");
+            let mut requirements = mem::MEM_ADDRESS_REQUIREMENTS {
+                LowestStartingAddress: crate::um::SPACE.0 as *mut _,
+                HighestEndingAddress: (0xE000_0000usize - 1) as *mut _,
+                Alignment: bytes,
+            };
+            let mut parameter = mem::MEM_EXTENDED_PARAMETER::default();
+            parameter.Anonymous1._bitfield = mem::MemExtendedParameterAddressRequirements as u64;
+            parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+            let at = unsafe {
+                mem::VirtualAlloc2(
+                    windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                    std::ptr::null_mut(), bytes, MEM_RESERVE | MEM_COMMIT,
+                    PAGE_READWRITE, &mut parameter, 1
+                )
+            } as usize;
+            assert_ne!(at, 0);
+            assert!(crate::um::alias(id, 0, bytes, at));
+            crate::um::span(at, bytes);
+            assert!(crate::um::covers(at as u64, page as u64));
+            assert!(!crate::um::mirrored_at(at as u64, page as u64), "first placed case needs a fresh mirror");
+            Some((id, at, bytes))
+        } else { None };
+        // Kept until process exit, as in the other title-memory tests.
+        let memory = pool.map_or_else(|| unsafe {
+            VirtualAlloc(std::ptr::null(), page, MEM_COMMIT | MEM_RESERVE | 0x20_0000, PAGE_READWRITE) as usize
+        }, |(_, at, _)| at);
+        assert_ne!(memory, 0);
+        if !unified {
+            assert!(!crate::um::covers(memory as u64, page as u64));
+        }
+        let hole = unsafe {
+            VirtualAlloc(std::ptr::null(), page, MEM_RESERVE, PAGE_NOACCESS)
+        } as usize;
+        assert_ne!(hole, 0);
+        let values = [17u32, 17, 17, 93, 93, 93];
+        let indices = [3u16, 4, 5];
+        unsafe {
+            std::ptr::copy_nonoverlapping(values.as_ptr(), memory as *mut u32, values.len());
+            std::ptr::copy_nonoverlapping(indices.as_ptr(), (memory + 64) as *mut u16, indices.len());
+        }
+        crate::shadow::register(memory, memory as u64, page as u64);
+
+        let samples = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+        let resource = |kind, desc: &D3D12_RESOURCE_DESC, state| {
+            let heap = D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() };
+            let mut made: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made
+                ).unwrap();
+            }
+            made.unwrap()
+        };
+        let format = DXGI_FORMAT(42); // R32_UINT
+        let target = resource(D3D12_HEAP_TYPE_DEFAULT, &D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1,
+            Format: format, SampleDesc: samples,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..Default::default()
+        }, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const PIXEL_BYTES: usize = 4096;
+        const BYTES: usize = PIXEL_BYTES + 80;
+        let back = resource(D3D12_HEAP_TYPE_READBACK, &D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: BYTES as u64, Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+            SampleDesc: samples, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        }, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        const SOURCE: &str = r#"
+#define RS "RootFlags(ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT)"
+struct Out { float4 position : SV_Position; nointerpolation uint value : VALUE; };
+[RootSignature(RS)]
+Out corner(uint i : SV_VertexID, uint value : VALUE) {
+    Out o;
+    uint j = i % 3;
+    o.position = float4(float(j & 1) * 4.0 - 1.0, float(j >> 1) * 4.0 - 1.0, 0.0, 1.0);
+    o.value = value;
+    return o;
+}
+uint lit(Out o) : SV_Target { return o.value; }
+"#;
+        let vs = crate::host::compile(SOURCE, s!("corner"), s!("vs_5_1")).unwrap();
+        let ps = crate::host::compile(SOURCE, s!("lit"), s!("ps_5_1")).unwrap();
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len(),
+        };
+        let input = [D3D12_INPUT_ELEMENT_DESC {
+            SemanticName: s!("VALUE"), SemanticIndex: 0, Format: format,
+            InputSlot: 0, AlignedByteOffset: 0,
+            InputSlotClass: D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
+            InstanceDataStepRate: 0,
+        }];
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = 0xf;
+        let mut formats = [DXGI_FORMAT(0); 8];
+        formats[0] = format;
+        let (signature, pipeline) = unsafe {
+            let signature: ID3D12RootSignature = host.device.CreateRootSignature(0, &vs[..]).unwrap();
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&signature),
+                VS: code(&vs[..]), PS: code(&ps[..]),
+                InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                    pInputElementDescs: input.as_ptr(), NumElements: input.len() as u32,
+                },
+                BlendState: blend, SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID, CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(), ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1, RTVFormats: formats, SampleDesc: samples,
+                ..Default::default()
+            };
+            let pipeline: ID3D12PipelineState = host.device.CreateGraphicsPipelineState(&desc).unwrap();
+            (signature, pipeline)
+        };
+        let colour = host.rtv(Some(&target), None);
+        let mut query = None;
+        unsafe {
+            host.device.CreateQueryHeap(
+                &D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 10, NodeMask: 0,
+                }, &mut query
+            ).unwrap();
+        }
+        let query: ID3D12QueryHeap = query.unwrap();
+        let frequency = host.geometry_timestamp_frequency();
+        assert_ne!(frequency, 0);
+        let list = host.new_list().unwrap();
+        let l = &list.list;
+        unsafe {
+            l.SetGraphicsRootSignature(&signature);
+            l.SetPipelineState(&pipeline);
+            l.OMSetRenderTargets(1, Some(&colour), false, None);
+            l.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0,
+                MinDepth: 0.0, MaxDepth: 1.0,
+            }]);
+            l.RSSetScissorRects(&[RECT { left: 0, top: 0, right: 4, bottom: 4 }]);
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+        }
+        let mut state = State::default();
+        state.set_vertex_buffers(0, &[VertexView { address: memory as u64, size: 24, stride: 4 }]);
+        state.set_index_buffer(Some(&IndexView {
+            address: (memory + 64) as u64, size: 6, format: 57,
+        }));
+        let recording = std::time::Instant::now();
+        for case in 0..4 {
+            let indexed = case == 1 || case == 2;
+            if case == 3 {
+                state.set_vertex_buffers(0, &[VertexView { address: hole as u64, size: 12, stride: 4 }]);
+            }
+            if unified && case == 2 {
+                assert_eq!(state.vertex_set, Some((state.vertex_stamp, 1)));
+                assert_eq!(state.index_set, Some(state.index_stamp));
+            }
+            let previous = (state.geometry_vertex[0].gpu, state.geometry_index.gpu);
+            let bind_start = std::time::Instant::now();
+            let bound = if host_visible {
+                crate::shadow::geometry_host_visible_only(|| state.prepare_geometry(&list, 1, indexed))
+            } else {
+                state.prepare_geometry(&list, 1, indexed)
+            };
+            let bind_ns = bind_start.elapsed().as_nanos();
+            assert!(bound);
+            let vertex = state.geometry_vertex[0];
+            assert_eq!(vertex.requested, if case == 3 { 12 } else { 24 });
+            assert_eq!(vertex.bound, vertex.requested);
+            assert_ne!(vertex.gpu, 0);
+            if case == 3 {
+                assert_eq!(vertex.backing, "zero-filled-host-visible");
+            } else {
+                let expected = if unified {
+                    if case == 0 { "placed" } else { "mirror" }
+                } else if host_visible {
+                    "two-sided-host-visible"
+                } else {
+                    "two-sided-device-local"
+                };
+                assert_eq!(vertex.backing, expected);
+                assert_eq!(vertex.address, memory as u64);
+            }
+            if unified && case == 0 {
+                assert!(state.vertex_set.is_none());
+                assert!(crate::um::mirrored_at(memory as u64, page as u64));
+            }
+            if unified && (case == 1 || case == 2) {
+                assert_eq!(state.vertex_set, Some((state.vertex_stamp, 1)));
+                assert_eq!(state.index_set, Some(state.index_stamp));
+                if case == 2 {
+                    assert_eq!((vertex.gpu, state.geometry_index.gpu), previous);
+                }
+            } else {
+                assert!(state.vertex_set.is_none());
+            }
+            if indexed {
+                let index = state.geometry_index;
+                assert_eq!(index.address, (memory + 64) as u64);
+                assert_eq!((index.requested, index.bound), (6, 6));
+                assert_eq!(index.backing, vertex.backing);
+                assert_eq!(index.gpu, vertex.gpu + 64);
+            }
+            println!("IA mode={mode} case={case} vertex={} index={} cached={} bind_ns={bind_ns}",
+                vertex.backing, if indexed { state.geometry_index.backing } else { "none" },
+                unified && case == 2);
+            unsafe {
+                // Nonzero sentinel, including the zero-source draw.
+                l.ClearRenderTargetView(colour, &[255.0; 4], None);
+                l.EndQuery(&query, D3D12_QUERY_TYPE_TIMESTAMP, case as u32 * 2);
+                if indexed { l.DrawIndexedInstanced(3, 1, 0, 0, 0); }
+                else { l.DrawInstanced(3, 1, 0, 0); }
+                l.EndQuery(&query, D3D12_QUERY_TYPE_TIMESTAMP, case as u32 * 2 + 1);
+                l.ResourceBarrier(&[crate::host::transition(
+                    &target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE
+                )]);
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&target),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let to = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&back),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: case as u64 * 1024,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: format, Width: 4, Height: 4, Depth: 1, RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                l.ResourceBarrier(&[crate::host::transition(
+                    &target, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET
+                )]);
+            }
+        }
+        unsafe {
+            l.ResolveQueryData(&query, D3D12_QUERY_TYPE_TIMESTAMP, 0, 8, &back, PIXEL_BYTES as u64);
+        }
+        list.close();
+        let record_ns = recording.elapsed().as_nanos();
+        let submission = std::time::Instant::now();
+        let trace = host.execute_geometry_trace(&list, &query, &back, (PIXEL_BYTES + 64) as u64);
+        let submit_ns = submission.elapsed().as_nanos();
+        if unified {
+            assert_eq!((trace.bytes, trace.ranges, trace.copies), (0, 0, 0));
+        } else {
+            assert!(trace.bytes >= 30 && trace.ranges > 0 && trace.copies == 1);
+        }
+        println!("IA_UPLOAD_CPU mode={mode} bytes={} ranges={} copies={} refresh_ns={} prepare_ns={} record_ns={}",
+            trace.bytes, trace.ranges, trace.copies, trace.refresh_ns, trace.card_prepare_ns, trace.card_record_ns);
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: BYTES }), Some(&mut mapped)).unwrap();
+            let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), BYTES);
+            for (case, expected) in [17u32, 93, 93, 0].into_iter().enumerate() {
+                for y in 0..4 {
+                    for x in 0..4 {
+                        let at = case * 1024 + y * 256 + x * 4;
+                        let actual = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+                        assert_eq!(actual, expected, "case={case} x={x} y={y}");
+                    }
+                }
+            }
+            let mut previous_end = 0;
+            if trace.copies != 0 {
+                let at = PIXEL_BYTES + 64;
+                let start = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                let end = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+                assert!(start != 0 && end >= start);
+                let ns = u128::from(end - start) * 1_000_000_000 / u128::from(frequency);
+                println!("IA_UPLOAD_GPU mode={mode} start={start} end={end} freq={frequency} ns={ns}");
+                previous_end = end;
+            } else {
+                println!("IA_UPLOAD_GPU mode={mode} none");
+            }
+            for case in 0..4 {
+                let at = PIXEL_BYTES + case * 16;
+                let start = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+                let end = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+                assert!(start != 0 && start >= previous_end && end >= start);
+                previous_end = end;
+                let ns = u128::from(end - start) * 1_000_000_000 / u128::from(frequency);
+                println!("IA_DRAW_GPU mode={mode} case={case} start={start} end={end} freq={frequency} ns={ns}");
+            }
+            back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
+        drop(list);
+        crate::shadow::unregister(memory, memory as u64);
+        if let Some((id, at, bytes)) = pool {
+            assert!(crate::um::unalias(at, bytes));
+            crate::um::span_gone(at);
+            crate::um::pool_gone(id);
+        }
+        println!("IA mode={mode} exact_pixels=64 recording_ns={record_ns} submit_wait_ns={submit_ns}");
+    }
 }
