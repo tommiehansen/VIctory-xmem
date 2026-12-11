@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "2b2201c6c5f6c536779b17ccc3eedcc0d030b239",
-  "test_family": "sgm-fence-proof-warp-v1",
+  "candidate": "aaa2d57815561b5c6c7ec3d1166e54b7c47875b6",
+  "test_family": "sgm-engine-flight-warp-v1",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "a1f030c365312d84f9b12bc7c7b8c3ab03e8aab9",
-    "crates/victory-gpu/src/host/event_snapshot.rs": "2d1fbe698681bdcd3b04886fe0dae2b1ee0c99e5"
+    "crates/victory-gpu/src/host/event_snapshot.rs": "e771bd18e09a8a65295be78c11e20d4a38ab88bf"
   },
   "inputs": {
-    "job/windows.ps1": "420b609395a4ad467ac796e908d02d8e4da524d9"
+    "job/windows.ps1": "5b29da58eca8eeb56dd65cb61782279da472f279"
   },
   "diagnostic_only": true,
-  "scope": "Six isolated exact tests on synchronous fence completion fix: five snapshot diagnostics and relay ordering. Not device-loss integration or physical performance qualification."
+  "scope": "Seven isolated exact tests, real gated host queue relay flight including FINISHED and caller-owned reset. No actual detached auto recycle, induced device loss or physical performance qualification."
 }

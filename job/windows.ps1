@@ -5,7 +5,7 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=2b2201c6c5f6c536779b17ccc3eedcc0d030b239
+pin=aaa2d57815561b5c6c7ec3d1166e54b7c47875b6
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-snapshot-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
@@ -13,7 +13,7 @@ git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = a1f030c365312d84f9b12bc7c7b8c3ab03e8aab9
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = 2d1fbe698681bdcd3b04886fe0dae2b1ee0c99e5
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = e771bd18e09a8a65295be78c11e20d4a38ab88bf
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/host/event_snapshot.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
@@ -30,7 +30,7 @@ export VICTORY_D3D12_WARP=1
 "$out/gpu-tests.exe" --exact host::event_snapshot::tests::immutable_snapshots_survive_recording_and_completion --ignored --nocapture --test-threads=1 2>&1 | tee "$out/warp.log"
 grep -F '1 passed; 0 failed' "$out/warp.log"
 sha256sum "$out/gpu-tests.exe" | awk '{print $1}' > "$out/exe.sha256"
-for name in snapshot_completion_rejects_removed_device_sentinel discarded_snapshot_recordings_release_ownership snapshot_retained_until_delayed_queue_and_replay_complete; do
+for name in snapshot_completion_rejects_removed_device_sentinel discarded_snapshot_recordings_release_ownership snapshot_retained_until_delayed_queue_and_replay_complete snapshot_retained_until_engine_flight_finishes; do
     grep -Fx "host::event_snapshot::tests::$name: test" "$out/tests.txt"
     flags=()
     if [ "$name" != snapshot_completion_rejects_removed_device_sentinel ]; then flags+=(--ignored); fi
