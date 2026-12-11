@@ -11364,15 +11364,31 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }
 }
 
-/// Emits a buffer-scoped Enhanced Barrier via `waits::record_buffer_or_global`
-/// (avoiding graphics pipeline drains and global `l2_wb_pending` on RADV),
-/// falling back to a legacy UAV barrier when Enhanced Barriers are unavailable.
+/// Keep the RADV buffer-sentinel optimization under Wine. Native D3D12
+/// requires a real RTAS buffer for buffer barriers with RTAS access flags;
+/// the ordinary UAV sentinel does not meet that requirement.
 unsafe fn rtas_buf_barrier(list: &ID3D12GraphicsCommandList4, barrier: &D3D12_GLOBAL_BARRIER) {
     if crate::waits::precise()
         && let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>()
     {
+        static WINE: OnceLock<bool> = OnceLock::new();
+        let wine = *WINE.get_or_init(|| {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: look up an export in the already-loaded ntdll.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null()
+                    && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        });
         // SAFETY: open command list with Enhanced Barriers supported.
-        unsafe { crate::waits::record_buffer_or_global(&list7, barrier) };
+        unsafe {
+            if wine {
+                crate::waits::record_buffer_or_global(&list7, barrier);
+            } else {
+                crate::waits::record(&list7, barrier);
+            }
+        }
     } else {
         // SAFETY: open command list; legacy UAV barrier fallback.
         unsafe { list.ResourceBarrier(&[uav_barrier()]) };
