@@ -1,0 +1,14 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
+  "candidate": "72b09f6b37621dbfbcb76b5c4315e70aee129c36",
+  "test_family": "sgm-wc-sparse-consumer-v1",
+  "fixture_blobs": {
+    "crates/victory-gpu/src/um.rs": "ad17b8d756cece4612d13c2cb6ad313ad985dcf7"
+  },
+  "inputs": {
+    "job/windows.ps1": "b81f4fa809885bd77b02a8d34cb5b78a01596a9b"
+  },
+  "diagnostic_only": true,
+  "scope": "Compile and export only; sparse UM consumer diagnostic requires physical GPU and patched RADV; no production change."
+}
