@@ -1,0 +1,26 @@
+name: Compute footprint diagnostic
+on:
+  push:
+    branches: [dev2/compute-footprint-windows-v1]
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile integrated diagnostic and test range helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib compute_footprint::tests -- --nocapture --test-threads=1 2>&1 | tee footprint.txt
+          grep -E 'test result: ok\. 2 passed; 0 failed' footprint.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: footprint
+          path: footprint.txt

@@ -5709,7 +5709,11 @@ impl State {
                 let Root::Table(table) = self.roots_ref(true).get(usize::from(u.slot))? else {
                     return None;
                 };
-                let at = table.checked_add(u64::from(u.table_offset_dwords / 8) * 32)?;
+                // Do not round a partial descriptor offset down to another view.
+                if u.table_offset_dwords % 8 != 0 || table % 32 != 0 {
+                    return None;
+                }
+                let at = table.checked_add(u64::from(u.table_offset_dwords) * 4)?;
                 let heap = self.heap_of(at)?;
                 if heap.samplers() || heap.index(at)? >= heap.count() { return None; }
                 // Validate the slot's generation with checked_view. Only explicit
