@@ -2410,6 +2410,18 @@ mod tests {
     #[test]
     #[ignore = "requires physical AMD GPU, patched RADV and VICTORY_PAGES=1"]
     fn sgm_index_demand_raster_exact() {
+        sgm_index_demand_raster(false);
+    }
+
+    /// Indexed ExecuteIndirect after the cached direct binding must request
+    /// the entire index view, even when both argument records are tiny.
+    #[test]
+    #[ignore = "requires physical AMD GPU, patched RADV and VICTORY_PAGES=1"]
+    fn sgm_index_demand_indirect_raster_exact() {
+        sgm_index_demand_raster(true);
+    }
+
+    fn sgm_index_demand_raster(indirect: bool) {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Dxgi::Common::*;
         use windows::core::s;
@@ -2514,7 +2526,45 @@ float lit(V v) : SV_Target { return v.value; }
                 D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut made).unwrap();
             made.unwrap()
         };
-        let back = host.read_back_buffer(4 * 1024).unwrap();
+        let draws = if indirect { 5 } else { 4 };
+        let back = host.read_back_buffer(draws as u64 * 1024).unwrap();
+        let args = indirect.then(|| {
+            // A separate real guest allocation keeps argument residency
+            // independent of the index-view demand being measured.
+            let (arg_id, arg_window) = pool(bytes as u64, false, true).unwrap();
+            let at = title_range(bytes);
+            assert!(alias(arg_id, 0, bytes, at));
+            span(at, bytes);
+            mirror_over(at as u64, bytes as u64).expect("argument mirror");
+            let records = [
+                3u32, 1, (pages[1] * K64 / stride) as u32, 0, 0,
+                3, 1, (pages[2] * K64 / stride) as u32, 0, 0,
+            ];
+            {
+                let _hold = hold_window(arg_window, bytes);
+                window_written(arg_window, 40);
+                unsafe {
+                    std::ptr::copy_nonoverlapping(records.as_ptr(),
+                        arg_window as *mut u32, records.len());
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                }
+            }
+            crate::shadow::register(at, at as u64, 40);
+            (arg_id, at)
+        });
+        let assert_residency = |full: bool| {
+            let expected = |page: usize| full || !bounded || pages.contains(&page);
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            while !(0..bytes / K64).all(|page|
+                !expected(page) || window_on_card(window + page * K64, K64)) {
+                assert!(Instant::now() < deadline, "actual indexed demand timed out");
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+            for page in 0..bytes / K64 {
+                assert_eq!(window_on_card(window + page * K64, K64), expected(page),
+                    "actual draw residency page {page}, full={full}");
+            }
+        };
         let rtv = host.rtv(Some(&target), None);
         let list = host.new_list().unwrap();
         crate::pipeline::with_host_pipeline_for_test(pipe, |pipeline| {
@@ -2530,7 +2580,10 @@ float lit(V v) : SV_Target { return v.value; }
                     at as u64, bytes as u32, format.0 as u32)));
             };
             bind(&mut state, aliases[0]);
-            for draw in 0..4 {
+            for draw in 0..draws {
+                if draw == 4 {
+                    assert_residency(false);
+                }
                 // Three distinct index offsets; the second reuses the cached binding.
                 // The fourth rebinds the other alias and draws the first offset again.
                 if draw == 3 { bind(&mut state, aliases[1]); }
@@ -2539,7 +2592,13 @@ float lit(V v) : SV_Target { return v.value; }
                     list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
                     list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
                 }
-                state.draw_indexed(&list, 3, 1, (page * K64 / stride) as u32, 0, 0);
+                if draw == 4 {
+                    let (_, at) = args.expect("registered arguments");
+                    assert!(state.execute_indirect(&list, (1, 20, 2), at as u64, None),
+                        "actual indexed ExecuteIndirect must record");
+                } else {
+                    state.draw_indexed(&list, 3, 1, (page * K64 / stride) as u32, 0, 0);
+                }
                 let from = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: unsafe { std::mem::transmute_copy(&target) },
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -2563,27 +2622,18 @@ float lit(V v) : SV_Target { return v.value; }
                 }
             }
             list.close();
-            // The production draw should have requested exactly the touched pages.
-            let expected = |page: usize| !bounded || pages.contains(&page);
-            let deadline = Instant::now() + std::time::Duration::from_secs(5);
-            while !(0..bytes / K64).all(|page|
-                !expected(page) || window_on_card(window + page * K64, K64)) {
-                assert!(Instant::now() < deadline, "actual indexed demand timed out");
-                std::thread::sleep(std::time::Duration::from_micros(100));
-            }
-            for page in 0..bytes / K64 {
-                assert_eq!(window_on_card(window + page * K64, K64), expected(page),
-                    "actual draw residency page {page}");
-            }
+            // The direct-only path stays bounded. Unknown indirect counts
+            // must instead promote the complete cached index view.
+            assert_residency(indirect);
             let hold = hold_window(window, bytes);
             host.execute(&[&list]);
             unsafe {
                 let mut ptr = std::ptr::null_mut();
                 back.Map(0, None, Some(&mut ptr)).unwrap();
                 assert!(!ptr.is_null());
-                let read = std::slice::from_raw_parts(ptr.cast::<u8>(), 4096);
-                for draw in 0..4 {
-                    let expected = ((draw % 3 + 1) * 64) as u8;
+                let read = std::slice::from_raw_parts(ptr.cast::<u8>(), draws * 1024);
+                for draw in 0..draws {
+                    let expected = if draw == 4 { 192 } else { ((draw % 3 + 1) * 64) as u8 };
                     for row in 0..4 {
                         let at = draw * 1024 + row * 256;
                         assert_eq!(&read[at..at + 4], &[expected; 4], "draw {draw} row {row}");
@@ -2601,8 +2651,19 @@ float lit(V v) : SV_Target { return v.value; }
             span_gone(at);
         }
         assert!(um.state().pools[id as usize].is_none());
-        println!("SGM_INDEX_RASTER_EXACT bounded={bounded} stride={stride} draws=4 pixels=64 promoted_bytes={}",
-            if bounded { pages.len() * K64 } else { bytes });
+        if let Some((arg_id, at)) = args {
+            crate::shadow::unregister(at, at as u64);
+            pool_gone(arg_id);
+            assert!(unalias(at, bytes));
+            span_gone(at);
+            assert!(um.state().pools[arg_id as usize].is_none());
+        }
+        if indirect {
+            println!("SGM_INDEX_INDIRECT_RASTER_EXACT bounded={bounded} stride={stride} direct_draws=4 indirect_records=2 pixels=80 promoted_bytes={bytes}");
+        } else {
+            println!("SGM_INDEX_RASTER_EXACT bounded={bounded} stride={stride} draws=4 pixels=64 promoted_bytes={}",
+                if bounded { pages.len() * K64 } else { bytes });
+        }
     }
 
     /// Demand index request census: use the real geometry binding and index request
