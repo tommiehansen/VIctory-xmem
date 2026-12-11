@@ -174,3 +174,62 @@ fn texture_journal_smoke() {matrix(1,32,2);}
 #[test]
 #[ignore="native paired timing"]
 fn texture_journal_paired() {matrix(12,2048,8);}
+
+#[test]
+fn texture_journal_registered_alias_audit() {
+    struct FrameReset;
+    impl Drop for FrameReset {
+        fn drop(&mut self) {crate::frame::set_test_frame(None);}
+    }
+    let _reset=FrameReset;
+    for enabled in [false,true] {
+        TEXTURE_FILTER.store(enabled,Relaxed);
+        crate::frame::set_test_frame(Some(10));
+        let a=Allocation::new(true,false);
+        let at=a.at as usize;
+        let section=a.section as usize;
+        let other=unsafe {MapViewOfFile(a.section,FILE_MAP_WRITE,0,0,a.size)};
+        let alias=other.Value as usize;
+        assert_ne!(alias,0);
+        crate::inplace::title_memory_view(at,a.size,section,0);
+        crate::inplace::title_memory_view(alias,a.size,section,0);
+        let s=make_staging(a.at,512,4);
+        assert!(s.refresh_timed()>0);
+        check(&s);
+        {
+            let last=s.last.lock().unwrap();
+            assert_eq!(last.levels.len(),4,"registered mip path must activate");
+            assert!(last.levels.iter().all(|l|l.hash.is_some()&&l.version!=0));
+            assert!(last.levels.iter().all(|l|l.checked==10));
+        }
+        crate::frame::set_test_frame(Some(11));
+        assert_eq!(s.refresh_timed(),0,"clean registered levels must skip");
+        assert!(s.last.lock().unwrap().levels.iter().all(|l|l.checked==10));
+        crate::frame::set_test_frame(Some(10+AUDIT_FRAMES));
+        assert!(s.refresh_timed()>0,"audit must read clean levels");
+        check(&s);
+        assert!(s.last.lock().unwrap().levels.iter().all(|l|l.checked==10+AUDIT_FRAMES));
+        crate::frame::set_test_frame(Some(11+AUDIT_FRAMES));
+        assert_eq!(s.refresh_timed(),0);
+        for i in 0..4 {
+            let off=(s.layout.mips[i].offset as usize+8).min(s.read-1);
+            unsafe {((alias+off) as *mut u8).write_volatile(0xa1+i as u8);}
+            assert!(s.refresh_timed()>0,"alias write must refresh mip {i}");
+            check(&s);
+        }
+        watch::title_memory_unmapping(alias,a.size);
+        unsafe {assert_ne!(UnmapViewOfFile(other),0);}
+        let other=unsafe {MapViewOfFile(a.section,FILE_MAP_WRITE,0,0,a.size)};
+        let alias=other.Value as usize;
+        assert_ne!(alias,0);
+        crate::inplace::title_memory_view(alias,a.size,section,0);
+        unsafe {((alias+16) as *mut u8).write_volatile(0x9b);}
+        s.refresh_timed();
+        check(&s);
+        drop(s);
+        watch::title_memory_unmapping(alias,a.size);
+        unsafe {assert_ne!(UnmapViewOfFile(other),0);}
+    }
+    TEXTURE_FILTER.store(true,Relaxed);
+    println!("TEX_JOURNAL_ALIAS_AUDIT_PASS modes=2 mips=4 alias_writes=8 alias_remaps=2 audits=2");
+}

@@ -160,7 +160,21 @@ pub(crate) extern "system" fn schedule(
 }
 
 /// Frames begun so far (frame waits that ended).
+#[cfg(test)]
+thread_local! {
+    static TEST_FRAME: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_frame(frame: Option<u64>) {
+    TEST_FRAME.with(|f| f.set(frame));
+}
+
 pub(crate) fn current() -> u64 {
+    #[cfg(test)]
+    if let Some(frame) = TEST_FRAME.with(|f| f.get()) {
+        return frame;
+    }
     FRAME.load(Ordering::Relaxed)
 }
 
