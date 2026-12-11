@@ -780,6 +780,8 @@ pub enum Root {
         srv: bool,
         data: Vec<u32>,
     },
+    /// A zero-initialized, readback-visible root UAV (dwords).
+    RawUav(u32),
 }
 
 /// Bindings for [`Host::draw`]: root arguments and the heap contents.
@@ -1040,7 +1042,7 @@ impl Host {
                         at.ptr += (index * size) as u64;
                         list.SetGraphicsRootDescriptorTable(*param, at);
                     }
-                    Root::View { .. } => return Err("root views in a draw".into()),
+                    Root::View { .. } | Root::RawUav(_) => return Err("root views in a draw".into()),
                 }
             }
             list.OMSetRenderTargets(1, Some(&rtv), false, None);
@@ -1187,6 +1189,8 @@ pub enum View<'a> {
     Cube(u32, u16, &'a [[f32; 4]]),
     /// A raw buffer UAV of this many dwords, zeroed.
     RawUav(u32),
+    /// A raw UAV initialized from an exact CPU dword image.
+    RawUavData(&'a [u32]),
     /// An RGBA32F texture UAV (width, height), zeroed.
     TextureUav(u32, u32),
     /// An R32_UINT texture UAV (width, height), zeroed (atomics).
@@ -1237,6 +1241,14 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_profile(root, pso, d, 0).map(|(out, _)| out)
+    }
+
+    /// optional repeated dispatch timing, excluding setup and readback
+    pub(crate) fn dispatch_profile(
+        &self, root: &ID3D12RootSignature, pso: &ID3D12PipelineState,
+        d: &Dispatch, repeats: u32,
+    ) -> Result<(Vec<Vec<u32>>, Option<(u64, u64, u64, u128)>), String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
@@ -1448,7 +1460,7 @@ impl Host {
                         );
                         keep.push(tex);
                     }
-                    View::RawUav(_) | View::HalfUav(_) => {
+                    View::RawUav(_) | View::RawUavData(_) | View::HalfUav(_) => {
                         // (dwords, format, elements, flags)
                         let (n, format, elements, flags) = match *v {
                             View::HalfUav(e) => (
@@ -1460,14 +1472,30 @@ impl Host {
                             View::RawUav(n) => {
                                 (n, DXGI_FORMAT_R32_TYPELESS, n, D3D12_BUFFER_UAV_FLAG_RAW)
                             }
+                            View::RawUavData(data) => (
+                                data.len().try_into().map_err(|_| "raw UAV too large")?,
+                                DXGI_FORMAT_R32_TYPELESS,
+                                data.len().try_into().map_err(|_| "raw UAV too large")?,
+                                D3D12_BUFFER_UAV_FLAG_RAW,
+                            ),
                             _ => unreachable!(),
                         };
                         let bytes = u64::from(n) * 4;
+                        let init = match *v {
+                            View::RawUavData(data) => Some(data),
+                            _ => None,
+                        };
                         let b = make(
                             D3D12_HEAP_TYPE_DEFAULT,
                             &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
-                            D3D12_RESOURCE_STATE_COMMON,
+                            if init.is_some() { D3D12_RESOURCE_STATE_COPY_DEST } else { D3D12_RESOURCE_STATE_COMMON },
                         )?;
+                        if let Some(data) = init {
+                            let source = upload(data)?;
+                            list.CopyBufferRegion(&b, 0, &source, 0, bytes);
+                            list.ResourceBarrier(&[transition(&b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                            keep.push(source);
+                        }
                         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                             Format: format,
                             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -1634,10 +1662,56 @@ impl Host {
                         }
                         keep.push(b);
                     }
+                    Root::RawUav(n) => {
+                        let bytes = u64::from(*n) * 4;
+                        let b = make(D3D12_HEAP_TYPE_DEFAULT,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                            D3D12_RESOURCE_STATE_COPY_DEST)?;
+                        let source = upload(&vec![0u32; *n as usize])?;
+                        list.CopyBufferRegion(&b, 0, &source, 0, bytes);
+                        list.ResourceBarrier(&[transition(&b, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        list.SetComputeRootUnorderedAccessView(*param, b.GetGPUVirtualAddress());
+                        let rb = make(D3D12_HEAP_TYPE_READBACK,
+                            &buffer(bytes, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST)?;
+                        keep.push(source);
+                        uavs.push((b, None, *n, rb));
+                    }
                 }
             }
             let [x, y, z] = d.groups;
-            list.Dispatch(x, y, z);
+            let timing = if repeats != 0 {
+                let mut query: Option<ID3D12QueryHeap> = None;
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
+                }, &mut query).map_err(err)?;
+                let query = query.ok_or("no timestamp heap")?;
+                let read = make(D3D12_HEAP_TYPE_READBACK,
+                    &buffer(16, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST)?;
+                let frequency = queue.GetTimestampFrequency().map_err(err)?;
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                };
+                // warm-up, then order every repeated write to the same UAV.
+                list.Dispatch(x, y, z);
+                list.ResourceBarrier(std::slice::from_ref(&barrier));
+                list.EndQuery(&query, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                for _ in 0..repeats {
+                    list.Dispatch(x, y, z);
+                    list.ResourceBarrier(std::slice::from_ref(&barrier));
+                }
+                list.EndQuery(&query, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(&query, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &read, 0);
+                Some((query, read, frequency))
+            } else {
+                list.Dispatch(x, y, z);
+                None
+            };
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1658,8 +1732,9 @@ impl Host {
                 }
             }
             list.Close().map_err(err)?;
-            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
+            let started = std::time::Instant::now();
+            queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             queue.Signal(&fence, 1).map_err(err)?;
             while fence.GetCompletedValue() < 1 {
                 if let Err(e) = dev.GetDeviceRemovedReason() {
@@ -1667,6 +1742,19 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            let wall = started.elapsed().as_nanos();
+            let measured = if let Some((_query, read, frequency)) = timing {
+                let mut p = std::ptr::null_mut();
+                read.Map(0, None, Some(&mut p)).map_err(err)?;
+                let ticks = std::slice::from_raw_parts(p.cast::<u64>(), 2);
+                let (begin, end) = (ticks[0], ticks[1]);
+                read.Unmap(0, None);
+                if frequency == 0 || end <= begin
+                    || u128::from(end-begin)*1_000_000_000 > wall*u128::from(frequency) {
+                    return Err(format!("invalid timestamp interval {begin} {end} {frequency} wall={wall}"));
+                }
+                Some((begin,end,frequency,wall))
+            } else { None };
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
@@ -1691,7 +1779,7 @@ impl Host {
                 out.push(words);
             }
             drop(keep);
-            Ok(out)
+            Ok((out, measured))
         }
     }
 }

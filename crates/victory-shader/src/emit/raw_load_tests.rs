@@ -194,3 +194,140 @@ fn global_subdword_loads_read_all_bytes_and_extend_the_sign() {
         "neither hardware nor WARP exercised all load forms"
     );
 }
+
+
+/// Actual vector guest readbacks across lanes, page boundaries and faults.
+#[test]
+#[ignore = "native page oracle and paired physical timestamps"]
+fn vector_guest_native_current_exact() {
+    use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, USER_MEMORY_BASE};
+    use super::{TEST_CLUSTER_GUEST_LOADS,TEST_VECTOR_GUEST_PROOF};
+    assert!(!super::uniform_guest_loads());
+    let _one=super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let physical=std::env::var("VICTORY_VECTOR_PHYSICAL").as_deref()==Ok("1");
+    let host=Host::new(!physical).expect("requested adapter with SM 6.6");
+    if physical {assert!(host.translation_caps().is_some_and(|(_,amd)|amd),"physical RDNA required");}
+    println!("VECTOR_ADAPTER physical={physical} name={:?}",host.adapter_name());
+    // Copy slots 2 and 3 use different patterns and different base offsets.
+    let page=0x40001usize;
+    let a:Vec<u32>=(0..16388u32).map(|i|0xa1000000 ^ i.wrapping_mul(37)).collect();
+    let b:Vec<u32>=(0..16392u32).map(|i|0xb2000000 ^ i.wrapping_mul(73)).collect();
+    let zero=vec![0u32;16384];
+    let mut directory=vec![0u32;MEMORY_PAGES as usize*2];
+    directory[page*2]=1 | MEMORY_READ_ONLY;
+    directory[page*2+1]=16;
+    directory[(page+1)*2]=2;
+    directory[(page+1)*2+1]=32;
+    let cases=super::vector_guest_fixture::CASES;
+    let mut completed=0;
+    for wave64 in [false,true] {
+      let lanes=if wave64 {64u32} else {32u32};
+      for case in cases {
+        let name=case.name;
+        let count=case.offsets.len() as u32;
+        let native=super::vector_guest_fixture::program(wave64,case);
+        let p=ir::build(&native.code,wave64,16).expect("IR");
+        let st=structure::structure(&p).expect("structure");
+        let io=io::raise(&p,&native).expect("IO");
+        let res=resource::track(&p,&native.layout,native.stage,Some(&st)).expect("resources");
+        assert_eq!(res.scalar.iter().filter(|(_,a)|a.param==resource::MEMORY).count(),count as usize,"{name}: guest loads must be tracked");
+        let mut handles=Vec::new();
+        let mut shaders=Vec::new();
+        let mut expected=Vec::new();
+        let mut faults=vec![0u32;MEMORY_FAULTS as usize];
+        let stride=if case.form==2 {4} else {16};
+        for &offset in case.offsets {
+            for lane in 0..lanes {
+                let at=case.address+lane*stride+offset;
+                let within=(at&65535) as usize/4;
+                let pg=0x40000usize+(at>>16) as usize;
+                let value=match pg.checked_sub(page) {
+                    Some(0)=>a[within+4],
+                    Some(1)=>b[within+8],
+                    _=>{faults[pg%(MEMORY_FAULTS as usize-1)+1]=pg as u32;0}
+                };
+                expected.push(value);
+            }
+        }
+        expected.extend(std::iter::repeat_n(0x1234_5678,lanes as usize));
+        for enabled in [false,true] {
+            TEST_CLUSTER_GUEST_LOADS.set(Some(true));
+            TEST_VECTOR_GUEST_PROOF.set(Some(enabled));
+            let l=lower::lower(&lower::Parts{native:&native,p:&p,st:&st,res:&res,io:&io,inputs:vec![],outputs:vec![],prims:vec![],mesh_stride:0});
+            TEST_VECTOR_GUEST_PROOF.set(None);
+            TEST_CLUSTER_GUEST_LOADS.set(None);
+            let l=l.expect("lower");
+            println!("VECTOR_WAVE_METADATA case={name} wave64={wave64} enabled={enabled} wave_size={:?}",l.wave_size);
+            handles.push(l.nonuniform_handles);
+            let shader=HostShader{
+                stage:HwStage::Cs,dxil:l.dxil,user_data:l.user_data,samplers:l.samplers,
+                static_samplers:vec![],root_cbvs:l.root_cbvs,root_srvs:l.root_srvs,
+                root_uavs:l.root_uavs,root_indexed_views:res.root_indexed_views.clone(),half_views:l.half_views,
+            };
+            shaders.push(shader);
+        }
+        let shared=case.expected[0]!=case.expected[1];
+        assert_eq!(handles,case.expected,"{name} activation");
+        if !shared { assert_eq!(shaders[0].dxil,shaders[1].dxil); }
+        let pipes:Vec<_>=shaders.iter().map(|s| host.compute_pipeline(s).expect("pipeline")).collect();
+        let mut execute=|mode:usize,repeats:u32| {
+            let shader=&shaders[mode];
+            assert!(shader.root_srvs.contains(&SLOT_MEMORY));
+            assert!(shader.root_uavs.contains(&SLOT_FAULTS));
+            let mut ud=vec![0;shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize]=match u.root {
+                    RootType::Other(k) if k==USER_MEMORY_BASE=>1,
+                    RootType::Constants if u.slot==0 && u.dword==0=>3,
+                    RootType::Constants if u.slot==0 && u.dword==3=>0x10000,
+                    RootType::Table=>0,
+                    RootType::Constants=>0,
+                    _=>panic!("unexpected user binding: {u:?}"),
+                };
+            }
+            let mut roots=vec![(0,Root::Constants(ud))];
+            let mut slots:Vec<_>=shader.root_srvs.iter().map(|&s|(s,1)).chain(shader.root_uavs.iter().map(|&s|(s,2))).collect();
+            slots.sort_unstable();
+            assert!(shader.root_cbvs.is_empty());
+            for (i,(s,k)) in slots.into_iter().enumerate() {
+                let arg=match (s,k) {
+                    (SLOT_MEMORY,1)=>Root::View{srv:true,data:directory.clone()},
+                    (SLOT_FAULTS,2)=>Root::RawUav(MEMORY_FAULTS),
+                    (SLOT_STRIDES,1)=>{let mut strides=vec![0u32;4];strides[0]=4;Root::View{srv:true,data:strides}},
+                    _=>panic!("unexpected root {s}/{k}"),
+                };
+                roots.push((i as u32+1,arg));
+            }
+            let (root,pso)=&pipes[mode];
+            let (out,timing)=host.dispatch_profile(root,pso,&Dispatch{roots,views:&[View::RawUav((count+1)*lanes),View::RawUavData(&zero),View::RawUavData(&a),View::RawUavData(&b)],samplers:&[],groups:[1,1,1]},repeats).expect("dispatch");
+            assert_eq!(out.len(),5);
+            assert_eq!(out[1],zero,"null view modified");
+            assert_eq!(out[2],a,"mapped page A modified");
+            assert_eq!(out[3],b,"mapped page B modified");
+            assert_eq!(out[0],expected,"{name} output mode={mode} wave64={wave64}");
+            assert_eq!(out[4],faults,"fault oracle");
+            completed+=1;
+            timing
+        };
+        for mode in [0,1] {
+            execute(mode,0);
+            println!("VECTOR_NATIVE_EXACT case={name} wave64={wave64} mode={mode} shared={shared} handles={handles:?}");
+        }
+        if physical {
+            for block in 0..12 {
+                let order=match block%4 {
+                    0=>[0,1,1,0,2,3],1=>[1,0,0,1,3,2],
+                    2=>[2,3,0,1,1,0],_=>[3,2,1,0,0,1],
+                };
+                let mut ticks=[(0u64,0u64,0u64,0u128);6];
+                for (slot,arm) in order.into_iter().enumerate() {
+                    ticks[slot]=execute(usize::from(arm==1),64).expect("timestamp");
+                }
+                println!("VECTOR_BLOCK case={name} wave64={wave64} block={block} order={order:?} ticks={ticks:?} repeats=64 exact=1");
+            }
+        }
+      }
+    }
+    assert_eq!(completed,if physical {888} else {24});
+    println!("VECTOR_NATIVE_COMPLETE physical={physical} exact={completed}");
+}
