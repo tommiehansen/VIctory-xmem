@@ -5875,6 +5875,12 @@ pub(crate) fn texture_held(resource: This) -> Option<(u32, crate::texture::Diges
         .map(|held| (held.first, held.hash))
 }
 
+#[cfg(all(windows, test))]
+std::thread_local! {
+    static PLACED_TEST_AFTER_MISS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
@@ -5894,6 +5900,10 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<Placed> {
         if let Some(&r) = map.get(&(address, *desc)) {
             return Some(Placed::retain(r as This));
         }
+    }
+    #[cfg(test)]
+    if let Some(hook) = PLACED_TEST_AFTER_MISS.with(|hook| hook.borrow_mut().take()) {
+        hook();
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -8827,5 +8837,71 @@ float4 lit() : SV_Target { return 1.0; }
         // Explicit override always wins.
         assert_eq!(room_percent_for_mode(Some(80), budget_20g, true), 80);
         assert_eq!(room_cap_percent_for_mode(Some(88), budget_20g, true), 88);
+    }
+}
+
+#[cfg(all(windows, test))]
+mod placed_duplicate_repro {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    #[test]
+    #[ignore = "isolated reproduction of existing duplicate target registration race"]
+    fn duplicate_miss_loses_target_registration() {
+        // A private viewed UAV texture; creating the Resource does not create its GPU copy.
+        let memory = unsafe {
+            VirtualAlloc(std::ptr::null(), 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert!(!memory.is_null());
+        let address = memory as u64;
+        let key = [3u32, 0, 0, 0, 16, 0, 16, (1 << 16) | 1, 28, 1, 0, 0, 4, 0];
+        let mut equivalent = key;
+        equivalent[1] = 0x12345678;
+        equivalent[13] = 0x87654321;
+        let spawn = |desc: [u32; 14]| {
+            let (miss_tx, miss_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                PLACED_TEST_AFTER_MISS.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        miss_tx.send(()).unwrap();
+                        go_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                    }));
+                });
+                texture_at(address, &desc).expect("placed resource")
+            });
+            (thread, miss_rx, go_tx)
+        };
+        let (first_worker, first_miss, first_go) = spawn(key);
+        let (second_worker, second_miss, second_go) = spawn(equivalent);
+        // Both actual production lookups have missed the same normalized key.
+        first_miss.recv_timeout(Duration::from_secs(10)).unwrap();
+        second_miss.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(placed_shard(address).read().unwrap().get(&(address, key)).is_none());
+        first_go.send(()).unwrap();
+        let first = first_worker.join().unwrap();
+        let pointer = first.this() as usize;
+        assert_eq!(TARGETS_AT.lock().unwrap().get(&address).copied(), Some(pointer));
+        // The second call already missed, so it constructs another Resource,
+        // registers it, loses insertion, then releases it.
+        second_go.send(()).unwrap();
+        let second = second_worker.join().unwrap();
+        assert_eq!(second.this() as usize, pointer);
+        assert_eq!(placed_shard(address).read().unwrap().get(&(address, key)).copied(),
+            Some(pointer));
+        assert_eq!(TARGETS_AT.lock().unwrap().get(&address).copied(), None,
+            "the winning live texture lost its target registration");
+        println!("PLACED_DUPLICATE_REPRO normalized_equal=1 same_live_pointer=1 target_before=1 target_after=0");
+        drop(first);
+        drop(second);
+        let removed = placed_shard(address).write().unwrap().remove(&(address, key)).unwrap();
+        assert_eq!(removed, pointer);
+        PLACED_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        drop(Placed(removed));
+        assert_ne!(unsafe { VirtualFree(memory, 0, MEM_RELEASE) }, 0);
     }
 }
