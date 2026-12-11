@@ -1,0 +1,58 @@
+name: Immutable send source reuse
+on:
+  push:
+    branches: [dev2/immutable-send-source-reuse-v1]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      VICTORY_D3D12_WARP: "1"
+      VICTORY_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check shared Windows dependency cache
+        id: compiler_cache
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/windows-compiler-cache.py plan
+      - name: Restore compiled dependencies
+        if: steps.compiler_cache.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.restore_path }}
+          run-id: ${{ steps.compiler_cache.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Start verified compiler object cache
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python scripts/windows-compiler-cache.py start
+      - name: Exact source reuse and ordered destination restoration
+        shell: bash
+        run: |
+          set -euo pipefail
+          for mode in copy compare; do
+            VICTORY_IMMUTABLE_SEND_REUSE="$mode" cargo test --locked --release -p victory-gpu --features diagnostics --lib immutable_send_reuse_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee "send-$mode.txt"
+            test "$(grep -c 'IMMUTABLE_SEND_EXACT size=' "send-$mode.txt")" -eq 8
+            grep -F 'IMMUTABLE_SEND_COMPLETE cases=8 bytes=7798784' "send-$mode.txt"
+          done
+      - name: Record compiler cache hits
+        if: always() && steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python scripts/windows-compiler-cache.py finish
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: immutable-send
+          path: |
+            send-*.txt
+            windows-output/compiler-cache-report.json

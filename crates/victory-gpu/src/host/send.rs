@@ -83,6 +83,10 @@ pub(super) struct Memory {
     buffer: ID3D12Resource,
     data: usize,
     size: u64,
+    // only the explicit write-back upload allocation permits CPU comparisons
+    readable: bool,
+    // initialized prefix from a single contiguous payload, or zero
+    snapshot_bytes: usize,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -182,12 +186,17 @@ impl<T> Kept<T> {
     }
 
     /// The smallest thing of at least `size` bytes, with its size.
+    #[cfg(test)]
     fn take(&mut self, size: u64) -> Option<(T, u64)> {
+        self.take_matching(size, |_| true)
+    }
+
+    fn take_matching(&mut self, size: u64, matches: impl Fn(&T) -> bool) -> Option<(T, u64)> {
         let at = self
             .things
             .iter()
             .enumerate()
-            .filter(|(_, (_, s))| *s >= size)
+            .filter(|(_, (thing, s))| *s >= size && matches(thing))
             .min_by_key(|(_, (_, s))| *s)
             .map(|(i, _)| i)?;
         let taken = self.things.swap_remove(at);
@@ -247,11 +256,27 @@ fn note_spare(spare: &Kept<Memory>) {
     COUNTS[SPARE_BYTES].store(spare.bytes(), Ordering::Relaxed);
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
+// diagnostic pilot: compare and copy arms use the same write-back allocation
+// normal uploads retain the original heap and never read its mapping
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReuseMode { Off, Copy, Compare }
+
+fn reuse_mode() -> ReuseMode {
+    static MODE: OnceLock<ReuseMode> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_IMMUTABLE_SEND_REUSE").as_deref() {
+        Ok("copy") => ReuseMode::Copy,
+        Ok("compare") => ReuseMode::Compare,
+        _ => ReuseMode::Off,
+    })
+}
+
+static REUSED: AtomicU64 = AtomicU64::new(0);
+
+fn memory(host: &Host, size: u64, readable: bool) -> Option<Memory> {
     COUNTS[LARGEST].fetch_max(size, Ordering::Relaxed);
     let spare = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let taken = spare.take(size);
+        let taken = spare.take_matching(size, |m| m.readable == readable);
         note_spare(&spare);
         taken
     };
@@ -259,7 +284,18 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
         Some((memory, _)) => memory,
         None => {
             let size = made_size(size);
-            let (buffer, data) = host.upload_buffer(size)?;
+            let (buffer, data, readable) = if readable {
+                match host.upload_in(size, true) {
+                    Some((buffer, data)) => (buffer, data, true),
+                    None => {
+                        let (buffer, data) = host.upload_buffer(size)?;
+                        (buffer, data, false)
+                    }
+                }
+            } else {
+                let (buffer, data) = host.upload_buffer(size)?;
+                (buffer, data, false)
+            };
             name(&buffer, || "bytes a submission sends up".into());
             COUNTS[ALIVE].fetch_add(1, Ordering::Relaxed);
             COUNTS[ALIVE_BYTES].fetch_add(size, Ordering::Relaxed);
@@ -268,6 +304,8 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
                 buffer,
                 data: data as usize,
                 size,
+                readable,
+                snapshot_bytes: 0,
             }
         }
     };
@@ -364,16 +402,45 @@ pub(super) fn take(
     if at == 0 {
         return None;
     }
-    let memory = memory(host, at)?;
+    let mode = reuse_mode();
+    let single = if mode != ReuseMode::Off && copies.len() == 1
+        && copies[0].pairs.1 == 0 && copies[0].runs.len() == 1
+    {
+        let (offset, to, n) = copies[0].runs[0];
+        (to == 0 && (65536..=1048576).contains(&n)).then_some((offset, n))
+    } else {
+        None
+    };
+    let mut memory = memory(host, at, single.is_some())?;
+    // The pool only returns allocations retired after their last GPU read.
+    // Upload resources cannot be GPU destinations. Compare exact initialized
+    // bytes, not a hash, and still record every destination copy below.
+    let reused = if let Some((offset, n)) = single {
+        if mode == ReuseMode::Compare && memory.readable && memory.snapshot_bytes == n {
+            // SAFETY: both mappings cover n initialized bytes; the submission
+            // owns this upload allocation and the refresh workers are finished.
+            unsafe {
+                let incoming = std::slice::from_raw_parts(dirty[0].0.card_data().add(offset), n);
+                let held = std::slice::from_raw_parts(memory.data as *const u8, n);
+                incoming == held
+            }
+        } else { false }
+    } else { false };
+    if reused {
+        REUSED.fetch_add(single.unwrap().1 as u64, Ordering::Relaxed);
+    }
+    memory.snapshot_bytes = 0;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(
-            copy.runs
-                .iter()
-                .map(|&(a, to, n)| (from + a, memory.data + to as usize, n)),
-        );
+        if !reused {
+            moves.extend(
+                copy.runs
+                    .iter()
+                    .map(|&(a, to, n)| (from + a, memory.data + to as usize, n)),
+            );
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
@@ -413,6 +480,9 @@ pub(super) fn take(
         Ordering::Relaxed,
     );
     crate::shadow::copy_all(moves);
+    if memory.readable {
+        memory.snapshot_bytes = single.map_or(0, |(_, n)| n);
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }
@@ -588,5 +658,98 @@ mod tests {
         let out = kept.trim();
         assert_eq!(sizes(&out), [128]);
         assert_eq!(sizes(&kept.things), [64]);
+    }
+}
+
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod immutable_send_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::*;
+
+    struct Watched { at: usize, size: usize }
+    impl Watched {
+        fn new(size: usize) -> Self {
+            let at = unsafe { VirtualAlloc(std::ptr::null(), size,
+                MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) } as usize;
+            assert_ne!(at, 0);
+            crate::shadow::register(at, at as u64, size as u64);
+            Self { at, size }
+        }
+    }
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            crate::shadow::unregister(self.at, self.at as u64);
+            crate::watch::title_memory_unmapping(self.at, self.size);
+            unsafe { VirtualFree(self.at as _, 0, MEM_RELEASE); }
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit synthetic D3D12 send source reuse"]
+    fn immutable_send_reuse_exact() {
+        let mode = reuse_mode();
+        assert!(mode != ReuseMode::Off);
+        let host = host().expect("D3D12 device");
+        assert!(host.upload_in(65536, true).is_some(), "write-back upload required");
+        let mut verified = 0u64;
+        for size in [65536usize, 1048576] {
+            let source = Watched::new(size);
+            let shadow = crate::shadow::find(source.at as u64, size as u64).expect("shadow");
+            assert!(!shadow.in_place());
+            let back = host.read_back_buffer(size as u64).expect("readback");
+            let (writer, mapped) = host.shared_buffer(size as u64).expect("writer buffer");
+            let list = host.new_list().expect("list");
+            let read = |refresh: bool, expected: &[u8]| {
+                if refresh {
+                    shadow.refresh(&list, source.at as u64, size as u64);
+                }
+                list.keep(&shadow.buffer);
+                list.keep(&back);
+                unsafe { list.list.CopyBufferRegion(&back, 0, &shadow.buffer, 0, size as u64); }
+                list.close();
+                host.execute(&[&list]);
+                list.reset();
+                let mut p = std::ptr::null_mut();
+                unsafe {
+                    back.Map(0, None, Some(&mut p)).expect("map");
+                    assert!(!p.is_null());
+                    assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), size), expected);
+                    back.Unmap(0, None);
+                }
+            };
+            let mut last = vec![0u8; size];
+            for frame in 0..4 {
+                let payload: Vec<u8> = (0..size).map(|i|
+                    (i as u8).wrapping_mul(17).wrapping_add(9 + frame / 2)).collect();
+                if frame > 0 {
+                    let overwrite: Vec<u8> = last.iter().map(|b| b ^ 0x5a).collect();
+                    unsafe { std::ptr::copy_nonoverlapping(overwrite.as_ptr(), mapped, size); }
+                    list.keep(&writer);
+                    list.keep(&shadow.buffer);
+                    unsafe { list.list.CopyBufferRegion(&shadow.buffer, 0, &writer, 0, size as u64); }
+                    list.close();
+                    host.execute(&[&list]);
+                    list.reset();
+                    read(false, &overwrite);
+                    verified += size as u64;
+                }
+                let before = REUSED.load(Ordering::Relaxed);
+                let sent_before = crate::shadow::CARD_STATS[0].load(Ordering::Relaxed);
+                unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), source.at as *mut u8, size); }
+                read(true, &payload);
+                let reused = REUSED.load(Ordering::Relaxed) - before;
+                let sent = crate::shadow::CARD_STATS[0].load(Ordering::Relaxed) - sent_before;
+                assert_eq!(sent, size as u64, "destination copy must always be recorded");
+                let want = if mode == ReuseMode::Compare && frame % 2 == 1 { size as u64 } else { 0 };
+                assert_eq!(reused, want);
+                last = payload;
+                verified += size as u64;
+                println!("IMMUTABLE_SEND_EXACT size={size} frame={frame} reused={reused} sent={sent}");
+            }
+        }
+        assert_eq!(host.log_messages(), None);
+        assert_eq!(verified, 7798784);
+        println!("IMMUTABLE_SEND_COMPLETE cases=8 bytes={verified}");
     }
 }
