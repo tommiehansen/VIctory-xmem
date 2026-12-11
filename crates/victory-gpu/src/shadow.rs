@@ -1461,6 +1461,12 @@ impl Shadow {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         if !self.changes_only.load(Ordering::Relaxed) {
+            #[cfg(feature = "diagnostics")]
+            if known && self.card.as_ref().is_some_and(|c| c.on_card) {
+                if let Some(bytes) = self.audit_repeated_upload(from, to) {
+                    return bytes;
+                }
+            }
             return self.copy(from, to);
         }
         let whole = !known;
@@ -1500,6 +1506,48 @@ impl Shadow {
             }
         });
         to - from
+    }
+
+    /// Compare known dirty staging bytes before and after the normal copy.
+    /// No upload is omitted: matching CPU staging bytes do not establish that
+    /// the card's destination still holds those bytes or has no later writer.
+    #[cfg(feature = "diagnostics")]
+    fn audit_repeated_upload(&self, from: usize, to: usize) -> Option<usize> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static OBSERVED: AtomicU64 = AtomicU64::new(0);
+        const MOST: usize = 1 << 20;
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_IMMUTABLE_UPLOAD_AUDIT").is_some_and(|v| v == "1"))
+            || from < self.start as usize || to > (self.start + self.len) as usize
+            || to <= from || to - from > MOST
+        {
+            return None;
+        }
+        let sample = OBSERVED.fetch_add(1, Ordering::Relaxed);
+        if sample >= 512 {
+            return None;
+        }
+        thread_local! {
+            static BEFORE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let n = to - from;
+        // SAFETY: caller holds the copied-range lock; take_all partitions
+        // disjoint ranges. This is the CPU staging side, not the GPU side.
+        let ptr = unsafe { self.data.add(from - self.start as usize) };
+        let started = crate::clock::Instant::now();
+        BEFORE.with_borrow_mut(|before| {
+            before.resize(n, 0);
+            // Do not retain a borrow of the mapped bytes across the copy.
+            before.copy_from_slice(unsafe { std::slice::from_raw_parts(ptr, n) });
+            let bytes = self.copy(from, to);
+            let held = unsafe { std::slice::from_raw_parts(ptr, n) };
+            let identical = before.as_slice() == held;
+            tracing::info!(
+                sample, shadow = self.id, bytes, identical,
+                audit_us = started.elapsed().as_micros() as u64,
+                "immutable upload audit (staging equality only; normal upload retained)"
+            );
+            Some(bytes)
+        })
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
