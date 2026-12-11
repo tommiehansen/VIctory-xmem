@@ -317,6 +317,7 @@ struct File {
 /// each worker, made from it when the worker first reads (the host does the
 /// reads of one handle one after the other).
 struct Files {
+    identity: u64,
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
 }
@@ -327,7 +328,9 @@ impl Files {
         let workers = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .max(workers());
+        static NEXT: AtomicU64 = AtomicU64::new(1);
         Files {
+            identity: NEXT.fetch_add(1, Ordering::Relaxed),
             first,
             others: (0..workers).map(|_| OnceLock::new()).collect(),
         }
@@ -1686,6 +1689,14 @@ fn execute_with_queued(
     request: &Request,
     queued: &mut Option<victory_gpu::Queued>,
 ) -> Result<(), HRESULT> {
+    execute_with_queued_mode(request, queued, true)
+}
+
+fn execute_with_queued_mode(
+    request: &Request,
+    queued: &mut Option<victory_gpu::Queued>,
+    cache_enabled: bool,
+) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1750,7 +1761,24 @@ fn execute_with_queued(
                 .map(|()| out.len())
                 .map_err(|e| fail(INVALID_DATA, &e.to_string())),
                 None => {
-                    let written = inflate(source, out).map_err(|hr| fail(hr, "zlib"))?;
+                    let written = if cache_enabled && !memory
+                        && source.len().saturating_add(out.len()) <= DECODE_SLOT_BYTES
+                    {
+                        // SAFETY: the request's file reference remains held until completion.
+                        let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state.files;
+                        let key = DecodeKey {
+                            file: file.identity,
+                            offset: request.offset,
+                            options,
+                            source_size: source.len(),
+                            destination_size: out.len(),
+                            intermediate_size: request.intermediate_size,
+                            whole: libdeflate_on(),
+                        };
+                        decode_reused(key, source, out)
+                    } else {
+                        inflate(source, out)
+                    }.map_err(|hr| fail(hr, "zlib"))?;
                     super::gameinput::prompts::rewrite(&mut out[..written]);
                     Ok(written)
                 }
@@ -1764,6 +1792,87 @@ fn execute_with_queued(
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// A small, process-local decoded store. Only successful file-backed zlib
+/// requests are admitted, and the file is read again on every request.
+const DECODE_SLOTS: usize = 16;
+const DECODE_SLOT_BYTES: usize = 1 << 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DecodeKey {
+    file: u64,
+    offset: u64,
+    options: u64,
+    source_size: usize,
+    destination_size: usize,
+    intermediate_size: u32,
+    whole: bool,
+}
+
+impl DecodeKey {
+    fn slot(self) -> usize {
+        let n = self.file.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.offset.rotate_left(17)
+            ^ self.offset.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        ((n ^ (n >> 32) ^ (n >> 16)) as usize) & (DECODE_SLOTS - 1)
+    }
+}
+
+struct DecodeEntry {
+    key: DecodeKey,
+    compressed: Box<[u8]>,
+    decoded: Box<[u8]>,
+}
+
+struct DecodeSlot {
+    seen: Option<DecodeKey>,
+    entry: Option<DecodeEntry>,
+}
+
+static DECODED: [Mutex<DecodeSlot>; DECODE_SLOTS] = [const {
+    Mutex::new(DecodeSlot { seen: None, entry: None })
+}; DECODE_SLOTS];
+
+fn decode_reused(key: DecodeKey, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    debug_assert_eq!(source.len(), key.source_size);
+    debug_assert_eq!(out.len(), key.destination_size);
+    if source.len().saturating_add(out.len()) > DECODE_SLOT_BYTES {
+        return inflate(source, out);
+    }
+    let slot = &DECODED[key.slot()];
+    let admit = {
+        let mut state = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = &state.entry
+            && entry.key == key
+            && entry.compressed.as_ref() == source
+        {
+            let n = entry.decoded.len();
+            out[..n].copy_from_slice(&entry.decoded);
+            return Ok(n);
+        }
+        // A first touch only records metadata. Do not copy one-shot inputs.
+        let admit = state.seen == Some(key);
+        if !admit {
+            state.seen = Some(key);
+            state.entry = None;
+        }
+        admit
+    };
+    let written = inflate(source, out)?;
+    if admit {
+        let mut state = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if state.seen == Some(key) {
+            // Drop old storage before allocating new storage under the slot lock.
+            state.entry = None;
+            state.entry = Some(DecodeEntry {
+                key,
+                compressed: source.into(),
+                decoded: out[..written].into(),
+            });
+        }
+    }
+    Ok(written)
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
@@ -3141,6 +3250,188 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+
+    fn clear_decoded() {
+        for slot in &DECODED {
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.seen = None;
+            slot.entry = None;
+        }
+    }
+
+    fn decoded_bytes() -> usize {
+        DECODED.iter().map(|slot| {
+            let slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.entry.as_ref().map_or(0, |e| e.compressed.len() + e.decoded.len())
+        }).sum()
+    }
+
+    #[test]
+    fn decoded_store_checks_content_length_errors_and_capacity() {
+        clear_decoded();
+        let a = pattern(8192);
+        let b: Vec<u8> = a.iter().map(|v| v ^ 0x55).collect();
+        let packed_a = compress_zlib(&a);
+        let packed_b = compress_zlib(&b);
+        let mut out = vec![0xCC; a.len() + 16];
+        let key = |file, source_size, destination_size| DecodeKey {
+            file, offset: 0, options: ZLIB, source_size, destination_size,
+            intermediate_size: 0, whole: libdeflate_on(),
+        };
+        for plain in [&a, &b, &a] {
+            let packed = if plain == &a { &packed_a } else { &packed_b };
+            for _ in 0..3 {
+                out.fill(0xCC);
+                assert_eq!(decode_reused(key(1, packed.len(), out.len()), packed, &mut out), Ok(plain.len()));
+                assert_eq!(&out[..plain.len()], plain);
+                assert_eq!(&out[plain.len()..], &[0xCC; 16]);
+            }
+        }
+        let mut damaged = packed_a.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert_eq!(decode_reused(key(1, damaged.len(), out.len()), &damaged, &mut out), Err(INVALID_DATA));
+        assert_eq!(decode_reused(key(1, packed_a.len(), 16), &packed_a, &mut out[..16]), Err(INVALID_DATA));
+        for file in 2..(DECODE_SLOTS * 8) as u64 {
+            for _ in 0..3 {
+                assert_eq!(decode_reused(key(file, packed_a.len(), out.len()), &packed_a, &mut out), Ok(a.len()));
+            }
+        }
+        assert!(decoded_bytes() <= DECODE_SLOTS * DECODE_SLOT_BYTES);
+        clear_decoded();
+    }
+
+    #[test]
+    fn decoded_file_requests_match_uncached_and_preserve_tail() {
+        clear_decoded();
+        let plain = pattern(65537);
+        let packed = compress_zlib(&plain);
+        let (_dir, file) = file_with(&packed);
+        let mut expected = vec![0xCC; plain.len() + 32];
+        let mut out = expected.clone();
+        let mut none = None;
+        let size = out.len();
+        let r = request(ZLIB, expected.as_mut_ptr().cast(), size, file, 0, packed.len());
+        assert_eq!(execute_with_queued_mode(&r, &mut none, false), Ok(()));
+        for _ in 0..4 {
+            out.fill(0xCC);
+            let r = request(ZLIB, out.as_mut_ptr().cast(), size, file, 0, packed.len());
+            assert_eq!(execute_with_queued_mode(&r, &mut none, true), Ok(()));
+            assert_eq!(out, expected);
+        }
+        assert!(decoded_bytes() > 0);
+        let bad = request(ZLIB, out.as_mut_ptr().cast(), size, file, 1, packed.len());
+        assert_eq!(execute_with_queued_mode(&bad, &mut none, true), Err(END_OF_FILE));
+        assert_eq!(execute_with_queued_mode(&bad, &mut none, false), Err(END_OF_FILE));
+        clear_decoded();
+    }
+
+    // The production request path, including actual file reads, decode and
+    // destination publication. The synthetic workload chooses the repetition
+    // rate; it is not evidence that a title repeats requests at this rate.
+    #[test]
+    #[ignore = "physical paired file decode screen"]
+    fn decoded_file_actual_ab_aa() {
+        const N: usize = 64;
+        const LEN: usize = 64 * 1024;
+        let mut bytes = Vec::new();
+        let mut spans = Vec::new();
+        let mut plain = Vec::new();
+        for id in 0..(4 * (N + 1)) {
+            let data: Vec<u8> = (0..LEN).map(|i| ((i * 7 + i / 251 + id * 13 + (id * i / 4096)) & 255) as u8).collect();
+            let packed = compress_zlib(&data);
+            spans.push((bytes.len() as u64, packed.len()));
+            bytes.extend_from_slice(&packed);
+            plain.push(data);
+        }
+        let (_dir, file) = file_with(&bytes);
+        let file = file as usize;
+        let spans = &spans;
+        let plain = &plain;
+        for threads in [1usize, 4] {
+            for duplicate in [0usize, 50, 95] {
+                for warm in [false, true] {
+                    for seed in 0..2usize {
+                        let trial = |candidate: bool| {
+                            use std::sync::{Arc, Barrier};
+                            clear_decoded();
+                            let barrier = Arc::new(Barrier::new(threads + 1));
+                            let (elapsed, worker_ns, p99) = std::thread::scope(|scope| {
+                                let mut handles = Vec::new();
+                                for worker in 0..threads {
+                                    let barrier = barrier.clone();
+                                    handles.push(scope.spawn(move || {
+                                        let mut out = vec![0xCC; LEN + 16];
+                                        let mut none = None;
+                                        let size = out.len();
+                                        let mut times = Vec::with_capacity(N);
+                                        let mut run_one = |id: usize| {
+                                            let (offset, packed) = spans[id];
+                                            out.fill(0xCC);
+                                            let r = request(ZLIB, out.as_mut_ptr().cast(), size,
+                                                file as *const c_void, offset, packed);
+                                            let started = Instant::now();
+                                            assert_eq!(execute_with_queued_mode(&r, &mut none, candidate), Ok(()));
+                                            let ns = started.elapsed().as_nanos().max(1) as u64;
+                                            assert_eq!(&out[..LEN], &plain[id]);
+                                            assert_eq!(&out[LEN..], &[0xCC; 16]);
+                                            ns
+                                        };
+                                        let base = worker * (N + 1);
+                                        if warm {
+                                            for _ in 0..3 { run_one(base); }
+                                        }
+                                        barrier.wait();
+                                        for i in 0..N {
+                                            let repeated = (i * 37 + seed * 19) % 100 < duplicate;
+                                            let id = base + if repeated { 0 } else { i + 1 };
+                                            times.push(run_one(id));
+                                        }
+                                        times
+                                    }));
+                                }
+                                let started = Instant::now();
+                                barrier.wait();
+                                let mut times = Vec::new();
+                                for handle in handles { times.extend(handle.join().unwrap()); }
+                                let elapsed = started.elapsed().as_nanos().max(1) as u64;
+                                let worker_ns = times.iter().sum::<u64>();
+                                times.sort_unstable();
+                                let p99 = times[(times.len() * 99).div_ceil(100) - 1];
+                                (elapsed, worker_ns, p99)
+                            });
+                            let retained = decoded_bytes();
+                            assert!(retained <= DECODE_SLOTS * DECODE_SLOT_BYTES);
+                            (elapsed, worker_ns, p99, retained)
+                        };
+                        let sample = |candidate| {
+                            let runs = [trial(candidate), trial(candidate), trial(candidate)];
+                            let mut ns = runs.map(|r| r.0);
+                            let mut worker = runs.map(|r| r.1);
+                            let mut p99 = runs.map(|r| r.2);
+                            ns.sort_unstable();
+                            worker.sort_unstable();
+                            p99.sort_unstable();
+                            (ns[1], worker[1], p99[1], runs.iter().map(|r| r.3).max().unwrap())
+                        };
+                        sample(false);
+                        sample(true);
+                        for block in 0..13 {
+                            let aa = block >= 10;
+                            let order = if block % 2 == 0 { [false, true, true, false] }
+                                else { [true, false, false, true] };
+                            for (leg, arm) in order.into_iter().enumerate() {
+                                let (ns, worker_ns, p99, retained) = sample(arm && !aa);
+                                println!("DECODE_PAIR threads={threads} duplicate={duplicate} warm={warm} seed={seed} block={block} family={} leg={leg} candidate={arm} ns={ns} worker_ns={worker_ns} p99={p99} retained={retained} exact=1",
+                                    if aa { "aa" } else { "ab" });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        clear_decoded();
     }
 
     #[test]
