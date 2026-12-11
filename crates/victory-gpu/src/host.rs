@@ -11826,3 +11826,61 @@ mod batch {
         assert!(!allocator_remake_allowed(&state, 1199, 2));
     }
 }
+
+
+#[cfg(all(test, windows))]
+mod move_copy_real_baseline_tests {
+	use super::*;
+	use std::hint::black_box;
+	use std::time::Instant;
+
+	#[test]
+	#[ignore = "physical actual HostList::move_copy baseline"]
+	fn state_lock_and_transition_profile() {
+		const READ: u32 = 0xc0;
+		const WRITE: u32 = 0x8;
+		let host = host().expect("real D3D12 host");
+		let title: Vec<_> = (0..128)
+			.map(|_| crate::resource::test_texture_2d(16, 16, 28, 4))
+			.collect();
+		let copies: Vec<_> = title
+			.iter()
+			.map(|&r| crate::resource::host_copy(r).expect("real host texture"))
+			.collect();
+		for count in [1usize, 4, 16, 64, 128] {
+			for scenario in ["same", "round_robin", "write_interleave"] {
+				for rep in 0..3 {
+					let list = host.new_list().expect("real D3D12 list");
+					for copy in copies.iter().take(count) {
+						assert_eq!(list.move_copy(copy.clone(), READ), None);
+					}
+					const CALLS: usize = 8192;
+					let mut last = vec![READ; count];
+					let start = Instant::now();
+					for i in 0..CALLS {
+						let index = if scenario == "same" { 0 } else { i % count };
+						let wanted = if scenario == "write_interleave" && i % 16 == 15 {
+							WRITE
+						} else {
+							READ
+						};
+						let before = last[index];
+						let got = list.move_copy(black_box(copies[index].clone()), black_box(wanted));
+						assert_eq!(got, (before != wanted).then_some(before));
+						last[index] = wanted;
+					}
+					let ns = start.elapsed().as_nanos() / CALLS as u128;
+					assert!(ns > 0);
+					println!(
+						"MOVE_COPY_REAL_BASELINE scenario={scenario} count={count} rep={rep} calls={CALLS} ns_per_call={ns} exact=1"
+					);
+					list.reset();
+				}
+			}
+		}
+		drop(copies);
+		for r in title {
+			crate::resource::release_test_resource(r);
+		}
+	}
+}
