@@ -3289,6 +3289,27 @@ mod tests {
                 assert_eq!(&out[plain.len()..], &[0xCC; 16]);
             }
         }
+        // Equal-length source changes under exactly the same cache key.
+        let stored_a = |v: u8| {
+            let data = vec![v; 1024];
+            let mut buf = vec![0u8; zlib_rs::compress_bound(data.len())];
+            let (packed, rc) = zlib_rs::compress_slice(&mut buf, &data, zlib_rs::DeflateConfig::new(0));
+            assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+            packed.to_vec()
+        };
+        let same_a = stored_a(17);
+        let same_b = stored_a(91);
+        assert_eq!(same_a.len(), same_b.len());
+        let same_key = key(991, same_a.len(), 1040);
+        let mut changed = vec![0xCC; 1040];
+        for (packed, value) in [(&same_a, 17), (&same_b, 91), (&same_a, 17)] {
+            for _ in 0..3 {
+                changed.fill(0xCC);
+                assert_eq!(decode_reused(same_key, packed, &mut changed), Ok(1024));
+                assert!(changed[..1024].iter().all(|&b| b == value));
+                assert_eq!(&changed[1024..], &[0xCC; 16]);
+            }
+        }
         let mut damaged = packed_a.clone();
         *damaged.last_mut().unwrap() ^= 1;
         assert_eq!(decode_reused(key(1, damaged.len(), out.len()), &damaged, &mut out), Err(INVALID_DATA));
@@ -3356,10 +3377,12 @@ mod tests {
                         let trial = |candidate: bool| {
                             use std::sync::{Arc, Barrier};
                             clear_decoded();
+                            let ready = Arc::new(Barrier::new(threads + 1));
                             let barrier = Arc::new(Barrier::new(threads + 1));
                             let (elapsed, worker_ns, p99) = std::thread::scope(|scope| {
                                 let mut handles = Vec::new();
                                 for worker in 0..threads {
+                                    let ready = ready.clone();
                                     let barrier = barrier.clone();
                                     handles.push(scope.spawn(move || {
                                         let mut out = vec![0xCC; LEN + 16];
@@ -3382,6 +3405,7 @@ mod tests {
                                         if warm {
                                             for _ in 0..3 { run_one(base); }
                                         }
+                                        ready.wait();
                                         barrier.wait();
                                         for i in 0..N {
                                             let repeated = (i * 37 + seed * 19) % 100 < duplicate;
@@ -3391,6 +3415,7 @@ mod tests {
                                         times
                                     }));
                                 }
+                                ready.wait();
                                 let started = Instant::now();
                                 barrier.wait();
                                 let mut times = Vec::new();
