@@ -1560,7 +1560,7 @@ pub(crate) struct HostList {
     states: Mutex<States>,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
-    twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
+    twins: Mutex<TwinUses>,
     /// Depth planes used, since the last draw or dispatch was prepared,
     /// before the pass that gives them their twin's contents
     /// ([`HostList::twin_use`]): the pass is recorded before that draw or
@@ -2505,6 +2505,25 @@ struct TwinUse {
     /// copied the twins since: the plane's pass waits for the list's close.
     late: bool,
 }
+
+// Keep publication state under the existing recording lock.
+#[derive(Default)]
+struct TwinUses {
+    entries: std::collections::HashMap<usize, TwinUse>,
+    pending: bool,
+}
+
+impl TwinUses {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.pending = false;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 
 /// The pass that draws the twin of a depth plane into the plane: one
 /// triangle over each mip of each slice, its pixel shader writing the
@@ -6534,7 +6553,10 @@ impl HostList {
         };
         let side = usize::from(colour);
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        let u = twins
+        if write && colour {
+            twins.pending = true;
+        }
+        let u = twins.entries
             .entry(std::sync::Arc::as_ptr(&twin) as usize)
             .or_insert_with(|| TwinUse {
                 depth: depth.clone(),
@@ -6611,7 +6633,7 @@ impl HostList {
             self.pass_plane(depth, twin);
             // Not again at the close, unless the twin is written again.
             let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(u) = twins.get_mut(&(std::sync::Arc::as_ptr(twin) as usize)) {
+            if let Some(u) = twins.entries.get_mut(&(std::sync::Arc::as_ptr(twin) as usize)) {
                 u.late = false;
             }
         }
@@ -6676,7 +6698,7 @@ impl HostList {
     fn twins_to_depth(&self) {
         const SHADER_RESOURCE: u32 = 0x40 | 0x80;
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        let written: Vec<_> = twins
+        let written: Vec<_> = twins.entries
             .values_mut()
             .filter(|u| u.behind[0] == Some(true) || u.late)
             .map(|u| {
@@ -6748,11 +6770,15 @@ impl HostList {
     /// now hold what their depth textures lack.
     pub(crate) fn twins_written(&self) {
         let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        for u in twins.values_mut().filter(|u| u.writing) {
+        if !twins.pending {
+            return;
+        }
+        for u in twins.entries.values_mut().filter(|u| u.writing) {
             u.writing = false;
             u.behind[0] = Some(true);
             self.changed_something();
         }
+        twins.pending = false;
     }
 
     /// At submission: the list that moves each texture this list uses from
@@ -6780,7 +6806,7 @@ impl HostList {
         // sides are then as this list leaves them.
         let mut syncs = Vec::new();
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        for u in twins.values() {
+        for u in twins.entries.values() {
             let real = u.twin.behind.load(Ordering::Relaxed);
             let mut behind = [real & 1 != 0, real & 2 != 0];
             for side in [0, 1] {
