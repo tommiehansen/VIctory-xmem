@@ -5,17 +5,16 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=e32fe54501e0e91240e74f94a62f59b9a0c34637
-dir="$(cygpath -u "$RUNNER_TEMP")/sgm-adaptive-placement-source"
+pin=4a7fde5ea28c8eee564abe33904a23b32c40ccdf
+dir="$(cygpath -u "$RUNNER_TEMP")/sgm-memory-reuse-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/um.rs)" = b6d32dc09c59010d84a0260d7998ffa47db527bd
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/um/demand.rs)" = 4605f83e95c4919ffde6a577df54fe5ab74edbea
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/um/lazy.rs)" = 7a5b7bbcfe6cf426f4e638b1aaac16f8925c38cc
-(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/um.rs crates/victory-gpu/src/um/demand.rs crates/victory-gpu/src/um/lazy.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = b3de01fc793d4c6b6a320f443d45c425adab12ac
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/upload_pool.rs)" = 10d947c629d03bfc4b8764ac22f49a0f956de7de
+(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/host/upload_pool.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
 python -c 'import json,sys; [print(x.get("message",{}).get("rendered") or "") for l in open(sys.argv[1],encoding="utf-8") if (x:=json.loads(l)).get("reason")=="compiler-message"]' "$out/build.json"
@@ -25,19 +24,17 @@ cp "$exe" "$out/gpu-tests.exe"
 "$out/gpu-tests.exe" --list > "$out/tests.txt"
 export VICTORY_D3D12_WARP=1
 for name in \
-  um::demand::tests::demand_headroom_keeps_large_cards_unchanged_and_enables_8gb \
-  um::demand::tests::one_shot_static_wc_upload_promotes_cleanly \
-  um::demand::tests::cross_gpu_use_window_write_cancels_wanted_and_settles_in_ram \
-  um::demand::tests::repeated_post_promotion_writes_queue_demotion_to_ram \
-  um::demand::tests::same_generation_multi_write_does_not_demote_static_patch \
-  um::demand::tests::streaming_chunk_keeps_asked_fast_exit_without_requeue \
-  um::demand::chunk_views_tests::chunk_views_promotes_dedups_and_removes_cleanly
+  host::upload_pool::tests::rounded_size_respects_floor_power_of_two_and_max_cap \
+  host::upload_pool::tests::best_fit_avoids_oversized_fragmentation_and_reuses_within_2x \
+  host::upload_pool::tests::budget_evicts_largest_and_low_water_trim_reclaims_idle \
+  host::upload_pool::tests::exclusive_refcount_guard_refuses_shared_buffer_reuse \
+  host::upload_pool::tests::two_generations_in_flight_do_not_alias_and_reuse_after_reset
 do
     grep -Fx "$name: test" "$out/tests.txt"
     "$out/gpu-tests.exe" --exact "$name" --nocapture --test-threads=1 2>&1 | tee "$out/${name##*::}.log"
     grep -F '1 passed; 0 failed' "$out/${name##*::}.log"
 done
-grep -Fx 'um::tests::semantic_gpu_memory_adaptive_wc_placement_physical_ab_exact: test' "$out/tests.txt"
+grep -Fx 'host::upload_pool::tests::semantic_gpu_memory_upload_reuse_physical_ab_exact: test' "$out/tests.txt"
 sha256sum "$out/gpu-tests.exe" | awk '{print $1}' > "$out/exe.sha256"
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script

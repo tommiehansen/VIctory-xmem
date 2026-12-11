@@ -1,16 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "f202962206f2358774eabf53eaac09efaf7dfd40",
-  "candidate": "e32fe54501e0e91240e74f94a62f59b9a0c34637",
-  "test_family": "semantic-gpu-memory-adaptive-placement-v1",
+  "candidate": "4a7fde5ea28c8eee564abe33904a23b32c40ccdf",
+  "test_family": "semantic-gpu-memory-upload-reuse-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/um.rs": "b6d32dc09c59010d84a0260d7998ffa47db527bd",
-    "crates/victory-gpu/src/um/demand.rs": "4605f83e95c4919ffde6a577df54fe5ab74edbea",
-    "crates/victory-gpu/src/um/lazy.rs": "7a5b7bbcfe6cf426f4e638b1aaac16f8925c38cc"
+    "crates/victory-gpu/src/host.rs": "b3de01fc793d4c6b6a320f443d45c425adab12ac",
+    "crates/victory-gpu/src/host/upload_pool.rs": "10d947c629d03bfc4b8764ac22f49a0f956de7de"
   },
   "inputs": {
-    "job/windows.ps1": "fcd99fe2dabf400701cabdcdf47ae137e683ca71"
+    "job/windows.ps1": "30fe4fd96fb11da26358737023b236dfe8ea280b"
   },
   "diagnostic_only": false,
-  "scope": "Semantic GPU Memory Adaptive Placement: 7 unit tests plus physical RX 9060 XT test binary export."
+  "scope": "Semantic GPU Memory Upload Reuse: 5 unit tests plus physical RX 9060 XT test binary export."
 }
