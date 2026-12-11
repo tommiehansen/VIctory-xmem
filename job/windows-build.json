@@ -1,16 +1,17 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "e9f1f5a7afa1a217288f819443ec38b6a1adb375",
-  "test_family": "sgm-detached-flight-warp-v2",
+  "candidate": "86dcd37b4ebc84e14989c4642fcaaea051d5e3fb",
+  "test_family": "sgm-pooled-snapshot-replay-v1",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "a91f0e795b4c2a6758ce54a500a11273b523adf8",
     "crates/victory-gpu/src/list.rs": "e09fe3ae13128111123c48dc8df98a69b683b50f",
-    "crates/victory-gpu/src/host/event_snapshot.rs": "2e249b6e78e0143586c469b28dd7837ba094e30e"
+    "crates/victory-gpu/src/host/event_snapshot.rs": "8fd1777b0770bcdc92cfa8127688621767ae0dc0",
+    "crates/victory-gpu/src/host/send.rs": "d6d9c3adbc3fb9c438958e7eb72008281db1d997"
   },
   "inputs": {
-    "job/windows.ps1": "dc0a100db2343d459fc31dfd628c780d8256bfdb"
+    "job/windows.ps1": "4ed5b127d11b194e53c2559caab43407b2a7e815"
   },
   "diagnostic_only": true,
-  "scope": "Eight exact isolated tests, bounded wait requires both Weak release and full charge destruction. Prior failure after Arc strong count zero; no production logic changed since 2310fa8."
+  "scope": "Eight prior exact WARP tests plus pooled snapshot replay, 60 exact rows (three sizes, eight events per row). WARP correctness only; no production activation or timing qualification."
 }

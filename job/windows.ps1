@@ -5,7 +5,7 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=e9f1f5a7afa1a217288f819443ec38b6a1adb375
+pin=86dcd37b4ebc84e14989c4642fcaaea051d5e3fb
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-snapshot-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
@@ -13,9 +13,10 @@ git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = a91f0e795b4c2a6758ce54a500a11273b523adf8
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = 2e249b6e78e0143586c469b28dd7837ba094e30e
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = 8fd1777b0770bcdc92cfa8127688621767ae0dc0
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/list.rs)" = e09fe3ae13128111123c48dc8df98a69b683b50f
-(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/list.rs crates/victory-gpu/src/host/event_snapshot.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = d6d9c3adbc3fb9c438958e7eb72008281db1d997
+(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/list.rs crates/victory-gpu/src/host/event_snapshot.rs crates/victory-gpu/src/host/send.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
 python -c 'import json,sys; [print(x.get("message",{}).get("rendered") or "") for l in open(sys.argv[1],encoding="utf-8") if (x:=json.loads(l)).get("reason")=="compiler-message"]' "$out/build.json"
@@ -42,6 +43,12 @@ done
 grep -Fx 'host::relay_tests::flights_land_in_the_order_they_were_sent: test' "$out/tests.txt"
 "$out/gpu-tests.exe" --exact host::relay_tests::flights_land_in_the_order_they_were_sent --nocapture --test-threads=1 2>&1 | tee "$out/relay-order.log"
 grep -F '1 passed; 0 failed' "$out/relay-order.log"
+
+unset SGM_SNAPSHOT_BENCH
+grep -Fx 'host::event_snapshot::tests::pooled_snapshot_replay_exact: test' "$out/tests.txt"
+"$out/gpu-tests.exe" --exact host::event_snapshot::tests::pooled_snapshot_replay_exact --ignored --nocapture --test-threads=1 2>&1 | tee "$out/pooled-replay.log"
+grep -F '1 passed; 0 failed' "$out/pooled-replay.log"
+test "$(grep -c 'SGM_SNAPSHOT_REPLAY .*exact=1' "$out/pooled-replay.log")" -eq 60
 
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
