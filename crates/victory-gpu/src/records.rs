@@ -3548,6 +3548,119 @@ mod tests {
     }
 
     #[test]
+    fn tsharp_simd_eight_overflow_rebind_final_drain_is_exact() {
+        // Exercises the exact Bug 1A/1B/1C concurrency window between `process_runs`
+        // (shared `TSHARP_SYNC` read guard), `on_canon_descriptor_write` (lock-free
+        // canonical texture replacement / eviction), and `propagate_dirty_tsharps`
+        // (exclusive `TSHARP_SYNC` write guard).
+        const BASE_CSLOT: u32 = SLOTS - 128;
+        const SLOTS_N: usize = 16;
+        const ROUNDS: u32 = 2_000;
+
+        // Back a synthetic `heap_copy + TSHARP_DELTA` buffer so `propagate_dirty_tsharps`
+        // writes into `tdst = backing_ptr` via `at = backing_ptr - TSHARP_DELTA * 32`.
+        let mut backing = vec![[0u32; 8]; SLOTS_N];
+        let tdst_base = backing.as_mut_ptr() as usize;
+        let tdelta = victory_shader::emit::TSHARP_DELTA as usize * 32;
+        let at = tdst_base.wrapping_sub(tdelta);
+        let cells: Vec<AtomicU32> = (0..SLOTS_N).map(|_| AtomicU32::new(0)).collect();
+        let null_tsharp = [0xFFFF_0000u32; 8];
+        let done = AtomicBool::new(false);
+
+        // Seed canonical descriptors `BASE_CSLOT .. BASE_CSLOT + 8` and ensure
+        // `on_canon_descriptor_write` marks them dirty (note `READY == 0` in unit
+        // test or we directly mark them dirty when `refs == 0`).
+        for i in 0..8u32 {
+            let cslot = BASE_CSLOT + i;
+            reset_tsharp_hints(cslot);
+            // Conservatively overflow each slot before repeatedly rebinding it.
+            for h in 0..7 { record_tsharp_hint(cslot, h); }
+            assert_eq!(tsharp_slots()[cslot as usize].hint_len.load(Acquire),
+                TSHARP_HINTS_OVERFLOW);
+            on_canon_descriptor_write(cslot, [cslot, 1, 0, 0, 0, 0, 0, 0]);
+        }
+
+        std::thread::scope(|s| {
+            // Thread 1: simulates `process_runs` workers binding `cells[h]` to
+            // `cslot`, recording hints (including >6 overflow on `BASE_CSLOT`),
+            // snapshotting `tbuf`, yielding, and flushing `tbuf` to `tdst[h]`.
+            let cells_ref = &cells;
+            let done_ref = &done;
+            let writer = s.spawn(move || {
+                for r in 0..ROUNDS {
+                    let _guard = TSHARP_SYNC.read().unwrap_or_else(|e| e.into_inner());
+                    let mut tbuf = [[0u32; 8]; SLOTS_N];
+                    for h in 0..SLOTS_N {
+                        // First 8 slots alternate onto `BASE_CSLOT` (triggering
+                        // `TSHARP_HINTS_OVERFLOW`), second 8 rotate across
+                        // `BASE_CSLOT + 1 .. BASE_CSLOT + 7` (inline hints +
+                        // Bug 1B slot reassignment `cslot_A -> cslot_B`).
+                        let cslot = if h < 8 {
+                            if (r + h as u32) & 1 == 0 {
+                                BASE_CSLOT
+                            } else {
+                                BASE_CSLOT + 1 + (h as u32 % 7)
+                            }
+                        } else {
+                            BASE_CSLOT + ((r + h as u32) % 8)
+                        };
+                        cells_ref[h].store(cslot, Release);
+                        record_tsharp_hint(cslot, h as u32);
+                        mark_heap_copy_has_tex(h);
+                        tbuf[h] = read_canon_desc(cslot, null_tsharp);
+                    }
+                    // Yield between snapshot and `tdst` write (the Bug 1A window).
+                    if r & 7 == 0 {
+                        std::thread::yield_now();
+                    }
+                    for h in 0..SLOTS_N {
+                        unsafe { write_slot_32(tdst_base + h * 32, &tbuf[h]) };
+                    }
+                }
+                done_ref.store(true, Release);
+            });
+
+            // Thread 2: simulates `on_canon_descriptor_write` (evicting / replacing
+            // textures on `BASE_CSLOT..BASE_CSLOT+8`) + `before_send` calling
+            // `propagate_dirty_tsharps`.
+            let mut ver = 2u32;
+            while !done.load(Acquire) || ver == 2 {
+                for cslot in BASE_CSLOT..BASE_CSLOT + 8 {
+                    let live = [cslot, ver, 0xAAAA_5555, 0, 0, 0, 0, 0];
+                    on_canon_descriptor_write(cslot, live);
+                    let w = (cslot >> 6) as usize;
+                    TSHARP_DIRTY_CSLOTS[w].fetch_or(1u64 << (cslot & 63), AcqRel);
+                    TSHARP_DIRTY_L1[w >> 6].fetch_or(1u64 << (w & 63), AcqRel);
+                }
+                TSHARP_ANY_DIRTY.store(true, Release);
+                propagate_dirty_tsharps(at, SLOTS_N as u32, &cells);
+                ver = ver.wrapping_add(1);
+            }
+            writer.join().unwrap();
+        });
+
+        // Final `before_send` drain WITHOUT re-dirtying any slot: if any
+        // concurrent `process_runs` chunk clobbered `tdst[h]` after its dirty
+        // bit was cleared (Bug 1A), or `propagate_dirty_tsharps` clobbered a
+        // reassigned slot (Bug 1B), or a hint/overflow was lost (Bug 1C),
+        // `backing[h]` will remain stuck on the retired descriptor and fail!
+        propagate_dirty_tsharps(at, SLOTS_N as u32, &cells);
+
+        for h in 0..SLOTS_N {
+            let cslot = cells[h].load(Acquire);
+            let expected = read_canon_desc(cslot, null_tsharp);
+            assert_eq!(
+                backing[h], expected,
+                "hslot {h} (cslot {cslot}) stranded a stale/retired T# descriptor"
+            );
+        }
+        // Clean up global hints for synthetic test slots.
+        for i in 0..8u32 {
+            reset_tsharp_hints(BASE_CSLOT + i);
+        }
+    }
+
+    #[test]
     fn tsharp_overflow_propagation_never_deadlocks_against_records_pool() {
         // Regression test for #924: `process_runs` holds `jobs::POOLS[1].turn`
         // across `each_view(true, jobs >= 2, ...)` while acquiring `TSHARP_SYNC.read()`
@@ -3788,6 +3901,10 @@ mod tsharp_overflow_paired {
             ("control2", 2, 4, 8, 1),
             ("control9", 9, 4, 8, 1),
             ("control16", 16, 4, 8, 1),
+            ("control3_boundary", 3, 4, 8, 1),
+            ("control5_boundary", 5, 4, 8, 1),
+            ("control6_boundary", 6, 4, 8, 1),
+            ("control7_boundary", 7, 4, 8, 1),
             ("control4_hot", 4, 4, 2, 1),
             ("control8_hot", 8, 4, 2, 1),
             ("control4_outside", 4, 4, 8, 16),
