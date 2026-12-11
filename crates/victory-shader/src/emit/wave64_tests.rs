@@ -2192,3 +2192,56 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+
+/// Exact count and SCC-controlled result of a sparse compare mask across both halves.
+#[test]
+#[ignore = "requires actual wave32 and wave64 hardware dispatch"]
+fn raster_wave64_mask_count_and_scc_exact() {
+    let native = native(&[
+        0xD501_0005,
+        0x0009_0280, // v_cndmask_b32 v5, 0, 1, s[2:3]
+        0x7D84_0A81, // v_cmp_eq_u32 vcc, 1, v5
+        0xBE90_106A, // s_bcnt1_i32_b64 s16, vcc
+        0xBF84_0002, // s_cbranch_scc0 to zero
+        0x7E06_0281, // v_mov_b32 v3, 1
+        0xBF82_0001, // s_branch over zero
+        0x7E06_0280, // zero: v_mov_b32 v3, 0
+        0x7E04_0210, // v_mov_b32 v2, s16
+        0x3402_0083, // v_lshlrev_b32 v1, 3, v0
+        0x38 << 26 | 0x1D << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 2 << 8 | 1, // buffer_store_dwordx2 v[2:3], v1, s[8:11], 0 offen
+    ]);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    assert_eq!(branches_named(&p, "s_cbranch_scc0"), 1);
+    let insts: Vec<_> = p.blocks.iter().flat_map(|b| b.insts.iter()).collect();
+    assert!(insts.iter().any(|i| i.name() == "s_bcnt1_i32_b64"));
+    assert!(insts.iter().any(|i| i.name() == "v_cmp_eq_u32"));
+    let masks = [
+        (0u32, 0u32), (1, 0), (0, 1), (0x8000_0000, 0),
+        (0, 0x8000_0000), (u32::MAX, 0), (0, u32::MAX),
+        (u32::MAX, u32::MAX), (0xAAAA_AAAA, 0x5555_5555),
+        (0x8000_0001, 0x0000_0003), (0x0000_0080, 0x4000_0000),
+    ];
+    for host_wave in [32, 64] {
+        let (wave, shader) = lowered_sized(&native, &p, &HashSet::new(), host_wave, false)
+            .expect("exact mask lowering");
+        assert_eq!(wave, Some(host_wave), "host wave size");
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+        }
+        // Repeat transitions through nonzero, zero and high-half-only masks.
+        for (lo, hi) in masks.into_iter().chain(masks.into_iter().rev()) {
+            let count = lo.count_ones() + hi.count_ones();
+            let out = dispatched_words(&shader, &[0, 0, lo, hi], 128)
+                .expect("physical GPU execution required");
+            assert_eq!(out.len(), 128);
+            for (lane, pair) in out.chunks_exact(2).enumerate() {
+                assert_eq!(pair, &[count, u32::from(count != 0)],
+                    "host_wave={host_wave} lane={lane} mask={hi:08x}{lo:08x}");
+            }
+            println!("DR1038_MASK_EXACT host_wave={host_wave} lo={lo:08x} hi={hi:08x} count={count} lanes=64");
+        }
+    }
+    println!("DR1038_MASK_PASS dispatches=44 lane_pairs=2816");
+}
