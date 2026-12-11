@@ -1,15 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "f202962206f2358774eabf53eaac09efaf7dfd40",
-  "candidate": "3b1689ab126c671854678ca64f4de35c78657568",
+  "candidate": "e32fe54501e0e91240e74f94a62f59b9a0c34637",
   "test_family": "semantic-gpu-memory-adaptive-placement-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/um.rs": "5d923712a5d53e0f13fe9a2a214abbbd117e31c5",
+    "crates/victory-gpu/src/um.rs": "b6d32dc09c59010d84a0260d7998ffa47db527bd",
     "crates/victory-gpu/src/um/demand.rs": "4605f83e95c4919ffde6a577df54fe5ab74edbea",
     "crates/victory-gpu/src/um/lazy.rs": "7a5b7bbcfe6cf426f4e638b1aaac16f8925c38cc"
   },
   "inputs": {
-    "job/windows.ps1": "411c86dbb32ad8c1a05fca596e08490dbb82869b"
+    "job/windows.ps1": "fcd99fe2dabf400701cabdcdf47ae137e683ca71"
   },
   "diagnostic_only": false,
   "scope": "Semantic GPU Memory Adaptive Placement: 7 unit tests plus physical RX 9060 XT test binary export."
