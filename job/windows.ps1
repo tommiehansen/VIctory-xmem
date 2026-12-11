@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = 'e39b6f62fba3ea723247b141a33a3b6201eab52c'
-$root = Join-Path $env:RUNNER_TEMP 'texture-watch-diagnostic'
+$source_sha = '07cd8cb4ebbb9e4751cf2d9f0993e40ccade3dbb'
+$root = Join-Path $env:RUNNER_TEMP 'texture-journal-filter'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -12,9 +12,9 @@ git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-x
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source mismatch' }
 $check = @{
-  'crates/victory-gpu/src/watch.rs' = '64e2e902abfb3c5793a9bc2ea817c1d461968896'
-  'crates/victory-gpu/src/texture.rs' = '1eede39b7b8d66bb56a83fa730b4a6d3df598b0d'
-  'crates/victory-gpu/src/texture/watch_diagnostic.rs' = '885b94585a607b578acb5d8a8bab773db82e9888'
+  'crates/victory-gpu/src/watch.rs' = 'e3eb02bc77531edaf55eb660572c55038680b6d3'
+  'crates/victory-gpu/src/texture.rs' = 'daa67d13ede7c55d9a15d94ca53367fd7ec1ff49'
+  'crates/victory-gpu/src/texture/watch_journal_fixture.rs' = '93efc2690a16d37f7fad5ff1d2184150fe627c42'
 }
 foreach ($item in $check.GetEnumerator()) {
   if ((git -C $root hash-object $item.Key).Trim() -ne $item.Value) { throw ('source blob mismatch: ' + $item.Key) }
@@ -34,11 +34,19 @@ try {
   }
   if ($exes.Count -ne 1 -or -not (Test-Path $exes[0])) { throw 'expected one verified test executable' }
   Copy-Item $exes[0] (Join-Path $payload 'victory-gpu.exe')
-  $log = Join-Path $payload 'texture-watch.log'
-  & (Join-Path $payload 'victory-gpu.exe') --exact 'texture::watch_diagnostic::texture_watch_actual_refresh_diagnostic' --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
-  if ($LASTEXITCODE -ne 0) { throw 'texture watch diagnostic failed' }
-  $results = Get-Content $log -Raw
-  if ($results -notmatch 'test result: ok\. 1 passed; 0 failed') { throw 'test absent' }
-  if ([regex]::Matches($results, 'TEX_WATCH_DIAG kind=').Count -ne 68) { throw '68 exact diagnostic rows required' }
+  $tests = @(
+    @{ name='watch::texture_journal_filter_tests::texture_journal_range_oracle'; marker='TEX_JOURNAL_RANGE_PASS cases=130'; count=1 },
+    @{ name='watch::texture_journal_filter_tests::texture_journal_actual_writes'; marker='TEX_JOURNAL_WRITES_PASS initial=8 dirty=3 ahead=1 concurrent_askers=3'; count=1 },
+    @{ name='texture::watch_journal_fixture::texture_journal_refresh_controls'; marker='TEX_JOURNAL_REFRESH_PASS modes=2 mappings=2 mips=4 coming=1 remap=1 zero_epoch=1'; count=1 },
+    @{ name='texture::watch_journal_fixture::texture_journal_smoke'; marker='TEX_JOURNAL_PAIR kind='; count=96 }
+  )
+  foreach ($test in $tests) {
+    $log = Join-Path $payload (($test.name -replace '::','-') + '.log')
+    & (Join-Path $payload 'victory-gpu.exe') --exact $test.name --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+    if ($LASTEXITCODE -ne 0) { throw ('test failed: ' + $test.name) }
+    $results = Get-Content $log -Raw
+    if ($results -notmatch 'test result: ok\. 1 passed; 0 failed') { throw ('test absent: ' + $test.name) }
+    if ([regex]::Matches($results, [regex]::Escape($test.marker)).Count -ne $test.count) { throw ('evidence mismatch: ' + $test.name) }
+  }
 } finally { Pop-Location }
-@('source=e39b6f62fba3ea723247b141a33a3b6201eab52c', 'base=8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451', 'family=texture-watch-diagnostic-v1', 'adapter=WARP-software-only') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=07cd8cb4ebbb9e4751cf2d9f0993e40ccade3dbb', 'base=8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451', 'family=texture-journal-filter-v1', 'adapter=WARP-software-only') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
