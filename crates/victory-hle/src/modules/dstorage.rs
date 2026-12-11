@@ -746,6 +746,13 @@ fn order_oldest() -> bool {
         .get_or_init(|| !std::env::var("VICTORY_DSTORAGE_ORDER").is_ok_and(|v| v.trim() == "fair"))
 }
 
+/// Experimental admission of staging-free work from other lanes.
+/// Disabled until paired physical measurements qualify the change.
+fn unstaged_admission() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_UNSTAGED_ADMISSION").is_some_and(|v| v == "1"))
+}
+
 /// `VICTORY_DSTORAGE_WAKE`: how many idle workers a submit wakes. `one` (the
 /// default): one per read it adds, at most. `all`: every worker, as before;
 /// woken for a submit, most found its few reads taken and went back to
@@ -896,16 +903,35 @@ impl Lanes {
                 })
             })
             .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let staging = {
-            let (_, read) = lane.reads.front()?;
-            staging_bytes(&read.request)
-        };
-        if self.staged > 0 && self.staged + staging > self.staging {
+        let staging = staging_bytes(&self.lanes.get(&id)?.reads.front()?.1.request);
+        let (id, staging) = if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
-            self.refused += 1;
-            return None;
-        }
+            // Keep the blocked head in place. Only another lane of the same
+            // priority may use an idle worker without consuming staging.
+            let alternate = if unstaged_admission() && self.staged <= self.staging {
+                busy()
+                    .filter(|(other, l)| **other != id && l.class == class)
+                    .filter_map(|(&other, l)| {
+                        let (seq, read) = l.reads.front()?;
+                        (staging_bytes(&read.request) == 0).then_some(if oldest {
+                            (*seq, 0, other)
+                        } else {
+                            (l.clock, *seq, other)
+                        })
+                    })
+                    .min()
+            } else {
+                None
+            };
+            let Some((_, _, alternate)) = alternate else {
+                self.refused += 1;
+                return None;
+            };
+            (alternate, 0)
+        } else {
+            (id, staging)
+        };
+        let lane = self.lanes.get_mut(&id)?;
         let (seq, Read { request, note, queued }) = lane.reads.pop_front()?;
         lane.running.insert(seq);
         self.staged += staging;
