@@ -5,15 +5,15 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=bb76523bd9ddf456520f94b0bdcca654ae7b5a35
+pin=d024a89852697fe0a7d76c597d76706ed7e310e8
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-lossless-compression-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression.rs)" = bd56b539e2f45c1e3d0ced436a7badafd5c05d79
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = 73e5ba219313e7a47ac45df979a80cdcb1c6bb1a
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression.rs)" = 64f38a6e87b043bdae51c417daf6b7a2a9937ee2
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = 81084d15d86cdfcd0b667fc15e41859806de78ea
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = a2ae03182374af71c6ab6d03befb6bd0f65037fb
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/shadow.rs)" = 81bdfc64cb8645e38f69ea29d416b1366f27b258
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/lib.rs)" = ad4e37ea63b39fc88cff89599a096ab4712ca56a
