@@ -1,0 +1,36 @@
+name: Dev16 zero-mip diagnostics corrected validation
+on:
+  push:
+    branches:
+      - ci-windows/dev16-zero-surgical-20261211-01
+
+permissions:
+  contents: read
+
+jobs:
+  windows_exact:
+    name: Windows diagnostics unit tests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Confirm exact source parent
+        shell: pwsh
+        run: |
+          $source = (git rev-parse HEAD^).Trim()
+          if ($source -ne "067c787e70bbf4fffcaf8bd353c8c390c83e8bfe") { throw "unexpected source parent: $source" }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dev16-zero-mip-telemetry
+      - name: Validate formats and GPU diagnostics
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-formats --lib -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p victory-gpu --lib --features diagnostics -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
