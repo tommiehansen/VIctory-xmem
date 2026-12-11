@@ -283,14 +283,21 @@ impl Ranges {
     /// to give back (foxhound b90bb90: 1.1 to 1.9 GB free in blocks while
     /// new textures went without).
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
+        // a no-fit scan records the largest aligned range for this alignment.
+        if self.1.is_some_and(|(cached_align, largest)| cached_align == align && len > largest) {
+            return None;
+        }
         let mut best: Option<(u64, u64, u64, u64)> = None;
+        let mut largest = 0u64;
         for (&start, &size) in &self.0 {
             let at = start.next_multiple_of(align);
-            if at + len > start + size {
+            let room = (start + size).saturating_sub(at);
+            largest = largest.max(room);
+            if room < len {
                 continue;
             }
-            let left = start + size - at - len;
-            // Ascending starts: a strict less keeps the lowest on a tie.
+            let left = room - len;
+            // ascending starts: a strict less keeps the lowest on a tie.
             if best.is_none_or(|(least, ..)| left < least) {
                 best = Some((left, start, size, at));
             }
@@ -298,7 +305,10 @@ impl Ranges {
                 break;
             }
         }
-        let (_, start, size, at) = best?;
+        let Some((_, start, size, at)) = best else {
+            self.1 = Some((align, largest));
+            return None;
+        };
         self.0.remove(&start);
         if at > start {
             self.0.insert(start, at - start);
@@ -3108,5 +3118,143 @@ void main() {
         assert_eq!(spares_for(Some([20 * gib, 10 * gib, 15 * gib, 12 * gib]), true), 0);
         assert_eq!(spares_for(Some([20 * gib, 19 * gib, 15 * gib, 5 * gib]), false), 0);
         assert_eq!(spares_for(Some([20 * gib, 17 * gib, 15 * gib, 5 * gib]), true), SPARE);
+    }
+}
+
+#[cfg(test)]
+mod dev26_nofit_tests {
+    use super::Ranges;
+    use std::hint::black_box;
+
+    fn baseline_take(r: &mut Ranges, len: u64, align: u64) -> Option<u64> {
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for (&start, &size) in &r.0 {
+            let at = start.next_multiple_of(align);
+            if at + len > start + size {
+                continue;
+            }
+            let left = start + size - at - len;
+            if best.is_none_or(|(least, ..)| left < least) {
+                best = Some((left, start, size, at));
+            }
+            if left == 0 {
+                break;
+            }
+        }
+        let (_, start, size, at) = best?;
+        r.0.remove(&start);
+        if at > start {
+            r.0.insert(start, at - start);
+        }
+        if at + len < start + size {
+            r.0.insert(at + len, start + size - at - len);
+        }
+        Some(at)
+    }
+
+    fn fragmented() -> Ranges {
+        let mut r = Ranges::new(512 * 4096);
+        for i in 0..512u64 {
+            assert_eq!(r.take(4096, 4096), Some(i * 4096));
+        }
+        for i in (0..512u64).step_by(2) {
+            r.give(i * 4096, 4096);
+        }
+        r
+    }
+
+    #[test]
+    fn nofit_hint_exact_allocation_and_give_sequences() {
+        let mut fast = fragmented();
+        let mut slow = fragmented();
+        for align in [4096, 8192, 65536, 4096] {
+            assert_eq!(fast.take(8192, align), baseline_take(&mut slow, 8192, align));
+            assert_eq!(fast.0, slow.0);
+        }
+        assert_eq!(fast.1, Some((4096, 4096)));
+        fast.give(4096, 4096);
+        slow.give(4096, 4096);
+        assert!(fast.1.is_some_and(|(align, largest)| align == 4096 && largest >= 8192));
+        assert_eq!(fast.take(8192, 4096), baseline_take(&mut slow, 8192, 4096));
+        assert_eq!(fast.0, slow.0);
+
+        let mut fast = Ranges::new(256 * 4096);
+        let mut slow = Ranges::new(256 * 4096);
+        let mut active = Vec::new();
+        let mut state = 0x572a_99efu64;
+        for i in 0..4000usize {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            if i % 4 == 0 && !active.is_empty() {
+                let index = (state as usize) % active.len();
+                let (at, len) = active.swap_remove(index);
+                fast.give(at, len);
+                slow.give(at, len);
+            } else {
+                let len = [4096u64, 8192, 16384, 32768][(state as usize) % 4];
+                let align = [4096u64, 8192, 65536][((state >> 8) as usize) % 3];
+                let a = fast.take(len, align);
+                let b = baseline_take(&mut slow, len, align);
+                assert_eq!(a, b, "placement mismatch step {i}");
+                if let Some(at) = a {
+                    active.push((at, len));
+                }
+            }
+            assert_eq!(fast.0, slow.0, "free ranges diverged at {i}");
+        }
+        for (at, len) in active {
+            fast.give(at, len);
+            slow.give(at, len);
+        }
+        assert_eq!(fast.0, slow.0);
+        assert!(fast.whole(256 * 4096));
+    }
+
+    #[test]
+    #[ignore = "physical paired pool no-fit and normal fit timing"]
+    fn nofit_hint_paired_benchmark() {
+        for scenario in ["fragmented_nofit", "alternating_nofit", "fragmented_fit", "quiet_fit"] {
+            for block in 0..12usize {
+                for family in ["ab", "aa"] {
+                    for leg in 0..4usize {
+                        let hinted = family == "ab"
+                            && ((leg == 1 || leg == 2) != (block % 2 == 1));
+                        let mut ranges = if scenario == "quiet_fit" {
+                            Ranges::new(512 * 4096)
+                        } else {
+                            fragmented()
+                        };
+                        if scenario == "fragmented_nofit" {
+                            assert_eq!(ranges.take(8192, 4096), None);
+                        }
+                        let started = std::time::Instant::now();
+                        for iteration in 0..256usize {
+                            let (len, align) = match scenario {
+                                "fragmented_nofit" => (8192, 4096),
+                                "alternating_nofit" => (8192, if iteration % 2 == 0 { 4096 } else { 8192 }),
+                                "fragmented_fit" => (4096, 4096),
+                                _ => (4096, 4096),
+                            };
+                            let result = if hinted {
+                                ranges.take(len, align)
+                            } else {
+                                baseline_take(&mut ranges, len, align)
+                            };
+                            if scenario.ends_with("nofit") {
+                                assert_eq!(result, None);
+                            } else {
+                                let at = result.expect("fit control");
+                                ranges.give(at, len);
+                            }
+                            black_box(result);
+                        }
+                        let ns = started.elapsed().as_nanos() / 256;
+                        assert!(ns > 0);
+                        println!(
+                            "POOL26_PAIR scenario={scenario} block={block} family={family} leg={leg} hinted={hinted} ns={ns} exact=1"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
