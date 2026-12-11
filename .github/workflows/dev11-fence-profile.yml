@@ -1,0 +1,41 @@
+name: Dev11 fence waiter diagnostics validation
+on:
+  push:
+    branches:
+      - ci-windows/dev11-fence-profile-20261211-01
+
+permissions:
+  contents: read
+
+jobs:
+  fence_exact:
+    name: Windows fence diagnostics tests and release compile
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Confirm exact source parent
+        shell: pwsh
+        run: |
+          $source = (git rev-parse HEAD^).Trim()
+          if ($source -ne "b6476bc08bd7847f41a111778c348300c6f3cadc") { throw "unexpected source parent: $source" }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dev11-fence-profile
+      - name: Validate opt-in diagnostics on actual Windows
+        shell: pwsh
+        env:
+          VICTORY_FENCE_PROFILE: "1"
+        run: |
+          cargo test --locked -p victory-gpu --lib --features diagnostics fence:: -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate ordinary release build
+        shell: pwsh
+        run: |
+          cargo check --locked --release -p victory-gpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
