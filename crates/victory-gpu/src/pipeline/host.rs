@@ -1693,6 +1693,168 @@ mod tests {
         }
     }
 
+    // Synthetic host bytecode and explicit stage metadata; exercise the real
+    // pipeline constructor and State::bind rather than the isolated cache.
+    #[test]
+    #[ignore = "graphics root SRV publication with exact pixel readback"]
+    fn root_table_graphics_bind_exact() {
+        root_table_graphics_bind_fixture(false);
+    }
+
+    #[test]
+    #[ignore = "mesh root SRV publication with exact pixel readback"]
+    fn root_table_mesh_bind_exact() {
+        root_table_graphics_bind_fixture(true);
+    }
+
+    fn root_table_graphics_bind_fixture(mesh: bool) {
+        use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+        use windows::Win32::Foundation::RECT;
+        use windows::core::{s, Interface};
+        use victory_shader::HwStage;
+        let _turn = crate::indirect::tests::warp_turn();
+        let host = host().expect("host GPU");
+        let make_shader = |stage: &'static str, hw, dxil: Vec<u8>, slots: Vec<u8>| {
+            let translated = std::sync::OnceLock::new();
+            assert!(translated.set(Some(Translated {
+                host: victory_shader::emit::HostShader {
+                    stage: hw, dxil, user_data: Vec::new(), samplers: Vec::new(),
+                    static_samplers: Vec::new(), root_cbvs: Vec::new(),
+                    root_srvs: slots, root_uavs: Vec::new(), root_indexed_views: Vec::new(),
+                    half_views: Vec::new(),
+                },
+                ray_queries: Default::default(), threads: None, used: Vec::new(),
+                tables: crate::draw::TablePlan::new(&[], &[]),
+                stores: false, writes_uav: false, stores_by_address: false,
+            })).is_ok());
+            Arc::new(Shader {
+                stage, hash: format!("root-bind-{stage}"), material_fields: None,
+                container: Vec::new(), ambient: None, probe: None, bake: false,
+                translated, quad: std::sync::OnceLock::new(), coverage: std::sync::OnceLock::new(),
+            })
+        };
+        let compile_fxc = |src: &str, profile| unsafe {
+            let mut blob: Option<ID3DBlob> = None;
+            D3DCompile(src.as_ptr().cast(), src.len(), s!("root_bind"), None, None,
+                s!("main"), profile, 0, 0, &mut blob, None).unwrap();
+            let blob = blob.unwrap();
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
+        };
+        let (first, ps) = if mesh {
+            if !host.mesh_shaders() {
+                println!("ROOT_TABLE_MESH_BIND_UNSUPPORTED");
+                return;
+            }
+            let compiler = dxc().expect("PC dxc.exe required for mesh fixture");
+            let dir = tempfile::tempdir().unwrap();
+            let ms_src = format!(r#"
+ByteAddressBuffer input:register(t0,space{ROOT_CBV_SPACE});
+struct V {{ float4 p:SV_Position; float4 c:COLOR0; }};
+[outputtopology("triangle")] [numthreads(1,1,1)]
+void main(out vertices V v[3],out indices uint3 t[1]) {{
+    SetMeshOutputCounts(3,1);
+    float4 c=input.Load(0)==1?float4(1,0,0,1):float4(0,1,0,1);
+    v[0].p=float4(-1,-1,0,1); v[0].c=c;
+    v[1].p=float4(3,-1,0,1); v[1].c=c;
+    v[2].p=float4(-1,3,0,1); v[2].c=c;
+    t[0]=uint3(0,1,2);
+}}
+"#);
+            let ps_src = "float4 main(float4 c:COLOR0):SV_Target { return c; }";
+            (make_shader("mesh", HwStage::Ms, compile(&compiler,dir.path(),&ms_src,"ms_6_5"),vec![0]),
+             make_shader("pixel", HwStage::Ps, compile(&compiler,dir.path(),ps_src,"ps_6_5"),Vec::new()))
+        } else {
+            let vs = compile_fxc("float4 main(uint id:SV_VertexID):SV_Position { return float4(id==1?3:-1,id==2?3:-1,0,1); }",s!("vs_5_1"));
+            let ps_src = format!("ByteAddressBuffer input:register(t0,space{ROOT_CBV_SPACE}); float4 main():SV_Target {{ return input.Load(0)==1 ? float4(1,0,0,1) : float4(0,1,0,1); }}");
+            (make_shader("vertex",HwStage::Vs,vs,Vec::new()),make_shader("pixel",HwStage::Ps,compile_fxc(&ps_src,s!("ps_5_1")),vec![0]))
+        };
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.depth.StencilEnable = false.into();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let p = HostPipeline::new(&[first,ps], Some(&g), false).expect("graphics or mesh pipeline");
+        assert_eq!(p.mesh,mesh);
+        assert_eq!(p.stages[usize::from(!mesh)].root_srvs.len(), 1);
+        let heap = crate::records::canon().heap();
+        let buffers = [crate::resource::test_buffer(65536), crate::resource::test_buffer(65536)];
+        let addresses = buffers.map(|b| crate::resource::buffer_bytes(b).unwrap().0 as u64);
+        unsafe {
+            (addresses[0] as *mut u32).write(1);
+            (addresses[1] as *mut u32).write(2);
+        }
+        let texture = unsafe {
+            let mut made: Option<ID3D12Resource> = None;
+            host.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES {
+                Type:D3D12_HEAP_TYPE_DEFAULT, CreationNodeMask:1, VisibleNodeMask:1, ..Default::default()
+            }, D3D12_HEAP_FLAG_NONE, &D3D12_RESOURCE_DESC {
+                Dimension:D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width:4, Height:4, DepthOrArraySize:1, MipLevels:1,
+                Format:DXGI_FORMAT_R8G8B8A8_UNORM, SampleDesc:DXGI_SAMPLE_DESC{Count:1,Quality:0},
+                Flags:D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,..Default::default()
+            }, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut made).unwrap();
+            made.unwrap()
+        };
+        const N: usize = 64;
+        let rb = host.read_back_buffer((N*1024) as u64).unwrap();
+        let rtv = host.rtv(Some(&texture), None);
+        for case in ["warm","mixed","mutation"] {
+            for candidate in [false,true] {
+                crate::draw::ROOT_TABLE_BASELINE.set(!candidate);
+                crate::draw::ROOT_TABLE_HITS.set(0);
+                let mut state = crate::draw::State::default();
+                state.set_heaps(&[std::ptr::from_ref(heap) as crate::object::This]);
+                let list = host.new_list().unwrap();
+                unsafe {
+                    if !mesh { list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST); }
+                    list.list.RSSetViewports(&[D3D12_VIEWPORT{Width:4.0,Height:4.0,MinDepth:0.0,MaxDepth:1.0,..Default::default()}]);
+                    list.list.RSSetScissorRects(&[RECT{left:0,top:0,right:4,bottom:4}]);
+                    list.list.OMSetRenderTargets(1,Some(&rtv),false,None);
+                }
+                let side = |i:usize| match case { "mixed" => (i/8)%2, "mutation" => i%2, _ => 0 };
+                for i in 0..N {
+                    state.set_view(false,0,addresses[side(i)]);
+                    assert!(state.bind(&list,&p,false));
+                    unsafe {
+                        if mesh { list.list.cast::<ID3D12GraphicsCommandList6>().unwrap().DispatchMesh(1,1,1); }
+                        else { list.list.DrawInstanced(3,1,0,0); }
+                        list.list.ResourceBarrier(&[crate::host::transition(&texture,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        let from=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&texture),Type:D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{SubresourceIndex:0}};
+                        let to=D3D12_TEXTURE_COPY_LOCATION{pResource:std::mem::transmute_copy(&rb),Type:D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous:D3D12_TEXTURE_COPY_LOCATION_0{PlacedFootprint:D3D12_PLACED_SUBRESOURCE_FOOTPRINT{Offset:(i*1024) as u64,
+                                Footprint:D3D12_SUBRESOURCE_FOOTPRINT{Format:DXGI_FORMAT_R8G8B8A8_UNORM,Width:4,Height:4,Depth:1,RowPitch:256}}}};
+                        list.list.CopyTextureRegion(&to,0,0,0,&from,None);
+                        list.list.ResourceBarrier(&[crate::host::transition(&texture,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    }
+                }
+                let hits = crate::draw::ROOT_TABLE_HITS.get();
+                let expected_hits = if candidate && !cfg!(feature="diagnostics") {
+                    match case { "warm"=>63, "mixed"=>56, _=>0 }
+                } else { 0 };
+                assert_eq!(hits,expected_hits,"{case} candidate={candidate}");
+                list.close(); host.execute(&[&list]);
+                unsafe {
+                    let mut data = std::ptr::null_mut();
+                    rb.Map(0,None,Some(&mut data)).unwrap();
+                    for i in 0..N {
+                        let expected = if side(i)==0 {0xff0000ffu32} else {0xff00ff00u32};
+                        for row in 0..4 { for col in 0..4 {
+                            assert_eq!(data.cast::<u32>().add(i*256+row*64+col).read(),expected,"{case} draw={i}");
+                        }}
+                    }
+                    rb.Unmap(0,None);
+                    assert!(host.device.GetDeviceRemovedReason().is_ok());
+                }
+                state.tables_done();
+                let stage = if mesh { "MESH" } else { "GRAPHICS" };
+                println!("ROOT_TABLE_{stage}_BIND_EXACT case={case} candidate={candidate} hits={hits} draws={N}");
+            }
+        }
+        crate::draw::ROOT_TABLE_BASELINE.set(false);
+        for b in buffers { crate::object::slot::<extern "system" fn(crate::object::This)->u32>(b,0x10)(b); }
+    }
+
     fn targets(formats: &[DXGI_FORMAT]) -> D3D12_RT_FORMAT_ARRAY {
         let mut t = D3D12_RT_FORMAT_ARRAY {
             NumRenderTargets: formats.len() as u32,
