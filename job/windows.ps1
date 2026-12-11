@@ -5,7 +5,7 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=86dcd37b4ebc84e14989c4642fcaaea051d5e3fb
+pin=6050a6f25ea1cb207bb535ea038dcbbd1c67c399
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-snapshot-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
@@ -13,7 +13,7 @@ git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = a91f0e795b4c2a6758ce54a500a11273b523adf8
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = 8fd1777b0770bcdc92cfa8127688621767ae0dc0
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = 2eb40e575d984d2c9380d03c8ac50ddd44e79ca3
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/list.rs)" = e09fe3ae13128111123c48dc8df98a69b683b50f
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = d6d9c3adbc3fb9c438958e7eb72008281db1d997
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/list.rs crates/victory-gpu/src/host/event_snapshot.rs crates/victory-gpu/src/host/send.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
@@ -49,6 +49,12 @@ grep -Fx 'host::event_snapshot::tests::pooled_snapshot_replay_exact: test' "$out
 "$out/gpu-tests.exe" --exact host::event_snapshot::tests::pooled_snapshot_replay_exact --ignored --nocapture --test-threads=1 2>&1 | tee "$out/pooled-replay.log"
 grep -F '1 passed; 0 failed' "$out/pooled-replay.log"
 test "$(grep -c 'SGM_SNAPSHOT_REPLAY .*exact=1' "$out/pooled-replay.log")" -eq 60
+
+for name in pooled_immutable_snapshots_survive_recording_and_completion pooled_discarded_snapshot_recordings_release_ownership pooled_snapshot_retained_until_delayed_queue_and_replay_complete pooled_snapshot_retained_until_engine_flight_finishes pooled_snapshot_retained_until_detached_flight_recycled pooled_snapshot_capacity_and_tail_exact; do
+  grep -Fx "host::event_snapshot::tests::$name: test" "$out/tests.txt"
+  "$out/gpu-tests.exe" --exact "host::event_snapshot::tests::$name" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/$name.log"
+  grep -F '1 passed; 0 failed' "$out/$name.log"
+done
 
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script

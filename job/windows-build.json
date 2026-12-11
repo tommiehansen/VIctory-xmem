@@ -1,17 +1,17 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "86dcd37b4ebc84e14989c4642fcaaea051d5e3fb",
-  "test_family": "sgm-pooled-snapshot-replay-v1",
+  "candidate": "6050a6f25ea1cb207bb535ea038dcbbd1c67c399",
+  "test_family": "sgm-pooled-lifetime-v1",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "a91f0e795b4c2a6758ce54a500a11273b523adf8",
     "crates/victory-gpu/src/list.rs": "e09fe3ae13128111123c48dc8df98a69b683b50f",
-    "crates/victory-gpu/src/host/event_snapshot.rs": "8fd1777b0770bcdc92cfa8127688621767ae0dc0",
+    "crates/victory-gpu/src/host/event_snapshot.rs": "2eb40e575d984d2c9380d03c8ac50ddd44e79ca3",
     "crates/victory-gpu/src/host/send.rs": "d6d9c3adbc3fb9c438958e7eb72008281db1d997"
   },
   "inputs": {
-    "job/windows.ps1": "4ed5b127d11b194e53c2559caab43407b2a7e815"
+    "job/windows.ps1": "b3edec822ee811b2047a265a3ba05f5e17a04e99"
   },
   "diagnostic_only": true,
-  "scope": "Eight prior exact WARP tests plus pooled snapshot replay, 60 exact rows (three sizes, eight events per row). WARP correctness only; no production activation or timing qualification."
+  "scope": "15 isolated synthetic WARP tests: nine prior exact tests plus six pooled lifetime/capacity fixtures. No production activation or timing qualification."
 }
