@@ -11874,6 +11874,7 @@ mod move_copy_real_baseline_tests {
 					println!(
 						"MOVE_COPY_REAL_BASELINE scenario={scenario} count={count} rep={rep} calls={CALLS} ns_per_call={ns} exact=1"
 					);
+					list.close();
 					list.reset();
 				}
 			}
