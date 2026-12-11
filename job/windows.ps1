@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = '1e43664194507b608cb9087133696b51d4d743a6'
+$base = 'ac6a1e764b7e83729e559c1fb116211d95910589'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-root-table-current'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -12,7 +12,7 @@ git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
 $fixture = 'd5e8ee23be2a6d3dd29889551801df320a713af7'
 if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/draw.rs').Trim() -ne $fixture) { throw 'fixture mismatch' }
-if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/pipeline/host.rs').Trim() -ne '597b0a2bb9542ae0a91fda54dcf1880b48df5a43') { throw 'graphics fixture mismatch' }
+if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/pipeline/host.rs').Trim() -ne 'c1b6c723704649c6d79dac6d538aaaf1ee924eac') { throw 'graphics fixture mismatch' }
 $env:VICTORY_D3D12_WARP = '1'
 Remove-Item Env:VICTORY_ROOT_TABLE_PHYSICAL -ErrorAction SilentlyContinue
 Push-Location $root
@@ -45,6 +45,12 @@ try {
 	if ($LASTEXITCODE -ne 0) { throw 'graphics State::bind failed' }
 	$text = Get-Content (Join-Path $out 'warp-graphics.log') -Raw
 	if ([regex]::Matches($text,'ROOT_TABLE_GRAPHICS_BIND_EXACT case=').Count -ne 6 -or $text -notmatch 'test result: ok\. 1 passed; 0 failed;') { throw 'incomplete graphics matrix' }
+	& $exe 'pipeline::host::tests::root_table_mesh_bind_exact' --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath (Join-Path $out 'warp-mesh.log')
+	if ($LASTEXITCODE -ne 0) { throw 'mesh State::bind failed' }
+	$text = Get-Content (Join-Path $out 'warp-mesh.log') -Raw
+	$rows = [regex]::Matches($text,'ROOT_TABLE_MESH_BIND_EXACT case=').Count
+	$unsupported = [regex]::Matches($text,'ROOT_TABLE_MESH_BIND_UNSUPPORTED').Count
+	if ((($rows -ne 6 -or $unsupported -ne 0) -and ($rows -ne 0 -or $unsupported -ne 1)) -or $text -notmatch 'test result: ok\. 1 passed; 0 failed;') { throw 'incomplete mesh matrix' }
 } finally { Pop-Location }
 @("source=$base","fixture=$fixture","family=root-table-publication-current-v1") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
 (Get-FileHash (Join-Path $out 'victory-gpu.exe') -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding ascii (Join-Path $out 'binary-sha256.txt')
