@@ -288,11 +288,9 @@ impl Ranges {
             return None;
         }
         let mut best: Option<(u64, u64, u64, u64)> = None;
-        let mut largest = 0u64;
         for (&start, &size) in &self.0 {
             let at = start.next_multiple_of(align);
             let room = (start + size).saturating_sub(at);
-            largest = largest.max(room);
             if room < len {
                 continue;
             }
@@ -306,6 +304,11 @@ impl Ranges {
             }
         }
         let Some((_, start, size, at)) = best else {
+            // only the failed scan pays to refresh the no-fit bound.
+            let largest = self.0.iter().fold(0u64, |largest, (&start, &size)| {
+                let at = start.next_multiple_of(align);
+                largest.max((start + size).saturating_sub(at))
+            });
             self.1 = Some((align, largest));
             return None;
         };
