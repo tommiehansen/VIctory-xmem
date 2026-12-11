@@ -1779,6 +1779,32 @@ mod x86 {
         (x | x >> 15) as u16
     }
 
+    // The low five control bits select the endpoint precision, including rotation.
+    const BC7_ENDPOINT_SCALE: [[u16; 8]; 32] = {
+        let mut table = [[0; 8]; 32];
+        let mut code = 0;
+        while code < 32 {
+            let mode = code & 7;
+            let rot = if mode == 4 || mode == 5 { code >> 3 } else { 0 };
+            let mut prec = BC7_BITS[mode];
+            if rot != 0 {
+                let p = prec[rot - 1];
+                prec[rot - 1] = prec[3];
+                prec[3] = p;
+            } else if matches!(mode, 0 | 1 | 3 | 6 | 7) {
+                prec[0] += 1;
+            }
+            let mut lane = 0;
+            while lane < 8 {
+                let p = prec[lane / 2];
+                table[code][lane] = if p == 0 { 0 } else { 1 << (16 - p) };
+                lane += 1;
+            }
+            code += 1;
+        }
+        table
+    };
+
     /// [`bc7`] with the index residuals and the packing in vectors.
     unsafe fn bc7<'a>(
         t: &Tables,
@@ -1798,7 +1824,6 @@ mod x86 {
                 }
                 let mode = usize::from(ctrl & 7);
                 let subsets = usize::from((ctrl & 0xff) >> 6);
-                let prec = bc7_precision(ctrl);
                 let three = subsets == 3;
                 let (or0, if3) = (
                     |v: u8| if three { 0 } else { v },
@@ -1834,19 +1859,24 @@ mod x86 {
                 };
                 // Rows the reference lacks build on its first row.
                 let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
-                for c in 0..if prec[3] > 0 { 8 } else { 6 } {
-                    let p = prec[c / 2];
-                    if p == 0 {
-                        continue;
-                    }
-                    let mask = 0xffffu16 << (16 - p);
-                    for (row, st) in stored.iter().enumerate().take(subsets) {
-                        let v = st[c];
-                        let residual =
-                            (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << (16 - p);
-                        let base = r.rows[if row < common { row } else { 0 }][c] & mask;
-                        ep.rows[row][c] = base.wrapping_add(residual);
-                    }
+                let scale = _mm_loadu_si128(
+                    BC7_ENDPOINT_SCALE[usize::from(ctrl & 31)].as_ptr().cast(),
+                );
+                let zero_vec = _mm_setzero_si128();
+                let mask = _mm_sub_epi16(zero_vec, scale);
+                let one = _mm_set1_epi16(1);
+                for (row, st) in stored.iter().enumerate().take(subsets) {
+                    let bytes = _mm_cvtepu8_epi16(_mm_loadl_epi64(st.as_ptr().cast()));
+                    let sign = _mm_sub_epi16(zero_vec, _mm_and_si128(bytes, one));
+                    let residual = _mm_xor_si128(_mm_srli_epi16(bytes, 1), sign);
+                    let base = _mm_loadu_si128(
+                        r.rows[if row < common { row } else { 0 }].as_ptr().cast(),
+                    );
+                    let value = _mm_and_si128(
+                        _mm_add_epi16(base, _mm_mullo_epi16(residual, scale)),
+                        mask,
+                    );
+                    _mm_storeu_si128(ep.rows[row].as_mut_ptr().cast(), value);
                 }
                 let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
                 let bits = BC7_INDEX[mode];
