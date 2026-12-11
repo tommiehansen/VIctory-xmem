@@ -5591,23 +5591,31 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let settled = std::time::Duration::ZERO;
-        // One write-watch asking for everything the submission refreshes:
-        // per copy, the span of its refreshed ranges.
+        // One write-watch asking for everything the submission refreshes.
+        // For a single closed list, collect the refresh front at the same time.
+        let mut single_front = None;
         {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
+            let ranges: Vec<(usize, usize)> = if let [list] = runs {
+                let mut front = SingleListFront::gather(&list.deferred().copies);
+                let ranges = front.take_asked();
+                single_front = Some(front);
+                ranges
+            } else {
+                let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+                for list in runs {
+                    for step in &list.deferred().copies {
+                        if let Step::Refresh(shadow, address, len) = step
+                            && shadow.asked_ahead()
+                        {
+                            let span = spans
+                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                .or_insert((*address, *address + *len));
+                            *span = (span.0.min(*address), span.1.max(*address + *len));
+                        }
                     }
                 }
-            }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+                spans.into_values().collect()
+            };
             SPLIT[split::FIND].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&ranges);
@@ -5618,7 +5626,11 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let feed_steps = spans::milestone();
         stage.next("submit: refreshes");
-        batch.refresh_front(runs);
+        if let Some(front) = single_front {
+            batch.refresh_single_front(front);
+        } else {
+            batch.refresh_front(runs);
+        }
         stage.next("submit: the lists' steps");
         let merge_joints = late
             && one_execute()
@@ -8438,6 +8450,58 @@ fn front_spans(steps: impl Iterator<Item = (usize, usize, usize)>) -> Vec<(usize
     spans
 }
 
+/// A submission-local plan for one closed list. Keep the write-watch
+/// envelope separate: eligibility is sampled for every recorded refresh.
+#[derive(Default)]
+struct SingleListFront {
+    asked: ByCopy<(usize, usize)>,
+    spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    textures: Vec<std::sync::Arc<crate::texture::Staging>>,
+}
+
+impl SingleListFront {
+    fn gather(steps: &[Step]) -> Self {
+        let mut plan = Self::default();
+        let mut index: ByCopy<usize> = ByCopy::default();
+        let mut last = usize::MAX;
+        for step in steps {
+            match step {
+                Step::Refresh(shadow, from, len) => {
+                    let key = std::sync::Arc::as_ptr(shadow) as usize;
+                    let to = *from + *len;
+                    if shadow.asked_ahead() {
+                        let span = plan.asked.entry(key).or_insert((*from, to));
+                        *span = (span.0.min(*from), span.1.max(to));
+                    }
+                    let at = if plan.spans.get(last).is_some_and(|s|
+                        std::sync::Arc::as_ptr(&s.0) as usize == key)
+                    {
+                        last
+                    } else {
+                        *index.entry(key).or_insert_with(|| {
+                            let at = plan.spans.len();
+                            plan.spans.push((shadow.clone(), *from, to));
+                            at
+                        })
+                    };
+                    last = at;
+                    let span = &mut plan.spans[at];
+                    span.1 = span.1.min(*from);
+                    span.2 = span.2.max(to);
+                }
+                Step::Texture(upload) => plan.textures.push(upload.staging.clone()),
+                _ => {}
+            }
+        }
+        plan.spans.retain(|s| s.1 < s.2);
+        plan
+    }
+
+    fn take_asked(&mut self) -> Vec<(usize, usize)> {
+        std::mem::take(&mut self.asked).into_values().collect()
+    }
+}
+
 /// Steps of a submission's lists from which [`Batch::refresh_front`] makes
 /// each list's part beside the submitting thread (renderer port #6).
 const WIDE_PLAN_STEPS: usize = 4096;
@@ -8557,6 +8621,14 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.textures.clear();
+    }
+
+    fn refresh_single_front(&mut self, front: SingleListFront) {
+        let planning = crate::timeline::span("refreshes in front: shared plan");
+        let due = front.textures.into_iter()
+            .filter(|staging| self.texture_due(staging))
+            .collect();
+        self.refresh_spans(front.spans, due, planning);
     }
 
     /// Before the steps of `runs`: the copies they refresh are brought up to
@@ -11860,6 +11932,168 @@ mod refresh_tests {
             batch.flush();
         }
         crate::watch::ask_once_end();
+    }
+
+
+    fn baseline_single_front(steps: &[super::Step]) -> (
+        Vec<(usize, usize)>, Vec<(Arc<Shadow>, usize, usize)>
+    ) {
+        use super::{ByCopy, Step};
+        let mut asked: ByCopy<(usize, usize)> = ByCopy::default();
+        for step in steps {
+            if let Step::Refresh(shadow, at, len) = step
+                && shadow.asked_ahead()
+            {
+                let span = asked.entry(Arc::as_ptr(shadow) as usize)
+                    .or_insert((*at, *at + *len));
+                *span = (span.0.min(*at), span.1.max(*at + *len));
+            }
+        }
+        let ranges = asked.into_values().collect();
+        let mut copies: ByCopy<Arc<Shadow>> = ByCopy::default();
+        let mut touches = Vec::new();
+        let mut last = 0;
+        for step in steps {
+            if let Step::Refresh(shadow, at, len) = step {
+                let key = Arc::as_ptr(shadow) as usize;
+                if key != last {
+                    copies.entry(key).or_insert_with(|| shadow.clone());
+                    last = key;
+                }
+                touches.push((key, *at, *at + *len));
+            }
+        }
+        let spans = super::front_spans(touches.into_iter()).into_iter()
+            .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
+            .collect();
+        (ranges, spans)
+    }
+
+    fn single_front_fixture() -> (Vec<(Arc<Shadow>, usize)>, usize) {
+        const COPIES: usize = 256;
+        let region = title(COPIES * PAGE, false);
+        let mut copies = Vec::with_capacity(COPIES);
+        for i in 0..COPIES {
+            let at = region + i * PAGE;
+            let data = memory(PAGE);
+            assert!(!data.is_null());
+            // SAFETY: private allocations.
+            unsafe { std::ptr::write_bytes(at as *mut u8, (i % 251 + 1) as u8, PAGE) };
+            copies.push((Shadow::unbacked(at as u64, data, PAGE as u64), data as usize));
+        }
+        (copies, region)
+    }
+
+    fn single_front_steps(copies: &[(Arc<Shadow>, usize)], region: usize,
+        count: usize, repeated: bool, seed: u64) -> Vec<super::Step>
+    {
+        use super::Step;
+        let mut random = Random(0xB4D3_5726_F196_23AB ^ seed);
+        let mut steps = Vec::with_capacity(count);
+        for i in 0..count {
+            let key = if repeated { (i / 12) % 8 } else { random.below(copies.len()) };
+            let off = random.below(PAGE - 512);
+            let len = if i % 19 == 0 { 0 } else { 1 + random.below(512) };
+            if i % 13 == 0 {
+                steps.push(Step::Fill(0, 0, 0));
+            } else {
+                steps.push(Step::Refresh(copies[key].0.clone(), region + key * PAGE + off, len));
+            }
+        }
+        steps
+    }
+
+    fn front_identity(spans: &[(Arc<Shadow>, usize, usize)]) -> Vec<(usize, usize, usize)> {
+        spans.iter().map(|(shadow, from, to)| (Arc::as_ptr(shadow) as usize, *from, *to)).collect()
+    }
+
+    #[test]
+    fn single_front_preserves_asks_order_and_refresh_bytes() {
+        let (copies, region) = single_front_fixture();
+        for repeated in [false, true] {
+            let steps = single_front_steps(&copies, region, 4096, repeated, 0);
+            let (asks, spans) = baseline_single_front(&steps);
+            let mut front = super::SingleListFront::gather(&steps);
+            assert_eq!(front.take_asked(), asks);
+            assert_eq!(front_identity(&front.spans), front_identity(&spans));
+            let expected = front_identity(&spans);
+            for epoch in 0..2 {
+                // Both plans refresh the same requested ranges after a write.
+                unsafe { std::ptr::write_bytes(region as *mut u8, 41 + epoch, copies.len() * PAGE) };
+                let (asks, spans) = baseline_single_front(&steps);
+                let mut front = super::SingleListFront::gather(&steps);
+                assert_eq!(front.take_asked(), asks);
+                crate::watch::ask_once(&asks);
+                let mut batch = Batch::default();
+                if epoch == 0 {
+                    batch.refresh_spans(spans, Vec::new(), crate::timeline::span("baseline test"));
+                } else {
+                    batch.refresh_single_front(front);
+                }
+                crate::watch::ask_once_end();
+                for &(key, from, to) in &expected {
+                    let i = (from - region) / PAGE;
+                    assert_eq!(Arc::as_ptr(&copies[i].0) as usize, key);
+                    let dst = copies[i].1 + (from - region - i * PAGE);
+                    // SAFETY: private source and destination allocations.
+                    let actual = unsafe { std::slice::from_raw_parts(dst as *const u8, to - from) };
+                    assert!(actual.iter().all(|&b| b == 41 + epoch));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "physical paired planner benchmark"]
+    fn single_front_actual_ab_aa() {
+        let (copies, region) = single_front_fixture();
+        for repeated in [false, true] {
+            for count in [32usize, 512, 4096, 16384] {
+                for seed in 0..2u64 {
+                    let steps = single_front_steps(&copies, region, count, repeated, seed);
+                    let (asks, spans) = baseline_single_front(&steps);
+                    let identity = front_identity(&spans);
+                    let sample = |candidate: bool| {
+                        let mut ns = [0u64; 3];
+                        for elapsed in &mut ns {
+                            let mut total = 0u64;
+                            let loops = (65536 / count).clamp(4, 1024);
+                            for _ in 0..loops {
+                                let steps = std::hint::black_box(&steps);
+                                let started = std::time::Instant::now();
+                                let (actual_asks, actual_spans) = if candidate {
+                                    let mut front = super::SingleListFront::gather(steps);
+                                    (front.take_asked(), front.spans)
+                                } else {
+                                    baseline_single_front(steps)
+                                };
+                                total += started.elapsed().as_nanos().max(1) as u64;
+                                assert_eq!(std::hint::black_box(&actual_asks), &asks);
+                                assert_eq!(front_identity(&actual_spans), identity);
+                            }
+                            *elapsed = total;
+                        }
+                        ns.sort_unstable();
+                        ns[1]
+                    };
+                    sample(false);
+                    sample(true);
+                    for block in 0..13 {
+                        let aa = block >= 10;
+                        let order = if block % 2 == 0 {
+                            [false, true, true, false]
+                        } else {
+                            [true, false, false, true]
+                        };
+                        for (leg, arm) in order.into_iter().enumerate() {
+                            let ns = sample(arm && !aa);
+                            println!("FRONT_PAIR shape={} count={count} seed={seed} block={block} family={} leg={leg} candidate={arm} ns={ns} exact=1",
+                                if repeated { "repeated" } else { "mixed" }, if aa { "aa" } else { "ab" });
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Whatever is written where, and whichever copies (of both kinds of
