@@ -7,7 +7,7 @@ New-Item -ItemType Directory -Force $payload | Out-Null
 rustup toolchain install 1.98.1 --profile minimal
 $arms = @(
     @{ name='remap-baseline'; sha='fb940ae57d36031be7447fbb34c1a6cfa7e3c5e4'; blob='ad8f04e344a3b2e2cf440850775aad4c1249e979' },
-    @{ name='remap-candidate'; sha='a4e0026168d9892668982eb7fdfdb2676f22fb5b'; blob='a2f51e1928494ae5951cc865de9c95be83796e31' }
+    @{ name='remap-candidate'; sha='dac49f82a64d3fb7822c7584178c23e447582712'; blob='ccb52ec642ea9cf7dcce6ff629d09a0178d11271' }
 )
 foreach ($arm in $arms) {
     $root = Join-Path $env:RUNNER_TEMP ("remap-" + $arm.name)
