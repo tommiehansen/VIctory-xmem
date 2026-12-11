@@ -192,26 +192,25 @@ mod x86 {
             _mm256_set1_epi16(1),
         ));
         let (freq, bucket) = (widen(freq), widen(count));
-        // Bucket b > 0 holds 2^(b-1) symbols of `freq` slots each from
-        // `start` on, so the quotient is below 128, where a float division
-        // rounds it right. Bucket 0 holds symbol 0 alone (from slot 1; slot 0
-        // is never used).
+        // For a nonzero bucket the quotient is below 128. RCPPS has
+        // relative error <= 1.5 * 2^-12, so adding 1/16 before truncation
+        // gives the exact quotient or one too large. Correct the latter
+        // using the integer remainder; bucket zero always has quotient zero.
         let offset = each!(_mm256_sub_epi32, slot, start);
-        let quotient = V(
-            _mm256_cvttps_epi32(_mm256_div_ps(
-                _mm256_cvtepi32_ps(offset.0),
-                _mm256_cvtepi32_ps(freq.0),
-            )),
-            _mm256_cvttps_epi32(_mm256_div_ps(
-                _mm256_cvtepi32_ps(offset.1),
-                _mm256_cvtepi32_ps(freq.1),
-            )),
-        );
-        let q = each!(
-            _mm256_and_si256,
-            quotient,
-            each!(_mm256_cmpgt_epi32, bucket, zero)
-        );
+        let bias = _mm256_set1_ps(0.0625);
+        let estimate = |n, d| {
+            _mm256_cvttps_epi32(_mm256_add_ps(
+                _mm256_mul_ps(_mm256_cvtepi32_ps(n), _mm256_rcp_ps(_mm256_cvtepi32_ps(d))),
+                bias,
+            ))
+        };
+        let quotient = V(estimate(offset.0, freq.0), estimate(offset.1, freq.1));
+        let nonzero = each!(_mm256_cmpgt_epi32, bucket, zero);
+        let q = each!(_mm256_and_si256, quotient, nonzero);
+        let rem = each!(_mm256_sub_epi32, offset, each!(_mm256_mullo_epi32, q, freq));
+        let over = each!(_mm256_and_si256, each!(_mm256_cmpgt_epi32, zero, rem), nonzero);
+        let q = each!(_mm256_add_epi32, q, over);
+        let rem = each!(_mm256_add_epi32, rem, each!(_mm256_and_si256, freq, over));
         let sym = each!(
             _mm256_add_epi32,
             each!(
@@ -220,7 +219,6 @@ mod x86 {
             ),
             q
         );
-        let rem = each!(_mm256_sub_epi32, offset, each!(_mm256_mullo_epi32, q, freq));
         let next = each!(
             _mm256_add_epi32,
             each!(_mm256_mullo_epi32, each!(_mm256_srli_epi32::<16>, x), freq),
