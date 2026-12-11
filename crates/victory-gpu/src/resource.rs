@@ -5413,6 +5413,94 @@ impl Drop for Placed {
     }
 }
 
+// keep the next ordered range open across the bounded sweep, rebuilding only on wrap.
+#[cfg(windows)]
+fn scan_placed_entries(
+    map: &PlacedMap,
+    cursor: &mut Option<(u64, [u32; 14])>,
+    mut visit: impl FnMut((u64, [u32; 14]), usize),
+) {
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    let mut range = if let Some(key) = *cursor {
+        map.range((Excluded(key), Unbounded))
+    } else {
+        map.range(..)
+    };
+    for _ in 0..64 {
+        let next = if let Some(entry) = range.next() {
+            Some(entry)
+        } else {
+            range = map.range(..);
+            range.next()
+        };
+        let Some((&key, &value)) = next else {
+            *cursor = None;
+            break;
+        };
+        *cursor = Some(key);
+        visit(key, value);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod placed_scan_tests {
+    use super::*;
+    use std::ops::Bound::{Excluded, Unbounded};
+
+    fn key(i: usize) -> (u64, [u32; 14]) {
+        let mut desc = [0; 14];
+        desc[0] = (i % 3) as u32;
+        desc[13] = (i % 11) as u32;
+        (((i / 3 + 1) * 4096) as u64, desc)
+    }
+
+    fn legacy(map: &PlacedMap, cursor: &mut Option<(u64, [u32; 14])>) -> Vec<(u64, [u32; 14])> {
+        let mut visited = Vec::new();
+        for _ in 0..64 {
+            let next = cursor
+                .and_then(|k| map.range((Excluded(k), Unbounded)).next())
+                .or_else(|| map.first_key_value());
+            let Some((&key, _)) = next else {
+                *cursor = None;
+                break;
+            };
+            *cursor = Some(key);
+            visited.push(key);
+        }
+        visited
+    }
+
+    #[test]
+    fn placed_scan_cursor_matches_original_across_wrap_and_deletion() {
+        for count in [0, 1, 2, 7, 32, 63, 64, 65, 257, 513] {
+            let mut map = PlacedMap::new();
+            for i in 0..count {
+                map.insert(key(i), i + 1);
+            }
+            for start in [
+                None,
+                Some(key(0)),
+                Some(key(17)),
+                Some(key(512)),
+                Some((u64::MAX, [u32::MAX; 14])),
+            ] {
+                let (mut original, mut bounded) = (start, start);
+                for turn in 0..8 {
+                    let want = legacy(&map, &mut original);
+                    let mut got = Vec::new();
+                    scan_placed_entries(&map, &mut bounded, |k, _| got.push(k));
+                    assert_eq!(got, want, "count={count} start={start:?} turn={turn}");
+                    assert_eq!(bounded, original, "cursor count={count} turn={turn}");
+                    if turn == 3 && count > 3 {
+                        map.remove(&key(count / 2));
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn trim_placed_later(length: usize) {
     use std::sync::mpsc::{SyncSender, sync_channel};
@@ -5427,7 +5515,6 @@ fn trim_placed_later(length: usize) {
         std::thread::Builder::new()
             .name("placed texture collection".into())
             .spawn(move || {
-                use std::ops::Bound::{Excluded, Unbounded};
                 use std::sync::atomic::Ordering::Relaxed;
                 let mut cursors: [Option<(u64, [u32; 14])>; PLACED_SHARDS] = [None; PLACED_SHARDS];
                 let mut shard_idx = 0usize;
@@ -5452,15 +5539,7 @@ fn trim_placed_later(length: usize) {
                         {
                             let map = shard.read().unwrap_or_else(|e| e.into_inner());
                             let mut cursor = cursors[s];
-                            for _ in 0..64 {
-                                let next = cursor
-                                    .and_then(|k| map.range((Excluded(k), Unbounded)).next())
-                                    .or_else(|| map.first_key_value());
-                                let Some((&k, &v)) = next else {
-                                    cursor = None;
-                                    break;
-                                };
-                                cursor = Some(k);
+                            scan_placed_entries(&map, &mut cursor, |k, v| {
                                 let r = resource(v as This);
                                 if r.object.owners() == 1
                                     && fills(&r.desc)
@@ -5469,7 +5548,7 @@ fn trim_placed_later(length: usize) {
                                 {
                                     candidates.push((k, v));
                                 }
-                            }
+                            });
                             cursors[s] = cursor;
                         }
                         if candidates.is_empty() {
