@@ -4633,3 +4633,138 @@ mod allocation_costs {
         assert!(detiled.contains(&0) && detiled.contains(&1));
     }
 }
+
+#[cfg(all(test, windows))]
+mod pre_refresh_live_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Acquire;
+
+    struct LiveTexture {
+        resource: This,
+        memory: *const u8,
+        staging: Arc<Staging>,
+        source: Vec<u8>,
+    }
+
+    /// Measures actual HostList -> PreludeUpload -> Staging background refresh.
+    /// No title/game client is involved; comparison is CPU-side staging only.
+    #[test]
+    #[ignore = "paired native synthetic background texture refresh"]
+    fn pre_refresh_actual_staging_paired() {
+        let host = crate::host::host().expect("requires D3D12 WARP or RADV");
+        let mut textures = Vec::new();
+        for _ in 0..8 {
+            let resource = crate::resource::test_texture_2d(512, 512, 28, 0);
+            let (memory, _) = crate::resource::texture_memory(resource).expect("title texture");
+            let copy = crate::resource::host_copy(resource).expect("host texture");
+            let staging = super::staging(resource, &copy, 0).expect("texture staging");
+            assert!(staging.read >= 1 << 20);
+            textures.push(LiveTexture {
+                resource,
+                memory,
+                source: vec![0; staging.read],
+                staging,
+            });
+        }
+        let mut lists = Vec::new();
+        for n in [1usize, 2, 4, 8] {
+            let list = host.new_list().expect("host list");
+            for texture in textures.iter().take(n) {
+                super::upload_from(&list, texture.resource, 0);
+            }
+            assert!(list.has_steps(), "actual deferred texture work required");
+            list.close();
+            lists.push((n, list));
+        }
+        for (n, list) in &lists {
+            for unchanged in [false, true] {
+                for block in 0..8usize {
+                    if unchanged {
+                        for (i, texture) in textures.iter_mut().take(*n).enumerate() {
+                            texture.source.fill(((block * 13 + i + 1) % 251 + 1) as u8);
+                            crate::host::copy_mapped(
+                                texture.memory.cast_mut(),
+                                texture.source.as_ptr(),
+                                texture.source.len(),
+                                true,
+                            );
+                            crate::watch::wrote(texture.memory as usize, texture.source.len());
+                        }
+                        for texture in textures.iter().take(*n) {
+                            texture.staging.refresh_background();
+                        }
+                    }
+                    for family in ["ab", "aa"] {
+                        for leg in 0..4usize {
+                            let optimized = family == "ab"
+                                && ((leg == 1 || leg == 2) != (block % 2 == 1));
+                            if !unchanged {
+                                for (i, texture) in textures.iter_mut().take(*n).enumerate() {
+                                    texture.source.fill(((block * 16 + leg * 4 + i + 1) % 251 + 1) as u8);
+                                    crate::host::copy_mapped(
+                                        texture.memory.cast_mut(),
+                                        texture.source.as_ptr(),
+                                        texture.source.len(),
+                                        true,
+                                    );
+                                    crate::watch::wrote(texture.memory as usize, texture.source.len());
+                                }
+                            }
+                            let before: Vec<_> = textures
+                                .iter()
+                                .take(*n)
+                                .map(|texture| unsafe {
+                                    std::slice::from_raw_parts(
+                                        texture.staging.data,
+                                        texture.staging.bytes as usize,
+                                    )
+                                    .to_vec()
+                                })
+                                .collect();
+                            let started = crate::clock::Instant::now();
+                            if optimized {
+                                list.pre_refresh_textures();
+                            } else {
+                                for texture in textures.iter().take(*n) {
+                                    texture.staging.refresh_background();
+                                }
+                            }
+                            let ns = started.elapsed().as_nanos();
+                            assert!(ns > 0);
+                            for (i, texture) in textures.iter().take(*n).enumerate() {
+                                assert!(texture.staging.staged.load(Acquire), "no staged texture");
+                                let staged = unsafe {
+                                    std::slice::from_raw_parts(
+                                        texture.staging.data,
+                                        texture.staging.bytes as usize,
+                                    )
+                                };
+                                let mut expected = before[i].clone();
+                                let footprint = &texture.staging.footprints[0];
+                                let fp = footprint.Footprint;
+                                let rows = texture.staging.rows[0] as usize;
+                                let linear_len = (fp.RowPitch as usize * rows * fp.Depth as usize)
+                                    .min((texture.staging.bytes - footprint.Offset) as usize);
+                                let at = footprint.Offset as usize;
+                                texture.staging.layout.detile(
+                                    &texture.source,
+                                    0,
+                                    0,
+                                    &mut expected[at..at + linear_len],
+                                    fp.RowPitch as usize,
+                                    fp.RowPitch as usize * rows,
+                                ).expect("independent detile oracle");
+                                assert_eq!(staged, &expected, "n={n} unchanged={unchanged} block={block} family={family} leg={leg} texture={i}");
+                            }
+                            println!("PRE_REFRESH_PAIR n={n} unchanged={unchanged} block={block} family={family} leg={leg} grouped={optimized} ns={ns} exact=1");
+                        }
+                    }
+                }
+            }
+        }
+        for (_, list) in lists { list.reset(); }
+        for texture in textures {
+            crate::resource::release_test_resource(texture.resource);
+        }
+    }
+}
