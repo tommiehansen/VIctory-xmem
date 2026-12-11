@@ -2137,3 +2137,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod plan_profile;
