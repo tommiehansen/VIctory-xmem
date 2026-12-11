@@ -527,6 +527,18 @@ impl Own {
     }
 }
 
+
+#[cfg(test)]
+pub(super) fn test_upload_pool_counts() -> (u64, u64, u64, u64) {
+    let c = COUNTS.each_ref().map(|c| c.load(Ordering::Relaxed));
+    (c[ALIVE_BYTES], c[SPARE_BYTES], c[MADE], c[TRIMMED])
+}
+
+#[cfg(test)]
+pub(super) fn test_ordinary_upload(host: &Host, size: u64) -> Option<Memory> {
+    memory(host, size, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -636,5 +648,25 @@ mod tests {
         let out = kept.trim();
         assert_eq!(sizes(&out), [128]);
         assert_eq!(sizes(&kept.things), [64]);
+    }
+    #[test]
+    fn exact_and_ordinary_pool_reuse_preserve_trim_and_budget() {
+        let mut pool = Kept::new();
+        for (id, size) in [(0, 64), (1, 128), (2, 256)] {
+            assert!(pool.give(id, size, 448).is_empty());
+        }
+        assert!(pool.trim().is_empty());
+        assert_eq!(pool.take_exact(96), None);
+        let exact = pool.take_exact(128).unwrap();
+        let normal = pool.take(96).unwrap();
+        assert_eq!(exact, (1, 128));
+        assert_eq!(normal, (2, 256));
+        assert!(pool.give(exact.0, exact.1, 448).is_empty());
+        assert!(pool.give(normal.0, normal.1, 448).is_empty());
+        assert_eq!(pool.trim(), vec![(0, 64)]);
+        assert_eq!(pool.bytes(), 384);
+        assert_eq!(pool.give(3, 512, 448), vec![(3, 512)]);
+        assert_eq!(pool.bytes(), 384);
+        assert_eq!(sizes(&pool.things), [128, 256]);
     }
 }

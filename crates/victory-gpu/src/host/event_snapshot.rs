@@ -591,4 +591,74 @@ mod tests {
         list.reset();
         assert_eq!(LIVE.load(Ordering::Acquire), before);
     }
+    #[test]
+    #[ignore = "requires isolated native D3D12; mixed allocation budget"]
+    fn pooled_snapshot_mixed_budget_exact() {
+        use super::super::send::{give_back, test_ordinary_upload, test_upload_pool_counts};
+        use std::time::Instant;
+
+        let host = super::super::host().expect("requires D3D12");
+        assert_eq!(LIVE.load(Ordering::Acquire), 0);
+        let sizes = [32usize << 20, 16 << 20, 8 << 20, 4 << 20,
+            2 << 20, 1 << 20, 512 << 10, 256 << 10, 128 << 10,
+            4096, 65536];
+        let expected_charge: u64 = sizes.iter().map(|&n|
+            n.max(GRANULE as usize).next_power_of_two() as u64).sum();
+        assert_eq!(expected_charge, LIMIT);
+        let bytes: usize = sizes.iter().sum();
+        let list = host.new_list().unwrap();
+        let back = host.read_back_buffer(bytes as u64).unwrap();
+        for round in 0..3 {
+            let ordinary = test_ordinary_upload(host, 96 << 10).unwrap();
+            let before = test_upload_pool_counts();
+            let mut offset = 0usize;
+            let mut charge = 0u64;
+            let mut capture_ns = 0u128;
+            for (index, size) in sizes.into_iter().enumerate() {
+                let pattern = (round * 29 + index * 17 + 1) as u8;
+                let data = vec![pattern; size];
+                let start = Instant::now();
+                let snap = Snapshot::capture_pooled(host, &data).expect("within budget");
+                capture_ns += start.elapsed().as_nanos();
+                charge += size.max(GRANULE as usize).next_power_of_two() as u64;
+                assert_eq!(LIVE.load(Ordering::Acquire), charge);
+                unsafe { assert!(snap.record_copy(&list, &back, offset as u64, 0, size)); }
+                offset += size;
+            }
+            assert_eq!(offset, bytes);
+            assert_eq!(LIVE.load(Ordering::Acquire), LIMIT);
+            let full = test_upload_pool_counts();
+            assert!(Snapshot::capture_pooled(host, &[1]).is_none());
+            assert_eq!(test_upload_pool_counts(), full);
+            give_back(ordinary);
+            let prior = super::super::fence_sent();
+            list.close();
+            host.execute(&[&list]);
+            let sent = super::super::fence_sent();
+            assert!(sent > prior && fence_completion_proven(
+                super::super::fence_completed(), sent,
+                unsafe { host.device.GetDeviceRemovedReason() }.is_ok()));
+            unsafe {
+                let mut ptr = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut ptr)).unwrap();
+                assert!(!ptr.is_null());
+                let read = std::slice::from_raw_parts(ptr.cast::<u8>(), bytes);
+                let mut off = 0usize;
+                for (index, size) in sizes.into_iter().enumerate() {
+                    let pattern = (round * 29 + index * 17 + 1) as u8;
+                    assert!(read[off..off + size].iter().all(|&b| b == pattern));
+                    off += size;
+                }
+                back.Unmap(0, None);
+            }
+            let start = Instant::now();
+            list.reset();
+            let retire_ns = start.elapsed().as_nanos();
+            assert_eq!(LIVE.load(Ordering::Acquire), 0);
+            let after = test_upload_pool_counts();
+            assert!(after.1 <= 768 << 20 && after.1 <= after.0);
+            eprintln!("SGM_POOL_BUDGET round={round} active_peak={charge} exact_bytes={bytes} alive_before={} alive_after={} spare_after={} new_allocations={} trim_delta={} capture_ns={capture_ns} retire_ns={retire_ns} exact=1",
+                before.0, after.0, after.1, after.2 - before.2, after.3 - before.3);
+        }
+    }
 }
