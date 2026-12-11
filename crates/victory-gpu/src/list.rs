@@ -3317,7 +3317,7 @@ mod submission_membership_baseline_tests {
 		let mut objects: Vec<This> = Vec::new();
 		for _ in 0..128 {
 			let mut object = null;
-			assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut object), S_OK);
+			assert_eq!(object::hand_out(LIST, boxed(0, null, false), &LIST_IIDS[1], &LIST_IIDS, &mut object), S_OK);
 			assert_eq!(close(object), S_OK);
 			objects.push(object);
 		}
