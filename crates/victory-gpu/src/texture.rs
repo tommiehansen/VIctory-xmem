@@ -4681,55 +4681,59 @@ mod zero_mip_refresh_phase_tests {
                     .detile(&input, 0, 0, &mut reference, pitch, depth_pitch)
                     .expect("baseline byte oracle");
 
-                for block in 0..12usize {
+                // larger paired blocks and repeated operations reduce timer noise.
+                for block in 0..24usize {
                     for family in ["ab", "aa"] {
                         for leg in 0..4usize {
                             let candidate = family == "ab"
                                 && ((leg == 1 || leg == 2) != (block % 2 == 1));
                             let mut tiled = vec![0x5au8; read_len];
                             let mut output = vec![0xa5u8; linear_len];
-                            let mut level = [Level::default()];
                             let mut called = 0usize;
-
+                            let mut valid = true;
+                            const ROUNDS: usize = 16;
                             let started = std::time::Instant::now();
-                            let outcome = refresh_levels_into(
-                                &layout,
-                                0,
-                                0,
-                                &parts,
-                                &mut level,
-                                &[],
-                                0x1000_0000,
-                                0,
-                                (block + 1) as u64,
-                                &mut tiled,
-                                |lo, hi, dst| {
-                                    dst.copy_from_slice(&input[lo..hi]);
-                                    true
-                                },
-                                |src, index, is_zero| {
-                                    assert_eq!(index, 0);
-                                    assert_eq!(is_zero, blank);
-                                    called += 1;
-                                    let result = if candidate && is_zero {
-                                        layout.detile_zero(src, 0, 0, &mut output, pitch, depth_pitch)
-                                    } else {
-                                        layout.detile(src, 0, 0, &mut output, pitch, depth_pitch)
-                                    };
-                                    result.expect("actual refresh detile");
-                                    true
-                                },
-                            );
-                            black_box(&output);
-                            let ns = started.elapsed().as_nanos();
-                            assert!(ns > 0);
-                            assert!(!outcome.raced);
-                            assert_eq!(outcome.bytes, read_len);
-                            assert_eq!(outcome.dirty, 1);
-                            assert_eq!(called, 1, "production callback must run");
+                            for round in 0..ROUNDS {
+                                let mut level = [Level::default()];
+                                let outcome = refresh_levels_into(
+                                    &layout,
+                                    0,
+                                    0,
+                                    &parts,
+                                    &mut level,
+                                    &[],
+                                    0x1000_0000,
+                                    0,
+                                    (block * ROUNDS + round + 1) as u64,
+                                    &mut tiled,
+                                    |lo, hi, dst| {
+                                        dst.copy_from_slice(&input[lo..hi]);
+                                        true
+                                    },
+                                    |src, index, is_zero| {
+                                        assert_eq!(index, 0);
+                                        assert_eq!(is_zero, blank);
+                                        called += 1;
+                                        let result = if candidate && is_zero {
+                                            layout.detile_zero(src, 0, 0, &mut output, pitch, depth_pitch)
+                                        } else {
+                                            layout.detile(src, 0, 0, &mut output, pitch, depth_pitch)
+                                        };
+                                        result.expect("actual refresh detile");
+                                        true
+                                    },
+                                );
+                                valid &= !outcome.raced
+                                    && outcome.bytes == read_len
+                                    && outcome.dirty == 1;
+                                black_box(&output);
+                            }
+                            let ns = (started.elapsed().as_nanos() / ROUNDS as u128).max(1);
+                            assert!(valid, "each production copy must be exact");
+                            assert_eq!(called, ROUNDS, "every round must detile");
                             assert_eq!(output, reference, "full refresh output case={case} blank={blank} block={block} family={family} leg={leg}");
                             println!(
-                                "ZERO_MIP_PHASE_PAIR case={case} blank={blank} block={block} family={family} leg={leg} candidate={candidate} ns={ns} copies=1 detiles={called} exact=1"
+                                "ZERO_MIP_PHASE_PAIR case={case} blank={blank} block={block} family={family} leg={leg} candidate={candidate} ns={ns} copies=16 detiles={called} rounds=16 exact=1"
                             );
                         }
                     }
