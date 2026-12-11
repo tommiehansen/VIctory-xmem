@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = 'd88f6712a524b67fcf83e1940685445ee5f8f7cb'
+$base = '67f728c2446062e6df6440d9f96736b1953b8c08'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-root-table-current'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -12,7 +12,7 @@ git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
 $fixture = '1fa498ac6fad7014cf66fcf6d01e571a70d3d58c'
 if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/draw.rs').Trim() -ne $fixture) { throw 'fixture mismatch' }
-if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/pipeline/host.rs').Trim() -ne '9b148479a5f6f34cc8220aa88702e9321075b139') { throw 'graphics fixture mismatch' }
+if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/pipeline/host.rs').Trim() -ne 'f09ce0b3be08efbd8d97538753a9f5f62bebe2fd') { throw 'graphics fixture mismatch' }
 $env:VICTORY_D3D12_WARP = '1'
 Remove-Item Env:VICTORY_ROOT_TABLE_PHYSICAL -ErrorAction SilentlyContinue
 Push-Location $root
