@@ -108,3 +108,17 @@ pub(super) fn trim() {
     // Resource destruction does not hold the pool lock.
     drop(gone);
 }
+
+#[cfg(test)]
+pub(super) fn count(size: u64) -> usize {
+    POOL.lock().unwrap().bins.get(&size).map_or(0, Vec::len)
+}
+
+#[cfg(test)]
+pub(super) fn clear() {
+    let mut pool = POOL.lock().unwrap();
+    let old = std::mem::take(&mut pool.bins);
+    pool.bytes = 0;
+    drop(pool);
+    drop(old);
+}
