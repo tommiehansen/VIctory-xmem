@@ -5,16 +5,17 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=aaa2d57815561b5c6c7ec3d1166e54b7c47875b6
+pin=2310fa8a30a147ed15eb1fc9e8ac087f339dc9e0
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-snapshot-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = a1f030c365312d84f9b12bc7c7b8c3ab03e8aab9
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = e771bd18e09a8a65295be78c11e20d4a38ab88bf
-(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/host/event_snapshot.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = a91f0e795b4c2a6758ce54a500a11273b523adf8
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = 7bbba5ba9c80543a3d4ceb0fff9e740cfe33b0cf
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/list.rs)" = e09fe3ae13128111123c48dc8df98a69b683b50f
+(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/list.rs crates/victory-gpu/src/host/event_snapshot.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
 python -c 'import json,sys; [print(x.get("message",{}).get("rendered") or "") for l in open(sys.argv[1],encoding="utf-8") if (x:=json.loads(l)).get("reason")=="compiler-message"]' "$out/build.json"
@@ -30,7 +31,7 @@ export VICTORY_D3D12_WARP=1
 "$out/gpu-tests.exe" --exact host::event_snapshot::tests::immutable_snapshots_survive_recording_and_completion --ignored --nocapture --test-threads=1 2>&1 | tee "$out/warp.log"
 grep -F '1 passed; 0 failed' "$out/warp.log"
 sha256sum "$out/gpu-tests.exe" | awk '{print $1}' > "$out/exe.sha256"
-for name in snapshot_completion_rejects_removed_device_sentinel discarded_snapshot_recordings_release_ownership snapshot_retained_until_delayed_queue_and_replay_complete snapshot_retained_until_engine_flight_finishes; do
+for name in snapshot_completion_rejects_removed_device_sentinel discarded_snapshot_recordings_release_ownership snapshot_retained_until_delayed_queue_and_replay_complete snapshot_retained_until_engine_flight_finishes snapshot_retained_until_detached_flight_recycled; do
     grep -Fx "host::event_snapshot::tests::$name: test" "$out/tests.txt"
     flags=()
     if [ "$name" != snapshot_completion_rejects_removed_device_sentinel ]; then flags+=(--ignored); fi

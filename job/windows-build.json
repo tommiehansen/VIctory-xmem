@@ -1,15 +1,16 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "aaa2d57815561b5c6c7ec3d1166e54b7c47875b6",
-  "test_family": "sgm-engine-flight-warp-v1",
+  "candidate": "2310fa8a30a147ed15eb1fc9e8ac087f339dc9e0",
+  "test_family": "sgm-detached-flight-warp-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "a1f030c365312d84f9b12bc7c7b8c3ab03e8aab9",
-    "crates/victory-gpu/src/host/event_snapshot.rs": "e771bd18e09a8a65295be78c11e20d4a38ab88bf"
+    "crates/victory-gpu/src/host.rs": "a91f0e795b4c2a6758ce54a500a11273b523adf8",
+    "crates/victory-gpu/src/list.rs": "e09fe3ae13128111123c48dc8df98a69b683b50f",
+    "crates/victory-gpu/src/host/event_snapshot.rs": "7bbba5ba9c80543a3d4ceb0fff9e740cfe33b0cf"
   },
   "inputs": {
-    "job/windows.ps1": "5b29da58eca8eeb56dd65cb61782279da472f279"
+    "job/windows.ps1": "afbd76490c179a5ba7cfce49edc8901e17d4ca28"
   },
   "diagnostic_only": true,
-  "scope": "Seven isolated exact tests, real gated host queue relay flight including FINISHED and caller-owned reset. No actual detached auto recycle, induced device loss or physical performance qualification."
+  "scope": "Eight isolated exact tests including real gated host flight, automatic detached list recycling and sentinel rejection. No induced device loss or physical performance qualification."
 }
