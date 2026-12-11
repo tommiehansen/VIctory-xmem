@@ -1,0 +1,34 @@
+name: Dev16 upstream HWRT baseline control
+on:
+  push:
+    branches:
+      - ci-windows/dev16-hwrt-baseline-20261211-01
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    name: Windows full GPU diagnostic baseline
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Confirm exact upstream parent
+        shell: pwsh
+        run: |
+          $source = (git rev-parse HEAD^).Trim()
+          if ($source -ne "f202962206f2358774eabf53eaac09efaf7dfd40") { throw "unexpected source parent: $source" }
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.98.1"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: dev16-upstream-hwrt-baseline
+      - name: Run upstream full GPU diagnostics
+        shell: pwsh
+        run: |
+          cargo test --locked -p victory-gpu --lib --features diagnostics -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
