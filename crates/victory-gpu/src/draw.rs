@@ -8328,3 +8328,325 @@ pub(crate) fn b9_coverage_word_for_test(mask: u64, dword: u32) -> u32 {
     state.set_quad_mask(mask);
     state.host_word(false, victory_shader::emit::USER_PIXEL_SAMPLES, 0, dword, None)
 }
+
+
+#[cfg(all(test, windows))]
+impl State {
+    #[allow(clippy::too_many_arguments)]
+    fn scan_pr933(
+        &mut self,
+        list: &HostList,
+        c: &'static crate::records::Canon,
+        group: &TableGroup,
+        table: u64,
+        direct: u32,
+        copied: bool,
+        compute: bool,
+    ) -> u32 {
+        use crate::records::{BUFFER, SLOT, UNCOVERED};
+        let tested = TESTED_DEPTH.get();
+        let key = (
+            table,
+            std::ptr::from_ref(group) as usize,
+            STORES.get(),
+            tested.0,
+        );
+        let mut picked: Few<u32, 16> = Few::default();
+        for index in &group.indexed {
+            let constant = self.user_value(
+                compute,
+                index.constant_slot,
+                RootType::Constants,
+                index.constant_dword,
+            );
+            let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+            if group.entry(k).is_none() {
+                picked.push(k);
+            }
+        }
+        let start_epoch = list.epoch();
+        let is_direct = !copied;
+        let hit = (picked.is_empty() && (group.uavs.is_empty() || is_direct))
+            .then(|| self.scanned.get(&key).copied())
+            .flatten()
+            .filter(|&(epoch, _, _)| epoch == start_epoch);
+        if let Some((_, offset, depth)) = hit
+            && group.uavs.is_empty()
+        {
+            if depth {
+                TESTED_DEPTH.set((tested.0, true));
+            }
+            return offset;
+        }
+        let uav_only = hit.is_some();
+        if !uav_only {
+            self.counts[0] += 1;
+        }
+        let mut uncovered: Few<u32, 8> = Few::default();
+        let mut read_depth = hit.is_some_and(|(_, _, depth)| depth);
+        let mut visit = |k: u32, kind: Option<ResourceType>| {
+            let at = table + u64::from(k) * 32;
+            let words = crate::descriptor::read_head(at);
+            if words[0] != crate::descriptor::VIEW_TAG {
+                return;
+            }
+            if words[3] & BUFFER != 0
+                && crate::um::residency::sampling()
+                && crate::um::residency::fresh(u64::from(words[2]) << 32 | u64::from(words[1]))
+                && let Some((start, len)) = crate::records::place(at)
+            {
+                crate::um::heat(start, len, crate::um::Reader::View);
+            }
+            if words[3] & BUFFER != 0 && words[3] & SLOT == 0 {
+                let uav_view = match kind {
+                    Some(ResourceType::Uav) => crate::descriptor::view_of(words[1], words[2]),
+                    Some(_) => None,
+                    None => crate::descriptor::view_of(words[1], words[2])
+                        .filter(|view| view_kind(view) == Some(ResourceType::Uav)),
+                };
+                if let Some(view) = uav_view {
+                    table_readable(list, ResourceType::Uav, &view, group.slot, k * 8);
+                } else if kind != Some(ResourceType::Uav)
+                    && words[3] & UNCOVERED != 0
+                    && !crate::records::reached(at)
+                {
+                    uncovered.push(k);
+                }
+                return;
+            }
+            let slot = crate::records::resolve(c, &words);
+            if slot == 0 {
+                return;
+            }
+            let mut looked_up = None;
+            let Some(kind) = kind.or_else(|| {
+                looked_up = crate::descriptor::view_of(words[1], words[2]);
+                looked_up.as_ref().and_then(view_kind)
+            }) else {
+                return;
+            };
+            let record = u64::from(words[2]) << 32 | u64::from(words[1]);
+            let fresh = c.host.quick_key(slot) != record;
+            let known = self.ready.get(&record).copied();
+            if let Some((epoch, depth_tested, depth)) = known
+                && epoch == list.epoch()
+                && depth_tested == tested.0
+                && !fresh
+                && kind != ResourceType::Uav
+            {
+                #[cfg(feature = "diagnostics")]
+                if crate::gpuvm::on() {
+                    list.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).read(
+                        std::ptr::from_ref(c.host) as usize,
+                        slot,
+                        self.pipeline,
+                        at,
+                        record,
+                    );
+                }
+                read_depth |= depth;
+                return;
+            }
+            c.touch(slot);
+            self.counts[1] += 1;
+            self.counts[if fresh {
+                2
+            } else if kind == ResourceType::Uav {
+                3
+            } else if known.is_some() {
+                4
+            } else {
+                5
+            }] += 1;
+            let view = if fresh {
+                c.host.mirror(slot, c.handle(slot), true)
+            } else {
+                looked_up.or_else(|| crate::descriptor::view_of(words[1], words[2]))
+            };
+            let Some(view) = view else {
+                return;
+            };
+            #[cfg(feature = "diagnostics")]
+            if crate::gpuvm::on() {
+                list.gpuvm.lock().unwrap_or_else(|e| e.into_inner()).read(
+                    std::ptr::from_ref(c.host) as usize,
+                    slot,
+                    self.pipeline,
+                    at,
+                    record,
+                );
+            }
+            TESTED_DEPTH.set((tested.0, false));
+            table_readable(list, kind, &view, group.slot, k * 8);
+            let depth = TESTED_DEPTH.get().1;
+            read_depth |= depth;
+            if words[3] & BUFFER == 0 {
+                c.host.texture_slot_tabled(slot, true);
+            } else {
+                c.host.slot_tabled(slot);
+            }
+            self.ready.insert(record, (list.epoch(), tested.0, depth));
+        };
+        if uav_only {
+            for &k in &group.uavs {
+                visit(k, Some(ResourceType::Uav));
+            }
+        } else {
+            for &(k, entry) in &group.by_descriptor {
+                visit(k, Some(group.entries[entry].kind));
+            }
+            for &k in &*picked {
+                visit(k, None);
+            }
+        }
+        TESTED_DEPTH.set((tested.0, tested.1 || read_depth));
+        if let Some((_, offset, _)) = hit {
+            return offset;
+        }
+        let n = group.max_dword / 8 + 1;
+        let offset = if !uncovered.is_empty() {
+            self.beside(list, table, n, &uncovered).unwrap_or(direct)
+        } else if compute
+            && is_direct
+            && !group.uavs.is_empty()
+            && group.indexed.is_empty()
+            && !group.by_descriptor.is_empty()
+            && n <= UAV_SNAPSHOT_MOST
+            && snapshot_uav_tables()
+            && self.heap_of(table).is_some_and(|h| {
+                h.index(table)
+                    .is_some_and(|i| u64::from(i) + u64::from(n) <= u64::from(h.count()))
+            })
+        {
+            match self.beside_uav(list, table, n, &group.by_descriptor) {
+                Some(snapped) => {
+                    crate::records::count(crate::records::UAV_SNAP, 1);
+                    crate::records::count(
+                        crate::records::UAV_SNAP_BYTES,
+                        group.by_descriptor.len() as u64 * 32,
+                    );
+                    snapped
+                }
+                None => direct,
+            }
+        } else {
+            direct
+        };
+        if picked.is_empty()
+            && (group.uavs.is_empty()
+                || (is_direct && uncovered.is_empty() && list.epoch() == start_epoch))
+        {
+            self.scanned.insert(key, (list.epoch(), offset, read_depth));
+        }
+        offset
+    }
+
+}
+
+/// paired actual `State::scan` on live guest descriptors and D3D12 host lists
+#[cfg(all(test, windows))]
+mod descriptor933_actual_path_tests {
+	use super::*;
+	use std::hint::black_box;
+	use std::time::Instant;
+
+	#[test]
+	#[ignore = "physical paired descriptor State::scan path"]
+	fn state_scan_real_paired() {
+		let host = crate::host::host().expect("real D3D12 device");
+		let canon = crate::records::canon();
+		const MOST: u32 = 1024;
+		let heap_ptr = crate::descriptor::test_title_view_heap(MOST);
+		let table = crate::descriptor::heap(heap_ptr).start;
+		let resources: Vec<_> = (0..32)
+			.map(|_| crate::resource::test_texture_2d(16, 16, 28, 4))
+			.collect();
+		for k in 0..MOST {
+			let resource = resources[k as usize % resources.len()];
+			let at = table + u64::from(k) * 32;
+			if k % 16 == 15 {
+				crate::descriptor::create_uav(
+					std::ptr::null(), resource, std::ptr::null(), std::ptr::null(), at
+				);
+			} else {
+				crate::descriptor::create_srv(
+					std::ptr::null(), resource, std::ptr::null(), at
+				);
+			}
+			let words = crate::descriptor::read_head(at);
+			assert_eq!(words[0], crate::descriptor::VIEW_TAG);
+			assert!(crate::descriptor::view(at).is_some());
+			assert_ne!(crate::records::resolve(canon, &words), 0);
+		}
+		for count in [16u32, 64, 256, 1024] {
+			for scenario in ["full", "uav", "picked"] {
+				let fixed_count = if scenario == "picked" { count - 1 } else { count };
+				let used: Vec<_> = (0..fixed_count).map(|k| UsedResource {
+					kind: if k % 16 == 15 { ResourceType::Uav } else { ResourceType::Srv },
+					root: RootType::Table,
+					table_offset_dwords: k * 8,
+					lower_bound: k,
+					stride: 1,
+					dwords: 8,
+					user_data: 0,
+					slot: 0,
+				}).collect();
+				let indexed = if scenario == "picked" {
+					vec![RootIndexedView {
+						table_slot: 0,
+						constant_slot: 1,
+						constant_dword: 0,
+						byte_offset: (count - 1) * 32,
+						shift: 0,
+					}]
+				} else { vec![] };
+				let plan = TablePlan::new(&used, &indexed);
+				let group = &plan.groups[0];
+				let copied = scenario != "uav";
+				let list_base = host.new_list().expect("baseline D3D12 list");
+				let list_candidate = host.new_list().expect("candidate D3D12 list");
+				let mut base = State::default();
+				let mut candidate = State::default();
+				for state in [&mut base, &mut candidate] {
+					state.graphics = vec![Root::Table(table), Root::Constants(vec![0])];
+				}
+				for _ in 0..3 {
+					assert_eq!(base.scan(&list_base, canon, group, table, 73, copied, false), 73);
+					assert_eq!(candidate.scan_pr933(&list_candidate, canon, group, table, 73, copied, false), 73);
+				}
+				if scenario == "uav" {
+					assert!(!group.uavs.is_empty());
+					assert!(!base.scanned.is_empty() && !candidate.scanned.is_empty());
+				}
+				const ROUNDS: usize = 8;
+				for block in 0..6usize {
+					for family in ["ab", "aa"] {
+						for leg in 0..4usize {
+							let change = family == "ab"
+								&& ((leg == 1 || leg == 2) != (block % 2 == 1));
+							let start = Instant::now();
+							for _ in 0..ROUNDS {
+								let offset = if change {
+									candidate.scan_pr933(
+										&list_candidate, canon, group, table, 73, copied, false
+									)
+								} else {
+									base.scan(&list_base, canon, group, table, 73, copied, false)
+								};
+								assert_eq!(black_box(offset), 73);
+							}
+							let ns = start.elapsed().as_nanos() / ROUNDS as u128;
+							assert!(ns > 0);
+							println!(
+								"DESCRIPTOR933_PAIR scenario={scenario} count={count} block={block} family={family} leg={leg} candidate={change} ns={ns} exact=1"
+							);
+						}
+					}
+				}
+			}
+		}
+		for resource in resources {
+			crate::resource::release_test_resource(resource);
+		}
+	}
+}
