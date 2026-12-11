@@ -954,6 +954,46 @@ impl Lanes {
     /// lane with the oldest submitted batch), if the staging buffer
     /// has room for it (or nothing else holds any).
     fn start(&mut self) -> Option<Job> {
+        // The class key precedes the lane key, preserving both original minima.
+        let oldest = self.oldest;
+        let (_, class, _, _, id) = self.lanes.iter()
+            .filter_map(|(&id, l)| {
+                let first = l.reads.front()?.0;
+                let (lane_key, tie) = if oldest { (first, 0) } else { (l.clock, first) };
+                Some((self.clock[l.class], l.class, lane_key, tie, id))
+            })
+            .min()?;
+        let lane = self.lanes.get_mut(&id)?;
+        let staging = {
+            let (_, read) = lane.reads.front()?;
+            staging_bytes(&read.request)
+        };
+        if self.staged > 0 && self.staged + staging > self.staging {
+            self.starved = true;
+            self.refused += 1;
+            return None;
+        }
+        let (seq, Read { request, file, note, queued }) = lane.reads.pop_front()?;
+        lane.running.insert(seq);
+        self.staged += staging;
+        let size = u64::from(request.destination_size.max(request.source_size)).max(1);
+        self.now = self.clock[class];
+        self.clock[class] += size * COST[class];
+        self.lane_now[class] = lane.clock;
+        lane.clock += size;
+        Some(Job {
+            lane: id,
+            seq,
+            request,
+            file,
+            note,
+            staging,
+            queued,
+        })
+    }
+
+    #[cfg(test)]
+    fn start_baseline(&mut self) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         // A lane's first read is of its oldest batch, whose reads all lie
@@ -2754,6 +2794,146 @@ mod tests {
             note,
             queued: None,
         }));
+    }
+
+
+    type StartFn = fn(&mut Lanes) -> Option<Job>;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SchedulerTrace {
+        events: Vec<(u8, u64, u64, u64)>,
+        statuses: Vec<HRESULT>,
+        clocks: [u64; 3],
+        lane_now: [u64; 3],
+        ahead: u64,
+        refused: u64,
+        completed: u64,
+    }
+
+    fn scheduler_lifecycle(start: StartFn, count: usize, workers: usize,
+        oldest: bool, seed: u64) -> (u64, SchedulerTrace)
+    {
+        let mut l = lanes(256 << 10);
+        l.oldest = oldest;
+        let total_statuses = count * 2;
+        let array = status_array(total_statuses as u32).cast::<Instance<StatusArray>>();
+        let mut rng = seed ^ 0xD1B5_4A32_D192_ED03;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        // Include mixed priorities, unequal lane clocks, costliest-first batches
+        // and idle lanes after the shorter queues have drained.
+        for id in 0..count {
+            let priority = (next() % 3) as i8 - 1;
+            let mut lane = Lane::new(priority, 128);
+            lane.clock = next() % 8192;
+            l.lanes.insert(id as u64, lane);
+        }
+        let mut total_reads = 0usize;
+        for batch in 0..2 {
+            for id in 0..count {
+                let n = 2 + (next() % 11) as usize;
+                for _ in 0..n {
+                    let v = next();
+                    let options = match v % 4 {
+                        0 => 0,
+                        1 => ZLIB,
+                        2 => 7 << 1,
+                        _ => MEMORY_SOURCE | ZLIB,
+                    };
+                    let size = 4096u32 << ((v >> 8) % 8);
+                    read(&mut l, id as u64, options, size);
+                }
+                status_in(&mut l, id as u64, array, (batch * count + id) as u32);
+                assert_eq!(l.submit(id as u64, false), n);
+                total_reads += n;
+            }
+        }
+        let mut events = Vec::with_capacity(total_reads * 3);
+        let mut pending = Vec::<Job>::with_capacity(workers);
+        let mut finished = 0usize;
+        let started = Instant::now();
+        while finished < total_reads {
+            while pending.len() < workers {
+                if let Some(job) = std::hint::black_box(start)(&mut l) {
+                    events.push((0, job.lane, job.seq, job.staging));
+                    pending.push(job);
+                } else {
+                    events.push((1, l.staged, l.now, l.refused));
+                    break;
+                }
+            }
+            // Deterministic out-of-order completion; no real I/O is timed.
+            let i = (next() % pending.len() as u64) as usize;
+            let job = pending.swap_remove(i);
+            let failure = if job.seq % 11 == 0 { Err(E_INVALIDARG) }
+                else if job.seq % 17 == 0 { Err(INVALID_DATA) }
+                else { Ok(()) };
+            events.push((2, job.lane, job.seq, u64::from(failure.err().unwrap_or(S_OK) as u32)));
+            l.finish(&job, failure);
+            finished += 1;
+        }
+        let elapsed = started.elapsed().as_nanos().max(1) as u64;
+        assert!(pending.is_empty());
+        assert_eq!(l.staged, 0);
+        assert!(l.start().is_none());
+        assert!(l.lanes.values().all(|lane| lane.entries() == 0 && lane.failures.is_empty()));
+        assert_eq!(l.batches.completed, total_statuses as u64);
+        let statuses = (0..total_statuses).map(|i| result(array.cast(), i as u32)).collect::<Vec<_>>();
+        assert!(statuses.iter().all(|&hr| hr != E_PENDING));
+        release(array);
+        (elapsed, SchedulerTrace {
+            events, statuses, clocks: l.clock, lane_now: l.lane_now,
+            ahead: l.batches.ahead, refused: l.refused, completed: l.batches.completed,
+        })
+    }
+
+    #[test]
+    #[ignore = "physical paired scheduler benchmark"]
+    fn scheduler_single_pass_actual_ab_aa() {
+        let base_fn: StartFn = Lanes::start_baseline;
+        let fast_fn: StartFn = Lanes::start;
+        for oldest in [false, true] {
+            for count in [1usize, 2, 4, 16, 32, 64] {
+                for workers in [1usize, 8] {
+                    for seed in 0..2u64 {
+                        let (_, expected) = scheduler_lifecycle(base_fn, count, workers, oldest, seed);
+                        let mut sample = |f: StartFn| {
+                            let mut samples = [0u64; 3];
+                            for elapsed in &mut samples {
+                                let mut total = 0u64;
+                                for _ in 0..4 {
+                                    let (ns, trace) = scheduler_lifecycle(f, count, workers, oldest, seed);
+                                    assert_eq!(trace, expected, "lanes={count} workers={workers} oldest={oldest} seed={seed}");
+                                    total += ns;
+                                }
+                                *elapsed = total;
+                            }
+                            samples.sort_unstable();
+                            samples[1]
+                        };
+                        sample(base_fn);
+                        sample(fast_fn);
+                        for block in 0..13 {
+                            let aa = block >= 10;
+                            let order = if block % 2 == 0 {
+                                [false, true, true, false]
+                            } else {
+                                [true, false, false, true]
+                            };
+                            for (leg, arm) in order.into_iter().enumerate() {
+                                let ns = sample(if arm && !aa { fast_fn } else { base_fn });
+                                println!("DSTORAGE_PAIR mode={} lanes={count} workers={workers} seed={seed} block={block} family={} leg={leg} candidate={arm} ns={ns} exact=1",
+                                    if oldest { "oldest" } else { "fair" }, if aa { "aa" } else { "ab" });
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
