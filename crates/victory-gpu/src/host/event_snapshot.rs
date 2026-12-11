@@ -735,4 +735,73 @@ mod tests {
                 after.0, after.1, after.2 - before.2, after.3 - before.3);
         }
     }
+
+    #[test]
+    #[ignore = "requires isolated native D3D12; actual CardPlan capture and retirement"]
+    fn production_card_plan_delayed_generations_exact() {
+        use windows::core::Interface;
+        use std::time::{Duration, Instant};
+
+        let host = super::super::host().expect("requires D3D12");
+        let n = 64usize << 10;
+        let first: Vec<u8> = (0..n).map(|i| (i ^ (i >> 7)) as u8).collect();
+        let mut second = first.clone();
+        second[4096..8192].fill(0x5a);
+        second[32768..32772].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+        let at = first.as_ptr() as usize;
+        let shadow = crate::shadow::by_address(at as u64, n as u64).unwrap();
+        let back = host.read_back_buffer((2 * n) as u64).unwrap();
+        let lists = [host.new_list().unwrap(), host.new_list().unwrap()];
+        for (i, list) in lists.iter().enumerate() {
+            unsafe { list.list.CopyBufferRegion(&back, (i * n) as u64, &shadow.buffer, 0, n as u64); }
+            list.close();
+        }
+        let native: Vec<ID3D12CommandList> = lists.iter().map(|list| list.list.cast().unwrap()).collect();
+        let gate: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        let done: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+
+        // Hold the real host queue while both generations are captured by
+        // card_before. Mutate the CPU-side staging before either can execute.
+        unsafe { host.queue.Wait(&gate, 1).unwrap(); }
+        shadow.placed_copy(at, &first);
+        shadow.resend(0, n);
+        let one = host.card_before().unwrap_or_else(|| std::process::abort());
+        unsafe { host.queue.ExecuteCommandLists(&[Some(native[0].clone())]); }
+        shadow.placed_copy(at, &second);
+        shadow.resend(4096, 8192);
+        shadow.resend(32768, 32772);
+        let two = host.card_before().unwrap_or_else(|| std::process::abort());
+        unsafe {
+            host.queue.ExecuteCommandLists(&[Some(native[1].clone())]);
+            if host.queue.Signal(&done, 1).is_err() { std::process::abort(); }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        let pending = unsafe { done.GetCompletedValue() } == 0;
+        let owned = one.sends.is_some() && two.sends.is_some();
+        unsafe { if gate.Signal(1).is_err() { std::process::abort(); } }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let completed = unsafe { done.GetCompletedValue() };
+            let device_ok = unsafe { host.device.GetDeviceRemovedReason() }.is_ok();
+            if fence_completion_proven(completed, 1, device_ok) { break; }
+            if !device_ok || completed == u64::MAX || Instant::now() >= deadline {
+                eprintln!("CardPlan completion unproven: completed={completed} device_ok={device_ok}");
+                std::process::abort();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        host.card_done(one);
+        host.card_done(two);
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut ptr)).unwrap();
+            assert!(!ptr.is_null());
+            let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), 2 * n);
+            let exact = bytes[..n] == first[..] && bytes[n..] == second[..];
+            back.Unmap(0, None);
+            assert!(pending && owned && exact, "actual CardPlan must own both exact generations");
+        }
+        for list in &lists { list.reset(); }
+        println!("SGM_CORE_CARDPLAN_EXACT generations=2 bytes={} sparse_ranges=2 owned=1 delayed=1", 2 * n);
+    }
 }
