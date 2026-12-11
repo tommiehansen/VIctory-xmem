@@ -2391,6 +2391,134 @@ mod tests {
         at
     }
 
+
+    /// Static physical-pool placement census, not an adaptive policy.
+    /// Each process measures one placement/size/reuse cell.
+    #[test]
+    #[ignore = "requires physical AMD GPU, patched RADV and VICTORY_PAGES=0"]
+    fn sgm_wc_static_placement_exact() {
+        use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let mode = std::env::var("SGM_WC_PLACEMENT").expect("ram or card");
+        assert!(mode == "ram" || mode == "card");
+        let mib: usize = std::env::var("SGM_WC_MIB").unwrap().parse().unwrap();
+        let reuse: usize = std::env::var("SGM_WC_REUSE").unwrap().parse().unwrap();
+        assert!([4, 16, 64].contains(&mib));
+        assert!([1, 4, 16].contains(&reuse));
+        assert_eq!(std::env::var("VICTORY_PAGES").as_deref(), Ok("0"));
+        let um = get().expect("requires actual unified memory");
+        assert!(!um.paging());
+        let host = crate::host::host().expect("requires D3D12 host");
+        let bytes = mib << 20;
+        let before = um.usage().expect("driver usage");
+        let started = Instant::now();
+        let (id, ram_window) = pool(bytes as u64, false, true).expect("physical pool");
+        assert!(!window_on_card(ram_window, bytes));
+        let window = if mode == "card" {
+            pool_to_card(id).expect("first mapping VRAM promotion")
+        } else {
+            ram_window
+        };
+        let pool_ns = started.elapsed().as_nanos();
+        {
+            let state = um.state();
+            let p = state.pools[id as usize].as_ref().unwrap();
+            assert_eq!(p.bytes, bytes as u64);
+            assert_eq!(p.vram, mode == "card");
+            assert!(!p.paged && !p.demand && p.views == 0);
+        }
+        assert_eq!(window_on_card(window, bytes), mode == "card");
+        let aliases = [title_range(bytes), title_range(bytes)];
+        assert_ne!(aliases[0], aliases[1]);
+        for at in aliases {
+            assert!(alias(id, 0, bytes, at));
+            span(at, bytes);
+        }
+        let mirrors = aliases.map(|at| mirror_at(at as u64, bytes as u64).expect("actual mirror"));
+        let placed = um.usage().expect("driver usage after mapping");
+        println!("SGM_WC_SETUP mode={mode} mib={mib} reuse={reuse} pool_ns={pool_ns} usage_before={:?} usage_placed={:?}", before, placed);
+        // Keep queue, list, fence and readback allocations out of measured samples.
+        let back = host.read_back_buffer((2 * bytes) as u64).expect("readback");
+        let mut expected = vec![0u8; bytes];
+        let mut fence_value = 0u64;
+        unsafe {
+            let device = &host.device;
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            }).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let event = CreateEventW(None, false, false, None).unwrap();
+            for frame in 0..4 {
+                // Source preparation and byte validation are outside timed phases.
+                for (i, dst) in expected.chunks_exact_mut(8).enumerate() {
+                    dst.copy_from_slice(&word((frame + 1) as u64, i / (K64 / 8), i % (K64 / 8)).to_le_bytes());
+                }
+                let t = Instant::now();
+                {
+                    let _hold = hold_window(window, bytes);
+                    window_written(window, bytes);
+                    std::ptr::copy_nonoverlapping(expected.as_ptr(), window as *mut u8, bytes);
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                }
+                let write_ns = t.elapsed().as_nanos();
+                let mut read_ns = 0u128;
+                for _ in 0..reuse {
+                    let t = Instant::now();
+                    allocator.Reset().unwrap();
+                    list.Reset(&allocator, None).unwrap();
+                    for (i, (mirror, offset)) in mirrors.iter().enumerate() {
+                        list.CopyBufferRegion(&back, (i * bytes) as u64, mirror, *offset, bytes as u64);
+                    }
+                    list.Close().unwrap();
+                    queue.ExecuteCommandLists(&[Some(list.cast::<ID3D12CommandList>().unwrap())]);
+                    fence_value += 1;
+                    queue.Signal(&fence, fence_value).unwrap();
+                    fence.SetEventOnCompletion(fence_value, event).unwrap();
+                    assert_eq!(WaitForSingleObject(event, 30_000), WAIT_OBJECT_0);
+                    let completed = fence.GetCompletedValue();
+                    assert!(completed >= fence_value && completed != u64::MAX);
+                    read_ns += t.elapsed().as_nanos();
+                    let mut data = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut data)).unwrap();
+                    assert!(!data.is_null());
+                    let read = std::slice::from_raw_parts(data.cast::<u8>(), 2 * bytes);
+                    for i in 0..2 {
+                        assert!(read[i * bytes..(i + 1) * bytes] == expected[..], "alias {i} frame {frame}");
+                    }
+                    back.Unmap(0, None);
+                }
+                assert_eq!(window_on_card(window, bytes), mode == "card");
+                if frame != 0 {
+                    println!("SGM_WC_SAMPLE mode={mode} mib={mib} reuse={reuse} frame={frame} write_ns={write_ns} read_ns={read_ns} exact_bytes={}", 2 * bytes * reuse);
+                }
+            }
+            CloseHandle(event).unwrap();
+        }
+        drop(back);
+        drop(mirrors);
+        // Close the owner first. Both aliases must retain the pool until unmap.
+        pool_gone(id);
+        for (i, at) in aliases.into_iter().enumerate() {
+            {
+                let state = um.state();
+                let p = state.pools[id as usize].as_ref().expect("live alias retains pool");
+                assert!(p.dead);
+                assert_eq!(p.views, 2 - i);
+            }
+            assert!(unalias(at, bytes));
+            span_gone(at);
+        }
+        assert!(um.state().pools[id as usize].is_none());
+        assert!(!window_on_card(window, bytes));
+        let after = um.usage().expect("driver usage after retirement");
+        println!("SGM_WC_EXACT mode={mode} mib={mib} reuse={reuse} frames=4 fences={fence_value} usage_after={after:?}");
+    }
+
     /// Pages of known bytes move from RAM to the card and back through the
     /// unified memory layer ([`Um::place`], [`Um::settle`]); the bytes are
     /// then the same seen by the CPU (pool window, title addresses) and read
