@@ -1,17 +1,17 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "f05b3fc5364cb5f097cbb9f8a4c051446fb676d5",
-  "test_family": "sgm-core-cardplan-v1",
+  "candidate": "9f03bf6752719e89e7811c608ea7285a122ce00a",
+  "test_family": "sgm-core-cardplan-fallback-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "a91f0e795b4c2a6758ce54a500a11273b523adf8",
+    "crates/victory-gpu/src/host.rs": "ad6634e6471212634e4cafbc0410c8d1b2177461",
     "crates/victory-gpu/src/list.rs": "e09fe3ae13128111123c48dc8df98a69b683b50f",
-    "crates/victory-gpu/src/host/event_snapshot.rs": "daf3d7ebdc3eb696c291b58a326e6fce4e9b0e78",
-    "crates/victory-gpu/src/host/send.rs": "2757ef8e7d815b5583496eb519ceed9eb18b72e7"
+    "crates/victory-gpu/src/host/event_snapshot.rs": "032b90a975d177894445613b2ef1547a3d5c9dea",
+    "crates/victory-gpu/src/host/send.rs": "2efa1ddf5f7edce0763cbd2bc872736f0e40116f"
   },
   "inputs": {
-    "job/windows.ps1": "af8a657d7fa718538a36295890175ca4e5e92717"
+    "job/windows.ps1": "9be586034c0f7230d0322224267d6c750ae69f51"
   },
-  "diagnostic_only": true,
-  "scope": "19 isolated WARP checks including actual CardPlan delayed two-generation test. No production modification or performance qualification."
+  "diagnostic_only": false,
+  "scope": "Production correctness fix: 21 isolated WARP checks, including normal, raw immutable and allocation-failure CardPlan paths. Physical AMD verification pending."
 }

@@ -5,17 +5,17 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=f05b3fc5364cb5f097cbb9f8a4c051446fb676d5
+pin=9f03bf6752719e89e7811c608ea7285a122ce00a
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-snapshot-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = a91f0e795b4c2a6758ce54a500a11273b523adf8
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = daf3d7ebdc3eb696c291b58a326e6fce4e9b0e78
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host.rs)" = ad6634e6471212634e4cafbc0410c8d1b2177461
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/event_snapshot.rs)" = 032b90a975d177894445613b2ef1547a3d5c9dea
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/list.rs)" = e09fe3ae13128111123c48dc8df98a69b683b50f
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = 2757ef8e7d815b5583496eb519ceed9eb18b72e7
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = 2efa1ddf5f7edce0763cbd2bc872736f0e40116f
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/host.rs crates/victory-gpu/src/list.rs crates/victory-gpu/src/host/event_snapshot.rs crates/victory-gpu/src/host/send.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
@@ -76,6 +76,14 @@ grep -Fx 'host::event_snapshot::tests::production_card_plan_delayed_generations_
 grep -F '1 passed; 0 failed' "$out/cardplan.log"
 tr -d '\r' < "$out/cardplan.log" | grep -Fx 'test host::event_snapshot::tests::production_card_plan_delayed_generations_exact ... SGM_CORE_CARDPLAN_EXACT generations=2 bytes=131072 sparse_ranges=2 owned=1 delayed=1'
 
+for mode in raw_fallback allocation_failure; do
+    name="host::event_snapshot::tests::production_card_plan_${mode}_exact"
+    grep -Fx "$name: test" "$out/tests.txt"
+    "$out/gpu-tests.exe" --exact "$name" --ignored --nocapture --test-threads=1 2>&1 | tee "$out/cardplan-$mode.log"
+    grep -F '1 passed; 0 failed' "$out/cardplan-$mode.log"
+    if [[ "$mode" == raw_fallback ]]; then marker='SGM_CORE_CARDPLAN_FALLBACK_EXACT generations=2 bytes=131072 raw=true allocation_failure=false owned=true waited=true'; else marker='SGM_CORE_CARDPLAN_FALLBACK_EXACT generations=2 bytes=131072 raw=false allocation_failure=true owned=false waited=true'; fi
+    tr -d '\r' < "$out/cardplan-$mode.log" | grep -Fx "test $name ... $marker"
+done
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script
 if ($LASTEXITCODE -ne 0) { throw "Windows export failed: $LASTEXITCODE" }
