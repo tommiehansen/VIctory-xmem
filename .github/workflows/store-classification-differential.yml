@@ -1,0 +1,52 @@
+name: Single decode store classification differential
+on:
+  push:
+    branches: [dev2/single-decode-store-candidate-v1]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  exact:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check shared Windows dependency cache
+        id: compiler_cache
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/windows-compiler-cache.py plan
+      - name: Restore compiled dependencies
+        if: steps.compiler_cache.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ steps.compiler_cache.outputs.name }}
+          path: ${{ steps.compiler_cache.outputs.restore_path }}
+          run-id: ${{ steps.compiler_cache.outputs.run_id }}
+          github-token: ${{ github.token }}
+      - name: Start verified compiler object cache
+        if: steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python scripts/windows-compiler-cache.py start
+      - name: Actual legacy classifier controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --lib single_decode_store_differential -- --nocapture --test-threads=1 2>&1 | tee store-census.txt
+          grep -F 'STORE_DIFFERENTIAL_COMPLETE cases=1027' store-census.txt
+      - name: Record compiler cache hits
+        if: always() && steps.compiler_cache.outputs.enabled == 'true'
+        continue-on-error: true
+        run: python scripts/windows-compiler-cache.py finish
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: store-census
+          path: |
+            store-census.txt
+            windows-output/compiler-cache-report.json
