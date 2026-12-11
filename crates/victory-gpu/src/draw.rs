@@ -778,6 +778,48 @@ impl Sent {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Default)]
+struct GeometryBind {
+    address: u64,
+    gpu: u64,
+    requested: u32,
+    bound: u32,
+    backing: &'static str,
+}
+
+#[cfg(feature = "diagnostics")]
+impl GeometryBind {
+    fn requested(address: u64, requested: u32) -> Self {
+        Self { address, requested, backing: "unbound", ..Self::default() }
+    }
+
+    fn selected(&mut self, gpu: u64, bound: u32, backing: &'static str) {
+        self.gpu = gpu;
+        self.bound = bound;
+        self.backing = backing;
+    }
+
+    fn report(self, draw: u64, slot: u32) {
+        // For aliases only, this is a title-page snapshot, not GPU traffic.
+        let title_card_bytes = if matches!(self.backing, "mirror" | "placed") {
+            crate::um::card_bytes(self.address as usize, self.bound as usize) as u64
+        } else {
+            0
+        };
+        tracing::info!(
+            draw, slot,
+            address = format_args!("{:#x}", self.address),
+            gpu = format_args!("{:#x}", self.gpu),
+            requested = self.requested,
+            bound = self.bound,
+            backing = self.backing,
+            title_card_bytes,
+            "geometry bind provenance"
+        );
+    }
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -896,6 +938,12 @@ pub(crate) struct State {
     rebinds: [u64; 2],
     vertex_set: Option<(u32, u32)>,
     index_set: Option<u32>,
+    #[cfg(feature = "diagnostics")]
+    geometry_vertex: [GeometryBind; 32],
+    #[cfg(feature = "diagnostics")]
+    geometry_index: GeometryBind,
+    #[cfg(feature = "diagnostics")]
+    geometry_slots: u32,
 }
 
 impl Drop for State {
@@ -2397,7 +2445,11 @@ impl State {
         }
         let l = &list.list;
         // Vertex buffers the input layout reads.
+        #[cfg(feature = "diagnostics")]
+        { self.geometry_slots = p.slots; }
         if !(self.vertex_set == Some((self.vertex_stamp, p.slots))) {
+            #[cfg(feature = "diagnostics")]
+            { self.geometry_vertex = [GeometryBind::default(); 32]; }
             let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
             let mut count = 0;
             let mut direct = true;
@@ -2406,6 +2458,8 @@ impl State {
                     continue;
                 }
                 count = slot + 1;
+                #[cfg(feature = "diagnostics")]
+                { self.geometry_vertex[slot] = GeometryBind::requested(v.address, v.size); }
                 if v.address == 0 || v.size == 0 {
                     continue;
                 }
@@ -2417,6 +2471,8 @@ impl State {
                         SizeInBytes: v.size,
                         StrideInBytes: v.stride,
                     };
+                    #[cfg(feature = "diagnostics")]
+                    self.geometry_vertex[slot].selected(gpu, v.size, "mirror");
                     continue;
                 }
                 direct = false;
@@ -2431,6 +2487,8 @@ impl State {
                         .min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                     StrideInBytes: v.stride,
                 };
+                #[cfg(feature = "diagnostics")]
+                self.geometry_vertex[slot].selected(view.BufferLocation, view.SizeInBytes, shadow.geometry_backing());
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -2442,29 +2500,38 @@ impl State {
         }
         if indexed && !(self.index_set == Some(self.index_stamp)) {
             let v = self.index;
+            #[cfg(feature = "diagnostics")]
+            { self.geometry_index = GeometryBind::requested(v.address, v.size); }
             let direct = if !crate::um::cpu_ask(v.address, u64::from(v.size), "index buffer") {
                 crate::um::gpu_at(v.address, u64::from(v.size))
             } else {
                 None
             };
             let view = match direct {
-                Some(gpu) => D3D12_INDEX_BUFFER_VIEW {
-                    BufferLocation: gpu,
-                    SizeInBytes: v.size,
-                    Format: DXGI_FORMAT(v.format as i32),
+                Some(gpu) => {
+                    #[cfg(feature = "diagnostics")]
+                    self.geometry_index.selected(gpu, v.size, "mirror");
+                    D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: gpu,
+                        SizeInBytes: v.size,
+                        Format: DXGI_FORMAT(v.format as i32),
+                    }
                 },
                 None => {
                     let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
                         return false;
                     };
                     shadow.refresh(list, v.address, u64::from(v.size));
-                    D3D12_INDEX_BUFFER_VIEW {
+                    let view = D3D12_INDEX_BUFFER_VIEW {
                         BufferLocation: shadow.gpu(v.address),
                         SizeInBytes: v
                             .size
                             .min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
                         Format: DXGI_FORMAT(v.format as i32),
-                    }
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    self.geometry_index.selected(view.BufferLocation, view.SizeInBytes, shadow.geometry_backing());
+                    view
                 }
             };
             // SAFETY: an open list; the view names a live host buffer.
@@ -6546,6 +6613,27 @@ impl State {
         out
     }
 
+    #[cfg(feature = "diagnostics")]
+    fn report_geometry(&self, indexed: bool) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_GEOMETRY_BIND_DIAGNOSTIC").is_some_and(|v| v == "1")) {
+            return;
+        }
+        static DRAWS: AtomicU64 = AtomicU64::new(0);
+        let draw = DRAWS.fetch_add(1, Ordering::Relaxed);
+        if draw >= 4096 {
+            return;
+        }
+        for (slot, &binding) in self.geometry_vertex.iter().enumerate() {
+            if self.geometry_slots & (1 << slot) != 0 {
+                binding.report(draw, slot as u32);
+            }
+        }
+        if indexed {
+            self.geometry_index.report(draw, 32);
+        }
+    }
+
     pub(crate) fn draw(
         &mut self,
         list: &HostList,
@@ -6588,6 +6676,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                 self.tiled(list, p, false, false, None);
+            }
+            #[cfg(feature = "diagnostics")]
+            if !rects {
+                self.report_geometry(false);
             }
             unsafe {
                 list.list
@@ -6702,6 +6794,8 @@ impl State {
             if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                 self.tiled(list, p, false, true, None);
             }
+            #[cfg(feature = "diagnostics")]
+            self.report_geometry(true);
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)

@@ -1106,6 +1106,17 @@ impl Shadow {
         self.place.is_some()
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn geometry_backing(&self) -> &'static str {
+        if self.place.is_some() {
+            "placed"
+        } else if let Some(card) = &self.card {
+            if card.on_card { "two-sided-device-local" } else { "two-sided-host-visible" }
+        } else {
+            "single-sided-shadow"
+        }
+    }
+
     /// Whether this is an unsized loose 4 MiB window outside any title buffer.
     pub(crate) fn is_window(&self) -> bool {
         self.window
