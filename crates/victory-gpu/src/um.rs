@@ -2572,8 +2572,32 @@ float lit(V v) : SV_Target { return v.value; }
         let rtv = host.rtv(Some(&target), None);
         let list = host.new_list().unwrap();
         crate::pipeline::with_host_pipeline_for_test(pipe, |pipeline| {
+            // Warm shared renderer/pipeline initialization without touching the
+            // measured index pool. Cold means cold placement, not cold process.
+            if repeats > 1 {
+                let setup = Instant::now();
+                let mut state = crate::draw::State::default();
+                state.set_pipeline(pipeline);
+                state.set_topology(&list, 4);
+                state.set_viewports(&list, &[D3D12_VIEWPORT {
+                    Width: 4.0, Height: 4.0, MaxDepth: 1.0, ..Default::default()
+                }]);
+                state.set_scissors(&list, &[RECT { left: 0, top: 0, right: 4, bottom: 4 }]);
+                unsafe {
+                    list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                    list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                }
+                state.draw(&list, 3, 1, 0, 0);
+                list.close();
+                host.execute(&[&list]);
+                list.reset();
+                assert!((0..bytes).step_by(K64).all(|off| !window_on_card(window + off, K64)),
+                    "renderer warmup must not promote measured index pages");
+                println!("SGM_INDEX_RASTER_PREWARM setup_ns={} index_cold=1", setup.elapsed().as_nanos());
+            }
             let mut retained = None;
             for round in 0..repeats {
+            if round != 0 { assert_residency(indirect); }
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
             state.set_topology(&list, 4);
@@ -2637,14 +2661,21 @@ float lit(V v) : SV_Target { return v.value; }
             let record_ns = begin.elapsed().as_nanos();
             // The direct-only path stays bounded. Unknown indirect counts
             // must instead promote the complete cached index view.
-            let ready = Instant::now();
-            assert_residency(indirect);
-            let ready_ns = ready.elapsed().as_nanos();
-            if retained.is_none() { retained = Some(hold_window(window, bytes)); }
+            let ready_ns = if round == 0 {
+                let ready = Instant::now();
+                assert_residency(indirect);
+                let elapsed = ready.elapsed().as_nanos();
+                retained = Some(hold_window(window, bytes));
+                elapsed
+            } else {
+                // Already retained; checking every page is fixture overhead.
+                0
+            };
             let execute = Instant::now();
             host.execute(&[&list]);
             let execute_ns = execute.elapsed().as_nanos();
             let total_ns = begin.elapsed().as_nanos();
+            if round != 0 { assert_residency(indirect); }
             unsafe {
                 let mut ptr = std::ptr::null_mut();
                 back.Map(0, None, Some(&mut ptr)).unwrap();
