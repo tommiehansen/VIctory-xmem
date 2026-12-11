@@ -5,7 +5,7 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-index-raster-target}")"
-pin=9e8f979399d0afbc49b00120b3546f31f17275a4
+pin=20ec1dd5824a653572d76e67a3f4a3dc360061a7
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-index-raster-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
@@ -15,7 +15,7 @@ test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/draw.rs)" = 44a89e517feb89ee9bc5843b843853c84ffbca9b
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/pipeline.rs)" = 12f1a2534fae7ef063a6385e7a6725689f588e5c
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/pipeline/make.rs)" = 82a6d3c993ff960213be1146852aeef612891216
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/um.rs)" = 4622de84602258a35b785a2026d6c7c30321f28d
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/um.rs)" = fd1ef5bd481813d2ee41efc99c444ba4396baed5
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/um/lazy.rs)" = 4a78c8580c852d16f553d1c574c3f070af937987
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/draw.rs crates/victory-gpu/src/pipeline.rs crates/victory-gpu/src/pipeline/make.rs crates/victory-gpu/src/um.rs crates/victory-gpu/src/um/lazy.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 status=0
