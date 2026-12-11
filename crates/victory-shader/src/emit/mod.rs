@@ -2745,7 +2745,10 @@ mod tests {
                     emit(&c, &native, &p, &st, &io, &res));
                 let shader = r.expect("native pixel lowering");
                 assert_eq!(calls, if enabled && literal.is_some() { 0 } else { 1 }, "{name}");
-                validate(&shader);
+                if let Some(path) = super::validator::Validator::default_path() {
+                    let mut v = super::validator::Validator::load(Some(&path)).unwrap();
+                    v.validate(&mut shader.dxil.clone()).unwrap();
+                }
                 shader
             });
             if literal.is_some() {
