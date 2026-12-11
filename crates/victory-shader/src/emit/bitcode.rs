@@ -1589,6 +1589,8 @@ impl Module {
                             u64::from(r.to_bits())
                         } else if name.starts_with("dx.op.loadInput.")
                             || name.starts_with("dx.op.attributeAtVertex.")
+                            || name == "dx.op.waveReadLaneFirst.i32"
+                            || name == "dx.op.isHelperLane.i1"
                         {
                             let given = (1..args.len()).map(arg).collect::<Result<Vec<_>, _>>()?;
                             EVAL_INPUTS

@@ -36,6 +36,20 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(test)]
+thread_local! {
+    static FIRST_LANE_LITERAL_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static FIRST_LANE_HELPER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn literal_first_lane_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = FIRST_LANE_LITERAL_TEST.with(std::cell::Cell::get) {
+        return on;
+    }
+    super::shader_opt() & super::bitcode::opt::FIRST != 0
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -8258,6 +8272,10 @@ impl<'a> Lower<'a> {
         if !self.s.pixel {
             return (first, any);
         }
+        #[cfg(test)]
+        if FIRST_LANE_LITERAL_TEST.with(std::cell::Cell::get).is_some() {
+            FIRST_LANE_HELPER_CALLS.with(|n| n.set(n.get() + 1));
+        }
         let helper = self.helper_lane();
         let c = self.cur;
         let yes = self.s.m.bool(true);
@@ -14419,7 +14437,7 @@ impl<'a> Lower<'a> {
         if self.s.pixel
             && !self.x.native.wave64
             && name == "v_readfirstlane_b32"
-            && super::shader_opt() & super::bitcode::opt::FIRST != 0
+            && literal_first_lane_on()
             && guard.is_none()
             && self.x.p.blocks.len() == 1
             && self.x.st.guards[b][..=i].iter().all(Option::is_none)
@@ -21805,6 +21823,89 @@ mod tests {
         });
         super::super::bitcode::EVAL_INPUTS.with(|i| *i.borrow_mut() = None);
         l
+    }
+
+    // Test only: isolate the new transform, keeping all other passes identical.
+    #[test]
+    fn pixel_first_lane_literal_ab() {
+        let cases = [
+            ("literal", vec![0x7E02_0287u32], Some(7u32)),
+            ("position", vec![0x7E02_0302], None),
+            ("overwritten", vec![0x7E02_0287, 0x7E02_0302], None),
+            ("constant_after_position", vec![0x7E02_0302, 0x7E02_0287], Some(7)),
+            ("normal_literal", vec![0x7E02_02FF, 0x3F800000], Some(0x3F800000)),
+            ("signed_zero_literal", vec![0x7E02_02FF, 0x80000000], Some(0x80000000)),
+            ("negative_inline", vec![0x7E02_02C1], None),
+        ];
+        for (name, mut words, literal) in cases {
+            words.extend_from_slice(&[
+                0x7E0E_0501, // v_readfirstlane_b32 s7, v1
+                0x7E06_0207, // v_mov_b32 v3, s7
+                0xF800_180F, 0x0303_0303,
+                S_ENDPGM,
+            ]);
+            for helper in [false, true] {
+                let first = literal.unwrap_or(if name == "negative_inline" { u32::MAX } else { 0x00020001 });
+                let expected = literal.unwrap_or(if name == "negative_inline" { u32::MAX } else if helper { 0x00070005 } else { first });
+                let arms = [false, true].map(|enabled| {
+                    super::FIRST_LANE_LITERAL_TEST.with(|v| v.set(Some(enabled)));
+                    super::FIRST_LANE_HELPER_CALLS.with(|n| n.set(0));
+                    let sig = vec![ps_element("SV_Position", 3, 9, 4, 0, 4)];
+                    let result = lower_pixel(&words, 0x8002, vec![], sig, None, move |op, a| match (op, a) {
+                        ("dx.op.loadInput.f32", [0, 0, 0, _]) => Some(u64::from(5.5f32.to_bits())),
+                        ("dx.op.loadInput.f32", [0, 0, 1, _]) => Some(u64::from(7.5f32.to_bits())),
+                        ("dx.op.waveReadLaneFirst.i32", [_]) => Some(u64::from(first)),
+                        ("dx.op.isHelperLane.i1", []) => Some(u64::from(helper)),
+                        _ => None,
+                    });
+                    let calls = super::FIRST_LANE_HELPER_CALLS.with(|n| n.get());
+                    super::FIRST_LANE_LITERAL_TEST.with(|v| v.set(None));
+                    let l = result.expect("decoded pixel first-lane fixture");
+                    let stored: Vec<u32> = l.stores.expect("explicit lane model").iter().map(|s| s.2).collect();
+                    assert_eq!(stored, vec![expected; 4], "{name} helper={helper} enabled={enabled}");
+                    (l.dxil, l.wave_ops, calls)
+                });
+                assert_eq!((arms[0].1, arms[0].2), (true, 1), "{name}");
+                if literal.is_some() {
+                    assert_eq!((arms[1].1, arms[1].2), (false, 0), "{name}");
+                    assert_ne!(arms[0].0, arms[1].0, "{name}");
+                } else {
+                    assert_eq!(arms[0], arms[1], "{name}: fallback DXIL must be byte-identical");
+                }
+                println!("FIRSTLANE_LITERAL_AB case={name} helper={helper} expected={expected:08x} old_calls={} new_calls={}", arms[0].2, arms[1].2);
+            }
+        }
+        println!("FIRSTLANE_LITERAL_AB_PASS cases=7 lane_models=14");
+    }
+
+    // The test compares actual lowering results, not just eligibility predicates.
+    #[test]
+    fn pixel_first_lane_literal_masked_fallback() {
+        let cases = [
+            ("guarded_read", vec![0x7E02_0287u32, 0x7D8A_0480, 0xBE863C6A,
+                0x7E0E_0501, 0xBEFE0306]),
+            ("guarded_producer", vec![0x7D8A_0480, 0xBE863C6A,
+                0x7E02_0287, 0x7E0E_0501, 0xBEFE0306]),
+            ("branch_rejoin", vec![0x7D8A_0480, 0xBE863C6A, 0xBF880001,
+                0x7E02_0287, 0xBEFE0306, 0x7E02_0287, 0x7E0E_0501]),
+        ];
+        for (name, mut words) in cases {
+            words.extend([0x7E06_0207, 0xF800_180F, 0x0303_0303, S_ENDPGM]);
+            let arms = [false, true].map(|enabled| {
+                super::FIRST_LANE_LITERAL_TEST.with(|v| v.set(Some(enabled)));
+                super::FIRST_LANE_HELPER_CALLS.with(|n| n.set(0));
+                let sig = vec![ps_element("SV_Position", 3, 9, 4, 0, 4)];
+                let r = lower_pixel(&words, 0x8002, vec![], sig, None, |_, _| None);
+                let calls = super::FIRST_LANE_HELPER_CALLS.with(|n| n.get());
+                super::FIRST_LANE_LITERAL_TEST.with(|v| v.set(None));
+                r.map(|l| (l.dxil, l.wave_ops, calls)).map_err(|e| format!("{e:?}"))
+            });
+            assert_eq!(arms[0], arms[1], "{name}: fallback must be unchanged");
+            let (dxil, wave, calls) = arms[0].as_ref().expect("masked control must lower");
+            assert!(!dxil.is_empty() && *wave && *calls > 0, "{name}: original path must activate");
+            println!("FIRSTLANE_LITERAL_MASKED case={name} calls={calls}");
+        }
+        println!("FIRSTLANE_LITERAL_MASKED_PASS cases=3");
     }
 
     /// A pixel input signature element (`kind` 3 `SV_Position`, 13 `SV_IsFrontFace`, 0 an
