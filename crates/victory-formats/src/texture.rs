@@ -842,7 +842,7 @@ impl Layout {
             }
             runs
         };
-        let copy = |runs: &[ColumnRun]| {
+        let mut copy = |runs: &[ColumnRun]| {
         // A mip can end partway through the last run. Check the other runs
         // once so each row can copy them as fixed-size chunks.
         let (body, last) = runs.split_at(runs.len().saturating_sub(1));
