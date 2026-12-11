@@ -35,7 +35,12 @@ try {
   $tests = @('guard_coverage_word_oracle','guard_coverage_mixed_smoke','a_write_through_another_view_is_reported_at_the_guarded_one','a_view_mapped_beside_a_guarded_one_makes_it_check_again','no_write_through_another_view_is_lost_between_askers','no_write_is_lost_beside_a_submission')
   foreach ($name in $tests) {
     $log = Join-Path $payload ($name + '.log')
-    & (Join-Path $payload 'victory-gpu.exe') --exact "watch::tests::$name" --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
+    $module = switch ($name) {
+      'no_write_through_another_view_is_lost_between_askers' { 'many_askers_tests' }
+      'no_write_is_lost_beside_a_submission' { 'port7_tests' }
+      default { 'tests' }
+    }
+    & (Join-Path $payload 'victory-gpu.exe') --exact "watch::${module}::$name" --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
     if ($LASTEXITCODE -ne 0) { throw "test failed: $name" }
     $result = Get-Content $log -Raw
     if ($result -notmatch 'test result: ok\. 1 passed; 0 failed') { throw "test absent: $name" }
