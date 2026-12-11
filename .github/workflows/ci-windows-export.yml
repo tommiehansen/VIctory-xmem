@@ -1,0 +1,33 @@
+name: Windows validation export
+on:
+  push:
+    branches: ['ci-windows/**']
+    paths: ['job/**']
+permissions:
+  contents: read
+jobs:
+  windows_export:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Execute Windows export
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:CI_ARTIFACT_DIR = Join-Path $PWD 'windows-output/payload'
+          New-Item -ItemType Directory -Force $env:CI_ARTIFACT_DIR | Out-Null
+          & ./job/windows.ps1
+          if (-not $?) { throw 'Windows exporter failed' }
+      - name: Create transfer manifest
+        run: python scripts/windows-export-manifest.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-input
+          path: windows-output/
+          if-no-files-found: error
+          retention-days: 7
+          include-hidden-files: true
