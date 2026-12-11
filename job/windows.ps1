@@ -74,7 +74,7 @@ test "$(grep -c 'SGM_POOL_CONCURRENT .*workers=8 active_peak=67108864 .*exact=1'
 grep -Fx 'host::event_snapshot::tests::production_card_plan_delayed_generations_exact: test' "$out/tests.txt"
 "$out/gpu-tests.exe" --exact host::event_snapshot::tests::production_card_plan_delayed_generations_exact --ignored --nocapture --test-threads=1 2>&1 | tee "$out/cardplan.log"
 grep -F '1 passed; 0 failed' "$out/cardplan.log"
-grep -Fx 'SGM_CORE_CARDPLAN_EXACT generations=2 bytes=131072 sparse_ranges=2 owned=1 delayed=1' "$out/cardplan.log"
+tr -d '\r' < "$out/cardplan.log" | grep -Fx 'test host::event_snapshot::tests::production_card_plan_delayed_generations_exact ... SGM_CORE_CARDPLAN_EXACT generations=2 bytes=131072 sparse_ranges=2 owned=1 delayed=1'
 
 '@
 & 'C:/Program Files/Git/bin/bash.exe' -lc $script

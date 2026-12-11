@@ -10,7 +10,7 @@
     "crates/victory-gpu/src/host/send.rs": "2757ef8e7d815b5583496eb519ceed9eb18b72e7"
   },
   "inputs": {
-    "job/windows.ps1": "25fd06120acb94cd685b7eaf85bdf82da3131cfe"
+    "job/windows.ps1": "af8a657d7fa718538a36295890175ca4e5e92717"
   },
   "diagnostic_only": true,
   "scope": "19 isolated WARP checks including actual CardPlan delayed two-generation test. No production modification or performance qualification."
