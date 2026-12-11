@@ -1,4 +1,4 @@
-name: HWRT Windows failure isolation
+name: Windows native failure diagnostics
 on:
   push:
     branches: [diagnostics/hwrt-windows-20261211]
@@ -7,12 +7,15 @@ permissions:
 jobs:
   diagnose:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: '1'
+      VICTORY_D3D12_DEBUG: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: 7fd899ddefa139558002b337ea0261e5bc37ebc9
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -22,10 +25,8 @@ jobs:
         run: |
           $cap = Get-WindowsCapability -Online -Name 'Tools.Graphics.DirectX~~~~0.0.1.0'
           if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name $cap.Name }
-      - name: Quant24 isolated with uncaptured output
-        run: cargo test --locked -p victory-gpu --lib hwrt::tests::decode_quant24_gpu_matches_cpu_bit_for_bit -- --exact --nocapture --test-threads=1
-      - name: BLAS clone isolated with debug layer
+      - name: Full GPU unit suite with uncaptured diagnostics
+        run: cargo test --locked -p victory-gpu --features diagnostics --lib -- --nocapture --test-threads=1
+      - name: Indirect batch isolated
         if: always()
-        env:
-          VICTORY_D3D12_DEBUG: '1'
-        run: cargo test --locked -p victory-gpu --features diagnostics --lib hwrt::tests::same_list_blas_build_and_copy_clones_valid_bvh_header -- --exact --nocapture --test-threads=1
+        run: cargo test --locked -p victory-gpu --features diagnostics --lib indirect::tests::host_list_batches -- --exact --nocapture --test-threads=1
