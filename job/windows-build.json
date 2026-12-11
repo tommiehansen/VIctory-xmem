@@ -1,16 +1,16 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "2310fa8a30a147ed15eb1fc9e8ac087f339dc9e0",
-  "test_family": "sgm-detached-flight-warp-v1",
+  "candidate": "e9f1f5a7afa1a217288f819443ec38b6a1adb375",
+  "test_family": "sgm-detached-flight-warp-v2",
   "fixture_blobs": {
     "crates/victory-gpu/src/host.rs": "a91f0e795b4c2a6758ce54a500a11273b523adf8",
     "crates/victory-gpu/src/list.rs": "e09fe3ae13128111123c48dc8df98a69b683b50f",
-    "crates/victory-gpu/src/host/event_snapshot.rs": "7bbba5ba9c80543a3d4ceb0fff9e740cfe33b0cf"
+    "crates/victory-gpu/src/host/event_snapshot.rs": "2e249b6e78e0143586c469b28dd7837ba094e30e"
   },
   "inputs": {
-    "job/windows.ps1": "afbd76490c179a5ba7cfce49edc8901e17d4ca28"
+    "job/windows.ps1": "dc0a100db2343d459fc31dfd628c780d8256bfdb"
   },
   "diagnostic_only": true,
-  "scope": "Eight isolated exact tests including real gated host flight, automatic detached list recycling and sentinel rejection. No induced device loss or physical performance qualification."
+  "scope": "Eight exact isolated tests, bounded wait requires both Weak release and full charge destruction. Prior failure after Arc strong count zero; no production logic changed since 2310fa8."
 }
