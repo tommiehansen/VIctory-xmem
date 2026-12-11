@@ -48,6 +48,8 @@ mod framegen;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod gpuvm;
 #[cfg(windows)]
+mod gpudetile;
+#[cfg(windows)]
 mod host;
 /// Hardware ray tracing (`VICTORY_HW_RT=1`): host DXR 1.1 structures for the
 /// title's, from its `XboxBvhBuilder` calls (`victory-hle`'s `xboxbvh` tap).

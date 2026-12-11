@@ -52,6 +52,8 @@ pub(crate) struct Staging {
     from_recheck: std::sync::atomic::AtomicBool,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
+    // only direct-created staging can hold a GPU source; SDMA always uses CPU bytes.
+    gpu_detile: Option<Box<Mutex<Option<Arc<crate::gpudetile::Prepared>>>>>,
     layout: victory_formats::texture::Layout,
     /// Mips per array slice, of the title's texture.
     mips: u32,
@@ -1448,6 +1450,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging,
         copy,
         _placed: crate::resource::Placed::for_upload(resource),
+        gpu_detile: None,
         spared: 0,
         valid: 0,
     });
@@ -1672,6 +1675,7 @@ pub(crate) struct PreludeUpload {
     pub(crate) staging: Arc<Staging>,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     _placed: Option<crate::resource::Placed>,
+    gpu_detile: Option<Arc<crate::gpudetile::Prepared>>,
     /// The staging buffer's parts this upload leaves out, a bit each: what
     /// lists submitted before its own copied into
     /// ([`PreludeUpload::finish_refresh`], which sets it).
@@ -1720,7 +1724,18 @@ impl PreludeUpload {
         if !self.staging.staged.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+        let claimed = if let Some(slot) = &self.staging.gpu_detile {
+            // capture dirty state and the immutable source under the same refresh lock.
+            let _last = self.staging.last.lock().unwrap_or_else(|e| e.into_inner());
+            let claimed = claim_upload(&self.staging.uploaded, &self.staging.dirty);
+            if claimed.is_some() {
+                self.gpu_detile = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            }
+            claimed
+        } else {
+            claim_upload(&self.staging.uploaded, &self.staging.dirty)
+        };
+        let Some(first_upload) = claimed else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
@@ -1783,6 +1798,11 @@ impl PreludeUpload {
         self.staging.part(i).0 >= self.valid && part_sent(i, levels, self.spared)
     }
 
+    /// Retained by the pooled prelude until its actual fence completes.
+    pub(crate) fn detile_lease(&self, levels: u32) -> Option<Arc<crate::gpudetile::Prepared>> {
+        self.gpu_detile.as_ref().filter(|_| self.sent(0, levels)).cloned()
+    }
+
     /// Records `CopyTextureRegion` onto `cmd_list`
     /// (the prelude command list). `self.copy.texture` must already be in
     /// `D3D12_RESOURCE_STATE_COPY_DEST`.
@@ -1812,7 +1832,12 @@ impl PreludeUpload {
                 .sum();
             ledger::recorded(ledger::STAGED, bytes, copies);
         }
-        let (buffer, base) = (&self.staging.buffer, self.staging.base);
+        let gpu = self.gpu_detile.as_ref().filter(|_| self.sent(0, levels));
+        let (buffer, base) = if let Some(gpu) = gpu {
+            (gpu.record(cmd_list), 0)
+        } else {
+            (&self.staging.buffer, self.staging.base)
+        };
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
             if !self.sent(i, levels) {
                 continue;
@@ -1838,6 +1863,9 @@ impl PreludeUpload {
             };
             // SAFETY: an open prelude list; both locations name live resources.
             unsafe { cmd_list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        }
+        if let Some(gpu) = gpu {
+            gpu.finish(cmd_list);
         }
     }
 }
@@ -2650,6 +2678,15 @@ impl Staging {
         rows: u32,
     ) -> bool {
         let _cost = cost(3);
+        let mut gpu = self.gpu_detile.as_ref().map(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()));
+        if let Some(slot) = gpu.as_mut()
+            && i == 0 && tiled.len() == self.read
+            && self.partly_first.load(std::sync::atomic::Ordering::Acquire) == 0
+            && let Some(prepared) = crate::gpudetile::Prepared::prepare(&self.layout, tiled, *footprint, rows)
+        {
+            **slot = Some(Arc::new(prepared));
+            return true;
+        }
         let (mip, slice) = self.part(i);
         let f = footprint.Footprint;
         let pitch = f.RowPitch as usize;
@@ -2668,6 +2705,9 @@ impl Staging {
         {
             tracing::warn!(?e, mip, slice, "texture not detiled");
             return false;
+        }
+        if let Some(mut slot) = gpu {
+            *slot = None;
         }
         true
     }
@@ -3334,6 +3374,54 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 }
 
 /// The staging state of a title texture, made on first use.
+fn gpu_detile_slot(
+    direct: bool, layout: &victory_formats::texture::Layout,
+    footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT], rows: &[u32], read: usize, total: u64,
+) -> Option<Box<Mutex<Option<Arc<crate::gpudetile::Prepared>>>>> {
+    (direct && read as u64 == 16 << 20 && total == 16 << 20
+        && footprints.len() == 1 && rows.len() == 1
+        && crate::gpudetile::production_enabled()
+        && crate::gpudetile::eligible(layout, footprints[0], rows[0]))
+        .then(|| Box::new(Mutex::new(None)))
+}
+
+#[cfg(test)]
+pub(crate) struct DetileTestStaging(Staging);
+
+#[cfg(test)]
+impl DetileTestStaging {
+    pub(crate) fn new(
+        layout: victory_formats::texture::Layout, fp: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+        rows: u32, total: u64, direct: bool,
+    ) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (buffer, data) = host().unwrap().texture_staging(total).unwrap();
+        let read = layout.size as usize;
+        let gpu_detile = gpu_detile_slot(direct, &layout, &[fp], &[rows], read, total);
+        STAGED[0].fetch_add(1, Relaxed);
+        STAGED[1].fetch_add(total, Relaxed);
+        Self(Staging {
+            buffer, base: 0, _piece: None, data, from_recheck: Default::default(),
+            footprints: vec![fp], rows: vec![rows], gpu_detile, layout, mips: 1,
+            first: 0, level0: 0, partly_first: Default::default(), valid_first: Default::default(),
+            read, serial: 0, holds: Default::default(), once: Default::default(),
+            bytes: total, shape: [0; 4], memory: std::ptr::null(),
+            last: Mutex::default(), dirty: Default::default(), dirty_levels: Default::default(),
+            uploaded: Default::default(), staged: Default::default(), used: Default::default(),
+            expected: Default::default(),
+        })
+    }
+
+    pub(crate) fn stage(&self, tiled: &[u8]) -> Option<Arc<crate::gpudetile::Prepared>> {
+        let s = &self.0;
+        let _last = s.last.lock().unwrap();
+        assert!(s.detile_part(tiled, 0, &s.footprints[0], s.rows[0]));
+        s.gpu_detile.as_ref().and_then(|slot| slot.lock().unwrap().clone())
+    }
+
+    pub(crate) fn buffer(&self) -> &ID3D12Resource { &self.0.buffer }
+}
+
 fn staging(
     resource: This,
     copy: &crate::resource::HostTexture,
@@ -3418,6 +3506,8 @@ fn staging(
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    let gpu_detile = gpu_detile_slot(PICKING.get().is_none() && first == 0 && level0 == 0 && mips == 1,
+        &layout, &footprints, &rows, read, total);
     let s = Arc::new(Staging {
         buffer,
         base,
@@ -3426,6 +3516,7 @@ fn staging(
         data,
         footprints,
         rows,
+        gpu_detile,
         layout,
         mips,
         first,

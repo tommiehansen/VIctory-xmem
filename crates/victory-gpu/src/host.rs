@@ -1925,6 +1925,7 @@ struct Pooled {
     list: ID3D12GraphicsCommandList,
     fence: u64,
     sent: u64,
+    detile: Vec<std::sync::Arc<crate::gpudetile::Prepared>>,
 }
 
 // SAFETY: D3D12 command allocators and command lists are free-threaded when
@@ -1945,6 +1946,8 @@ fn take_prelude(host: &Host) -> Option<Pooled> {
             .map(|at| pool.remove(at))
     };
     if let Some(mut pooled) = taken {
+        // fence completion was checked before removing the pair.
+        pooled.detile.clear();
         if !allocator_refresh(&mut pooled.allocator, &ALLOCATOR_TRIMS[1])
             && let Err(e) = unsafe { pooled.allocator.0.Reset() }
         {
@@ -1962,6 +1965,7 @@ fn take_prelude(host: &Host) -> Option<Pooled> {
         list,
         fence: 0,
         sent: 0,
+        detile: Vec::new(),
     })
 }
 
@@ -1989,6 +1993,9 @@ fn take_preludes(host: &Host, count: usize) -> Vec<(Pooled, bool)> {
             out.push((pool.remove(at), true));
         }
     }
+    for (p, _) in &mut out {
+        p.detile.clear();
+    }
     while out.len() < count {
         let Some((allocator, list)) = host.make_prelude() else {
             fail(format_args!("no host list for a state prelude"));
@@ -2001,6 +2008,7 @@ fn take_preludes(host: &Host, count: usize) -> Vec<(Pooled, bool)> {
                 list,
                 fence: 0,
                 sent: 0,
+                detile: Vec::new(),
             },
             false,
         ));
@@ -2043,9 +2051,11 @@ impl PreludeJob {
                 "a pooled prelude's allocator did not reset ({e})"
             ));
         }
+        let plan = &self.plan;
+        // the plan is discarded after recording; carry immutable GPU sources with the fence.
+        self.pooled.detile.extend(plan.uploads.iter().filter_map(|(upload, (_, levels))| upload.detile_lease(*levels)));
         let allocator = &self.pooled.allocator.0;
         let list = &self.pooled.list;
-        let plan = &self.plan;
         // SAFETY: `runs` outlives the synchronous prelude-recording phase and
         // `HostList` is thread-safe; each prelude uses its own allocator/list.
         let host_list = unsafe { &*plan.host_list };
