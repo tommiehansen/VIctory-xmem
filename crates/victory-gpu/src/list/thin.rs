@@ -135,9 +135,7 @@ impl Front {
         if self.words.is_empty() {
             return;
         }
-        let fresh = held(&WORDS)
-            .pop()
-            .unwrap_or_else(|| Vec::with_capacity(CHUNK + 256));
+        let fresh = take_words();
         let words = std::mem::replace(&mut self.words, fresh);
         CHUNKS.fetch_add(1, Relaxed);
         let schedule = {
@@ -161,8 +159,109 @@ impl Front {
     }
 }
 
-/// Streams' memory to use again.
-static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+/// Streams' memory to use again. The central and reserved local slots share
+/// the original retention budget.
+const WORD_LIMIT: usize = 1024;
+const REFILL: usize = 4;
+const LOCAL_LIMIT: usize = 256;
+
+#[derive(Default)]
+struct WordState {
+    words: Vec<Vec<u64>>,
+    reserved: usize,
+}
+
+struct WordPool {
+    state: Mutex<WordState>,
+}
+
+#[derive(Default)]
+struct LocalWords {
+    words: Vec<Vec<u64>>,
+    reserved: bool,
+}
+
+impl WordPool {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(WordState { words: Vec::new(), reserved: 0 }),
+        }
+    }
+
+    fn take(&self, local: &mut LocalWords) -> Vec<u64> {
+        if let Some(words) = local.words.pop() {
+            return words;
+        }
+        let mut state = held(&self.state);
+        if !local.reserved
+            && state.words.len() >= REFILL
+            && state.reserved + REFILL <= LOCAL_LIMIT
+        {
+            // Reserve exactly the slots moved out of the central pool.
+            state.reserved += REFILL;
+            local.reserved = true;
+        }
+        if local.reserved {
+            let from = state.words.len().saturating_sub(REFILL);
+            local.words.extend(state.words.drain(from..));
+            if let Some(words) = local.words.pop() {
+                return words;
+            }
+        }
+        let words = state.words.pop();
+        drop(state);
+        words.unwrap_or_else(|| Vec::with_capacity(CHUNK + 256))
+    }
+
+    fn return_streams(&self, streams: Vec<Vec<u64>>) {
+        if streams.is_empty() {
+            return;
+        }
+        let mut state = held(&self.state);
+        let limit = WORD_LIMIT - state.reserved;
+        for mut words in streams {
+            if state.words.len() < limit && words.capacity() <= 16 * CHUNK {
+                words.clear();
+                state.words.push(words);
+            }
+        }
+    }
+
+    fn release_local(&self, local: &mut LocalWords) {
+        if !local.reserved {
+            return;
+        }
+        let mut state = held(&self.state);
+        state.reserved -= REFILL;
+        local.reserved = false;
+        state.words.append(&mut local.words);
+        debug_assert!(state.words.len() + state.reserved <= WORD_LIMIT);
+    }
+}
+
+static WORDS: WordPool = WordPool::new();
+
+#[derive(Default)]
+struct ThreadWords(LocalWords);
+
+impl Drop for ThreadWords {
+    fn drop(&mut self) {
+        WORDS.release_local(&mut self.0);
+    }
+}
+
+thread_local! {
+    static LOCAL_WORDS: std::cell::RefCell<ThreadWords> = Default::default();
+}
+
+#[inline]
+fn take_words() -> Vec<u64> {
+    LOCAL_WORDS.try_with(|local| WORDS.take(&mut local.borrow_mut().0))
+        .unwrap_or_else(|_| {
+            let words = held(&WORDS.state).words.pop();
+            words.unwrap_or_else(|| Vec::with_capacity(CHUNK + 256))
+        })
+}
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 /// Recordings the title submitted that wait to be translated, in the order
@@ -360,16 +459,7 @@ impl Drop for Recording {
 }
 
 fn give_back(streams: Vec<Vec<u64>>) {
-    if streams.is_empty() {
-        return;
-    }
-    let mut words = held(&WORDS);
-    for mut s in streams {
-        if words.len() < 1024 && s.capacity() <= 16 * CHUNK {
-            s.clear();
-            words.push(s);
-        }
-    }
+    WORDS.return_streams(streams);
 }
 
 /// A list of ours, closed.
@@ -1299,5 +1389,165 @@ mod tests {
         assert_eq!(slot[1], 99);
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
+    }
+}
+
+
+#[cfg(test)]
+mod word_pool_tests {
+    use super::*;
+    use std::sync::{Barrier, mpsc};
+    use std::time::Instant;
+
+    #[test]
+    fn bounded_refills_preserve_budget_and_reject_oversized() {
+        let pool = WordPool::new();
+        pool.return_streams((0..WORD_LIMIT).map(|_| Vec::with_capacity(CHUNK)).collect());
+        let mut locals: Vec<LocalWords> = (0..100).map(|_| LocalWords::default()).collect();
+        let mut outstanding = Vec::new();
+        for local in &mut locals {
+            outstanding.push(pool.take(local));
+        }
+        {
+            let state = held(&pool.state);
+            assert_eq!(state.reserved, LOCAL_LIMIT);
+            assert!(state.words.len() + state.reserved <= WORD_LIMIT);
+        }
+        outstanding.push(Vec::with_capacity(16 * CHUNK + 1));
+        pool.return_streams(outstanding);
+        for local in &mut locals {
+            pool.release_local(local);
+        }
+        let state = held(&pool.state);
+        assert_eq!(state.reserved, 0);
+        assert!(state.words.len() <= WORD_LIMIT);
+        assert!(state.words.iter().all(|w| w.is_empty() && w.capacity() <= 16 * CHUNK));
+    }
+
+    static BASE: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
+
+    fn base_take() -> Vec<u64> {
+        held(&BASE).pop().unwrap_or_else(|| Vec::with_capacity(CHUNK + 256))
+    }
+
+    fn base_return(streams: Vec<Vec<u64>>) {
+        let mut words = held(&BASE);
+        for mut stream in streams {
+            if words.len() < WORD_LIMIT && stream.capacity() <= 16 * CHUNK {
+                stream.clear();
+                words.push(stream);
+            }
+        }
+    }
+
+    // One producer hands batches of owned chunks to one consumer. The
+    // consumer retains the entire batch until its synthetic close boundary.
+    // The pool calls are the actual production calls; no GPU translation
+    // or command-list scheduler is included in this phase screen.
+    fn trial(candidate: bool, pairs: usize, batch: usize, seed: u64) -> (u64, u64) {
+        const CHUNKS_PER_PRODUCER: usize = 512;
+        {
+            let mut state = held(&WORDS.state);
+            assert_eq!(state.reserved, 0);
+            state.words.clear();
+        }
+        held(&BASE).clear();
+        let initial = (0..128).map(|_| Vec::with_capacity(CHUNK + 256)).collect();
+        if candidate { give_back(initial); } else { base_return(initial); }
+        let barrier = Arc::new(Barrier::new(pairs * 2 + 1));
+        let take: fn() -> Vec<u64> = if candidate { take_words } else { base_take };
+        let give: fn(Vec<Vec<u64>>) = if candidate { give_back } else { base_return };
+        let (elapsed, mut latencies) = std::thread::scope(|scope| {
+            let mut producers = Vec::new();
+            let mut consumers = Vec::new();
+            for id in 0..pairs {
+                let (tx, rx) = mpsc::sync_channel::<Vec<Vec<u64>>>(2);
+                let ready = barrier.clone();
+                producers.push(scope.spawn(move || {
+                    let mut times = Vec::with_capacity(CHUNKS_PER_PRODUCER);
+                    ready.wait();
+                    for from in (0..CHUNKS_PER_PRODUCER).step_by(batch) {
+                        let mut streams = Vec::with_capacity(batch);
+                        for seq in from..(from + batch).min(CHUNKS_PER_PRODUCER) {
+                            let started = Instant::now();
+                            let mut words = std::hint::black_box(take)();
+                            times.push(started.elapsed().as_nanos().max(1) as u64);
+                            assert!(words.is_empty());
+                            let tag = (id as u64) << 48 | (seq as u64) << 16 | seed;
+                            let len = if seq % 17 == 0 { 127 } else { CHUNK };
+                            words.extend((0..len).map(|i| tag ^ i as u64));
+                            streams.push(words);
+                        }
+                        tx.send(streams).unwrap();
+                    }
+                    times
+                }));
+                let ready = barrier.clone();
+                consumers.push(scope.spawn(move || {
+                    ready.wait();
+                    let mut seq = 0usize;
+                    while let Ok(streams) = rx.recv() {
+                        for words in &streams {
+                            let tag = (id as u64) << 48 | (seq as u64) << 16 | seed;
+                            let len = if seq % 17 == 0 { 127 } else { CHUNK };
+                            assert_eq!(words.len(), len);
+                            assert!(words.iter().enumerate().all(|(i, &v)| v == tag ^ i as u64));
+                            seq += 1;
+                        }
+                        std::hint::black_box(give)(streams);
+                    }
+                    assert_eq!(seq, CHUNKS_PER_PRODUCER);
+                }));
+            }
+            let started = Instant::now();
+            barrier.wait();
+            let mut times = Vec::new();
+            for p in producers { times.extend(p.join().unwrap()); }
+            for c in consumers { c.join().unwrap(); }
+            (started.elapsed().as_nanos().max(1) as u64, times)
+        });
+        let state = held(&WORDS.state);
+        assert_eq!(state.reserved, 0);
+        assert!(state.words.len() <= WORD_LIMIT);
+        drop(state);
+        latencies.sort_unstable();
+        let p99 = latencies[(latencies.len() * 99).div_ceil(100) - 1];
+        (elapsed, p99)
+    }
+
+    #[test]
+    #[ignore = "physical paired chunk-pool screen; run alone"]
+    fn bounded_refill_actual_ab_aa() {
+        for pairs in [1usize, 2, 5, 10] {
+            for batch in [1usize, 16] {
+                for seed in 0..2u64 {
+                    let sample = |candidate| {
+                        let mut runs = [trial(candidate, pairs, batch, seed); 3];
+                        // array repetition evaluates its expression once
+                        for r in &mut runs[1..] { *r = trial(candidate, pairs, batch, seed); }
+                        let mut elapsed = runs.map(|r| r.0);
+                        let mut p99 = runs.map(|r| r.1);
+                        elapsed.sort_unstable();
+                        p99.sort_unstable();
+                        (elapsed[1], p99[1])
+                    };
+                    sample(false);
+                    sample(true);
+                    for block in 0..13 {
+                        let aa = block >= 10;
+                        let order = if block % 2 == 0 {
+                            [false, true, true, false]
+                        } else {
+                            [true, false, false, true]
+                        };
+                        for (leg, arm) in order.into_iter().enumerate() {
+                            let (ns, p99) = sample(arm && !aa);
+                            println!("THIN_POOL_PAIR pairs={pairs} batch={batch} seed={seed} block={block} family={} leg={leg} candidate={arm} ns={ns} p99={p99} exact=1",
+                                if aa { "aa" } else { "ab" });
+                        }
+                    }
+                }
+            }
+        }
     }
 }
