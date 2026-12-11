@@ -1,14 +1,14 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "72b09f6b37621dbfbcb76b5c4315e70aee129c36",
-  "test_family": "sgm-wc-sparse-consumer-v1",
+  "candidate": "a0f4fc2c86722d98b38b7f6acb72b6ce7a9a9ace",
+  "test_family": "sgm-wc-demand-consumer-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/um.rs": "ad17b8d756cece4612d13c2cb6ad313ad985dcf7"
+    "crates/victory-gpu/src/um.rs": "873a55319bf503aa145b53577de63473e765fa34"
   },
   "inputs": {
-    "job/windows.ps1": "b81f4fa809885bd77b02a8d34cb5b78a01596a9b"
+    "job/windows.ps1": "ddd3f0f062fae226f8fba69655acad89384df92f"
   },
   "diagnostic_only": true,
-  "scope": "Compile and export only; sparse UM consumer diagnostic requires physical GPU and patched RADV; no production change."
+  "scope": "Compile and export only; actual demand promotion requires physical patched RADV GPU."
 }
