@@ -1130,6 +1130,10 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
 /// Texture refresh only consumes notes newer than its last successful asking.
 /// Zero retains the full answer for first reads and invalidated copies.
 pub(crate) fn texture_writes(start: usize, end: usize, guarded: bool, after: u64) -> Option<(u64, Vec<(usize, u64)>)> {
+    #[cfg(test)]
+    if !TEXTURE_FILTER.load(std::sync::atomic::Ordering::Relaxed) {
+        return writes(start, end, guarded);
+    }
     if after == 0 {
         writes(start, end, guarded)
     } else {
@@ -6279,5 +6283,71 @@ mod rearm_tests {
         unsafe {
             VirtualFree(at as *mut _, 0, MEM_RELEASE);
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) static TEXTURE_FILTER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+#[cfg(test)]
+mod texture_journal_filter_tests {
+    use super::*;
+    #[test]
+    fn texture_journal_range_oracle() {
+        let mut notes = Notes::new();
+        let pages = [0, 1, 1023, 1024, 1025, 2048, 65535, 65536, 66560, 131073];
+        for (i, &page) in pages.iter().enumerate() {
+            notes.note(page, WHOLE, (i+1) as u64);
+        }
+        let mut cases=0;
+        for (first,last) in [(0,2),(1022,1026),(1023,2049),(65534,66561),(0,131074)] {
+            let full=notes.range(first,last);
+            for after in 0..=12 {
+                let expected:Vec<_>=full.iter().copied().filter(|&(_,w)|w>after).collect();
+                assert_eq!(notes.range_after::<true>(first,last,after),expected);
+                assert_eq!(notes.range_after::<false>(first,last,after),full);
+                for write in [false,true] {
+                    let held=notes.hold(shards_of(first,last),write);
+                    assert_eq!(held.range_after::<true>(first,last,after),expected);
+                    assert_eq!(held.range_after::<false>(first,last,after),full);
+                    cases+=1;
+                }
+            }
+        }
+        println!("TEX_JOURNAL_RANGE_PASS cases={cases}");
+    }
+    #[test]
+    fn texture_journal_actual_writes() {
+        use windows_sys::Win32::System::Memory::*;
+        let size=8*PAGE;
+        let at=unsafe {VirtualAlloc(std::ptr::null_mut(),size,MEM_RESERVE|MEM_COMMIT|0x20_0000,PAGE_READWRITE)} as usize;
+        assert_ne!(at,0);
+        TEXTURE_FILTER.store(true,std::sync::atomic::Ordering::Relaxed);
+        unsafe {(at as *mut u8).write_bytes(0x71,size);}
+        let (taken,full)=texture_writes(at,at+size,false,0).unwrap();
+        assert_eq!(full.iter().filter(|&&(p,w)|p>=at/PAGE&&p<(at+size)/PAGE&&w==taken).count(),8);
+        let (_,clean)=texture_writes(at,at+size,false,taken).unwrap();
+        assert!(clean.is_empty());
+        std::thread::scope(|scope| {
+            for i in [1,3,7] {
+                scope.spawn(move || {
+                    unsafe {((at+i*PAGE) as *mut u8).write_volatile(0xa6);}
+                    writes(at+i*PAGE,at+(i+1)*PAGE,false).unwrap();
+                });
+            }
+        });
+        let (next,dirty)=texture_writes(at,at+size,false,taken).unwrap();
+        assert_eq!(dirty.iter().map(|x|x.0).collect::<Vec<_>>(),[at/PAGE+1,at/PAGE+3,at/PAGE+7]);
+        assert!(dirty.iter().all(|&(_,w)|w>taken&&w<=next));
+        let (_,full)=writes(at,at+size,false).unwrap();
+        assert_eq!(dirty,full.into_iter().filter(|&(_,w)|w>taken).collect::<Vec<_>>());
+        ask_once(&[(at,at+size)]);
+        let (_,ahead)=texture_writes(at,at+size,false,next).unwrap();
+        assert!(ahead.is_empty());
+        ask_once_end();
+        title_memory_unmapping(at,size);
+        unsafe {assert_ne!(VirtualFree(at as _,0,MEM_RELEASE),0);}
+        println!("TEX_JOURNAL_WRITES_PASS initial=8 dirty=3 ahead=1 concurrent_askers=3");
     }
 }
