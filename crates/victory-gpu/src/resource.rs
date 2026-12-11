@@ -405,13 +405,60 @@ pub(crate) struct Twin {
     /// that plane (8 bits a texel) and this the buffer the two are copied
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
-    pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    pub(crate) through: Option<Box<StencilCopy>>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
+}
+
+#[cfg(windows)]
+type StencilFootprint = windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT;
+
+#[cfg(windows)]
+enum StencilRows {
+    One(StencilFootprint),
+    Many(Box<[StencilFootprint]>),
+}
+
+#[cfg(windows)]
+impl StencilRows {
+    fn new(count: usize) -> Self {
+        if count == 1 {
+            Self::One(StencilFootprint::default())
+        } else {
+            Self::Many(vec![StencilFootprint::default(); count].into_boxed_slice())
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [StencilFootprint] {
+        match self {
+            Self::One(row) => std::slice::from_mut(row),
+            Self::Many(rows) => rows,
+        }
+    }
+
+    fn as_slice(&self) -> &[StencilFootprint] {
+        match self {
+            Self::One(row) => std::slice::from_ref(row),
+            Self::Many(rows) => rows,
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct StencilCopy {
+    pub(crate) buffer: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    rows: StencilRows,
+}
+
+#[cfg(windows)]
+impl StencilCopy {
+    pub(crate) fn rows(&self) -> &[StencilFootprint] {
+        self.rows.as_slice()
+    }
 }
 
 #[cfg(windows)]
@@ -551,14 +598,15 @@ fn twin_texture(
         let of = unsafe { depth.GetDesc() };
         let planes = u32::from(of.MipLevels) * u32::from(of.DepthOrArraySize);
         let mut bytes = 0;
-        // SAFETY: a plain query; the out pointer is ours.
+        let mut rows = StencilRows::new(planes as usize);
+        // SAFETY: the footprint array has one entry for each stencil subresource.
         unsafe {
             host.device.GetCopyableFootprints(
                 &of,
                 planes,
                 planes,
                 0,
-                None,
+                Some(rows.as_mut_slice().as_mut_ptr()),
                 None,
                 None,
                 Some(&mut bytes),
@@ -568,7 +616,7 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
-        Some(buffer)
+        Some(Box::new(StencilCopy { buffer, rows }))
     } else {
         None
     };
@@ -4245,7 +4293,7 @@ fn reap_dead_targets() {
                         })
                         && t.through
                             .as_ref()
-                            .is_none_or(|b| crate::host::references(b) == 1);
+                            .is_none_or(|b| crate::host::references(&b.buffer) == 1);
                     if !twin_sole {
                         continue;
                     }
