@@ -8556,6 +8556,13 @@ void main(){output.Store(at*4,input.Load(0));}
         let baseline=run(false,false);
         let candidate=run(true,false);
         println!("ROOT_TABLE_CURRENT_EXACT kind=table case={case} baseline_hits={} candidate_hits={}",baseline.1,candidate.1);
+        if case=="null" {
+            let batched_baseline=run(false,true);
+            let batched_candidate=run(true,true);
+            assert_eq!(batched_baseline.1,baseline.1);
+            assert_eq!(batched_candidate.1,candidate.1);
+            println!("ROOT_TABLE_BATCHED_NULL_EXACT kind=table baseline_hits={} candidate_hits={}",batched_baseline.1,batched_candidate.1);
+        }
         if std::env::var("VICTORY_ROOT_TABLE_PHYSICAL").as_deref()==Ok("1") {
             if case=="null" {
                 println!("ROOT_TABLE_CURRENT_TIMING kind=table case=null mode=batched_preparation calls=256 independent_interleaved_readbacks=1");
@@ -8733,6 +8740,13 @@ void main(){
         let baseline=run(false,false);
         let candidate=run(true,false);
         println!("ROOT_TABLE_CURRENT_EXACT kind=uav case={case} baseline_hits={} candidate_hits={}",baseline.1,candidate.1);
+        if case=="null" {
+            let batched_baseline=run(false,true);
+            let batched_candidate=run(true,true);
+            assert_eq!(batched_baseline.1,baseline.1);
+            assert_eq!(batched_candidate.1,candidate.1);
+            println!("ROOT_TABLE_BATCHED_NULL_EXACT kind=uav baseline_hits={} candidate_hits={}",batched_baseline.1,batched_candidate.1);
+        }
         if std::env::var("VICTORY_ROOT_TABLE_PHYSICAL").as_deref()==Ok("1") {
             if case=="null" {
                 println!("ROOT_TABLE_CURRENT_TIMING kind=uav case=null mode=batched_preparation calls=256 independent_interleaved_readbacks=1");
