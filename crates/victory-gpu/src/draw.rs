@@ -132,6 +132,49 @@ pub(crate) struct IndexView {
     format: u32,
 }
 
+// Only direct indexed draws have CPU-known index intervals. Unknown formats,
+// invalid ranges and indirect arguments retain the full-view request.
+fn index_demand_range(view: IndexView, direct: Option<(u32, u32)>) -> (u64, u64) {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
+    let full = (view.address, u64::from(view.size));
+    let Some((first, count)) = direct else { return full; };
+    let stride = match DXGI_FORMAT(view.format as i32) {
+        DXGI_FORMAT_R16_UINT => 2u64,
+        DXGI_FORMAT_R32_UINT => 4u64,
+        _ => return full,
+    };
+    let offset = u64::from(first) * stride;
+    let len = u64::from(count) * stride;
+    if offset + len > full.1 || view.address.checked_add(offset + len).is_none() {
+        return full;
+    }
+    (view.address + offset, len)
+}
+
+fn bounded_index_demand() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BOUNDED_INDEX_DEMAND").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+#[test]
+fn bounded_index_demand_range_is_exact_or_full() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
+    let view = IndexView { address: 0x10000, size: 65536, format: DXGI_FORMAT_R16_UINT.0 as u32 };
+    assert_eq!(index_demand_range(view, Some((7, 11))), (0x1000e, 22));
+    assert_eq!(index_demand_range(view, Some((32767, 1))), (0x1fffe, 2));
+    assert_eq!(index_demand_range(view, Some((32768, 0))), (0x20000, 0));
+    assert_eq!(index_demand_range(view, Some((32768, 1))), (view.address, 65536));
+    assert_eq!(index_demand_range(view, None), (view.address, 65536));
+    assert_eq!(index_demand_range(view, Some((u32::MAX, u32::MAX))), (view.address, 65536));
+    let wide = IndexView { format: DXGI_FORMAT_R32_UINT.0 as u32, ..view };
+    assert_eq!(index_demand_range(wide, Some((7, 11))), (0x1001c, 44));
+    let unknown = IndexView { format: 0, ..view };
+    assert_eq!(index_demand_range(unknown, Some((7, 11))), (view.address, 65536));
+    let overflow = IndexView { address: u64::MAX - 2, ..view };
+    assert_eq!(index_demand_range(overflow, Some((2, 1))), (overflow.address, 65536));
+}
+
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
@@ -2443,7 +2486,11 @@ impl State {
         if indexed && !(self.index_set == Some(self.index_stamp)) {
             let v = self.index;
             let direct = if !crate::um::cpu_ask(v.address, u64::from(v.size), "index buffer") {
-                crate::um::gpu_at(v.address, u64::from(v.size))
+                if bounded_index_demand() {
+                    crate::um::gpu_at_geometry_mapped(v.address, u64::from(v.size))
+                } else {
+                    crate::um::gpu_at(v.address, u64::from(v.size))
+                }
             } else {
                 None
             };
@@ -6689,6 +6736,10 @@ impl State {
         }
         let ran = !lost && self.prepare(list, true);
         if ran {
+            if bounded_index_demand() && self.index_set == Some(self.index_stamp) {
+                let (at, len) = index_demand_range(self.index, Some((first, indices)));
+                crate::um::heat(at, len, crate::um::Reader::Geometry);
+            }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             #[cfg(feature = "diagnostics")]
@@ -7331,6 +7382,12 @@ impl State {
             if !ran {
                 why("prepare failed");
                 return false;
+            }
+            // Indirect index counts and offsets are not known here. Request
+            // the entire view even on a cached direct binding.
+            if kind == INDEXED && bounded_index_demand() && self.index_set == Some(self.index_stamp) {
+                let (at, len) = index_demand_range(self.index, None);
+                crate::um::heat(at, len, crate::um::Reader::Geometry);
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {

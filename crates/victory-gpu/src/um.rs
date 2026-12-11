@@ -488,6 +488,16 @@ pub(crate) fn covers(at: u64, len: u64) -> bool {
 }
 
 pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
+    gpu_at_geometry(at, len, true)
+}
+
+/// Preserve full view visibility and existing residency heat. The caller
+/// must separately request demand placement at every actual indexed draw.
+pub(crate) fn gpu_at_geometry_mapped(at: u64, len: u64) -> Option<u64> {
+    gpu_at_geometry(at, len, false)
+}
+
+fn gpu_at_geometry(at: u64, len: u64, promote: bool) -> Option<u64> {
     if !covers(at, len) {
         return None;
     }
@@ -499,7 +509,11 @@ pub(crate) fn gpu_at(at: u64, len: u64) -> Option<u64> {
     match MIRROR_GPU.get(chunk)?.load(Ordering::Acquire) {
         0 => None,
         gpu => {
-            lazy::want(at as usize, len as usize, lazy::Who::Geometry);
+            if promote {
+                lazy::want(at as usize, len as usize, lazy::Who::Geometry);
+            } else {
+                lazy::want_mapped(at as usize, len as usize, lazy::Who::Geometry);
+            }
             residency::heat(at as usize, len as usize, Reader::Geometry);
             Some(gpu + (at - base))
         }

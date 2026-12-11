@@ -404,6 +404,12 @@ pub(crate) fn want(at: usize, len: usize, who: Who) {
     want_as(at, len, who, false);
 }
 
+/// Full lazy visibility without a demand promotion request.
+pub(crate) fn want_mapped(at: usize, len: usize, who: Who) {
+    asked(at, len);
+    want_as(at, len, who, false);
+}
+
 fn want_as(at: usize, len: usize, who: Who, skip_live_tex: bool) {
     if len == 0 || at >= SPACE.1 {
         return;
