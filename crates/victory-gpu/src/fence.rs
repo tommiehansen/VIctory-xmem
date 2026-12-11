@@ -133,9 +133,6 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     #[cfg(all(windows, feature = "diagnostics"))]
     let mut waiters = profile::lock(&fence.waiters, profile::REGISTER);
     #[cfg(not(all(windows, feature = "diagnostics")))]
-    #[cfg(all(windows, feature = "diagnostics"))]
-    let mut waiters = profile::lock(&fence.waiters, profile::SIGNAL);
-    #[cfg(not(all(windows, feature = "diagnostics")))]
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     let met = fence.value.load(Ordering::Acquire) >= value;
     #[cfg(windows)]
@@ -173,6 +170,9 @@ pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::told("a fence set", this as usize, value);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let mut waiters = profile::lock(&fence.waiters, profile::SIGNAL);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
     waiters.retain(|&(wanted, event)| {
