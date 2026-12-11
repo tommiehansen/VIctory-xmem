@@ -1,16 +1,15 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451",
-  "candidate": "ead8993cd81f01d0e2d595a716abef8da4a185a7",
-  "test_family": "sgm-core-clean-ownership-v1",
+  "candidate": "56696eecf26c751a8f8000c97d6b77cd164970b7",
+  "test_family": "semantic-gpu-memory-access-tracking-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "9df701d5133630719c17edafa611aac12f2ca6e2",
-    "crates/victory-gpu/src/host/send.rs": "e50b29bc5e735227972cfdb68a912d9711157dd6",
-    "crates/victory-gpu/src/host/core_tests.rs": "517130a7a7d8fd3cc731cbd2572666b7081a9911"
+    "crates/victory-gpu/src/um.rs": "c4a3f8c9f4a754aeda55afad006d70812a866912",
+    "crates/victory-gpu/src/um/residency.rs": "5f7c3d744ac38ca53b7ad15e0cfa94c06b296e00"
   },
   "inputs": {
-    "job/windows.ps1": "8c45eb6f99e29db3d72f826a44858cb2694fadbb"
+    "job/windows.ps1": "67b3e79453e741fd5d5e7dcd38dca9a2a9bed569"
   },
   "diagnostic_only": false,
-  "scope": "Clean Core production correctness: 5 exact WARP tests, 3 actual CardPlan paths plus completion sentinel and relay order. Native gate on identical artifact."
+  "scope": "Semantic GPU Memory Access Tracking: 5 unit tests plus physical RX 9060 XT test binary export."
 }
