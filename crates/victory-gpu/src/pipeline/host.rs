@@ -1726,6 +1726,7 @@ mod tests {
                 ray_queries: Default::default(), threads: None, used: Vec::new(),
                 tables: crate::draw::TablePlan::new(&[], &[]),
                 stores: false, writes_uav: false, stores_by_address: false,
+                ps_vrs_unsafe: false,
             })).is_ok());
             Arc::new(Shader {
                 stage, hash: format!("root-bind-{stage}"), material_fields: None,
