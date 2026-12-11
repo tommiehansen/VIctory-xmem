@@ -1285,7 +1285,7 @@ mod tests {
             ("read_only", &[0x7E02_0287, 0xBF81_0000], (false,false,false)),
             ("buffer_store", &[0xE070_1000, 0x8004_0200, 0xBF81_0000], (true,true,false)),
             ("buffer_atomic", &[0xE0C8_0000, 0x8002_0100, 0xBF81_0000], (true,true,false)),
-            ("indirect_jump", &[0xBE80_1D00, 0xBF81_0000], (true,true,false)),
+            ("indirect_jump", &[0xBE80_2008, 0xBF81_0000], (true,true,false)),
             ("truncated", &[0xE070_1000], (true,true,true)),
         ];
         for (name, words, expected) in cases {
