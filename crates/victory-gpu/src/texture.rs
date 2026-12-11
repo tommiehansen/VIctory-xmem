@@ -4636,3 +4636,105 @@ mod allocation_costs {
         assert!(detiled.contains(&0) && detiled.contains(&1));
     }
 }
+
+#[cfg(test)]
+mod zero_mip_refresh_phase_tests {
+    use super::{Level, refresh_levels_into};
+    use std::hint::black_box;
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+    #[test]
+    #[ignore = "physical paired actual refresh_levels_into blank-mip performance"]
+    fn zero_mip_full_refresh_paired() {
+        let cases = [
+            ("rgba128", 128, 128, 4, 1, Swizzle::SW_4KB_S),
+            ("rgba512", 512, 512, 4, 1, Swizzle::SW_4KB_S),
+            ("bc7_512", 512, 512, 16, 4, Swizzle::SW_4KB_S),
+            ("bc7_1024", 1024, 1024, 16, 4, Swizzle::SW_64KB_S),
+            ("rgba1024", 1024, 1024, 4, 1, Swizzle::SW_64KB_S),
+        ];
+        for (case, width, height, bytes, block_size, swizzle) in cases {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth: 1,
+                mips: 1,
+                element_bytes: bytes,
+                block: block_size,
+                samples: 1,
+                swizzle,
+            })
+            .expect("addressable texture layout");
+            let mip = &layout.mips[0];
+            let line = mip.width as usize * bytes as usize;
+            let pitch = line.next_multiple_of(256) + 64;
+            let depth_pitch = pitch * mip.height as usize;
+            let linear_len = (mip.height as usize - 1) * pitch + line + 32;
+            let read_len = layout.bytes_from(0) as usize;
+            let parts = [(0usize, read_len, 1u64, true)];
+
+            for blank in [true, false] {
+                let input = vec![if blank { 0u8 } else { 0x37u8 }; read_len];
+                let mut reference = vec![0xa5u8; linear_len];
+                layout
+                    .detile(&input, 0, 0, &mut reference, pitch, depth_pitch)
+                    .expect("baseline byte oracle");
+
+                for block in 0..12usize {
+                    for family in ["ab", "aa"] {
+                        for leg in 0..4usize {
+                            let candidate = family == "ab"
+                                && ((leg == 1 || leg == 2) != (block % 2 == 1));
+                            let mut tiled = vec![0x5au8; read_len];
+                            let mut output = vec![0xa5u8; linear_len];
+                            let mut level = [Level::default()];
+                            let mut called = 0usize;
+
+                            let started = std::time::Instant::now();
+                            let outcome = refresh_levels_into(
+                                &layout,
+                                0,
+                                0,
+                                &parts,
+                                &mut level,
+                                &[],
+                                0x1000_0000,
+                                0,
+                                (block + 1) as u64,
+                                &mut tiled,
+                                |lo, hi, dst| {
+                                    dst.copy_from_slice(&input[lo..hi]);
+                                    true
+                                },
+                                |src, index, is_zero| {
+                                    assert_eq!(index, 0);
+                                    assert_eq!(is_zero, blank);
+                                    called += 1;
+                                    let result = if candidate && is_zero {
+                                        layout.detile_zero(src, 0, 0, &mut output, pitch, depth_pitch)
+                                    } else {
+                                        layout.detile(src, 0, 0, &mut output, pitch, depth_pitch)
+                                    };
+                                    result.expect("actual refresh detile");
+                                    true
+                                },
+                            );
+                            black_box(&output);
+                            let ns = started.elapsed().as_nanos();
+                            assert!(ns > 0);
+                            assert!(!outcome.raced);
+                            assert_eq!(outcome.bytes, read_len);
+                            assert_eq!(outcome.dirty, 1);
+                            assert_eq!(called, 1, "production callback must run");
+                            assert_eq!(output, reference, "full refresh output case={case} blank={blank} block={block} family={family} leg={leg}");
+                            println!(
+                                "ZERO_MIP_PHASE_PAIR case={case} blank={blank} block={block} family={family} leg={leg} candidate={candidate} ns={ns} copies=1 detiles={called} exact=1"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
