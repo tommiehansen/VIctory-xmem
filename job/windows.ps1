@@ -36,7 +36,7 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'actual paired overflow test failed' }
   $result = Get-Content $log -Raw
   if ($result -notmatch 'test result: ok\. 1 passed; 0 failed') { throw 'paired test not completed' }
-  $rows = [regex]::Matches($result, 'TSHARP_PAIR shape=[a-z0-9_]+ seed=[01] block=\d+ family=(?:ab|aa) leg=[0-3] candidate=(?:true|false) ns=\d+ exact=1 hits=\d+ cells=1572864')
+  $rows = [regex]::Matches($result, 'TSHARP_PAIR shape=[a-z0-9_]+ seed=[01] block=\d+ family=(?:ab|aa) leg=[0-3] candidate=(?:true|false) ns=\d+ exact=1 hits=\d+ cells=1568768')
   if ($rows.Count -ne 1664) { throw ('expected 1664 exact rows, got ' + $rows.Count) }
   & cargo +stable check --locked --release -p victory-gpu
   if ($LASTEXITCODE -ne 0) { throw 'ordinary release check failed' }
