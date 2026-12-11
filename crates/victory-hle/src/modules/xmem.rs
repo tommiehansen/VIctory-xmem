@@ -1054,6 +1054,27 @@ pub(crate) fn lift_thread() {
 /// base and bytes (one, of 185 MB, in Grand Theft Auto VI).
 static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
+fn clear_ops(physical: &Physical, base: usize, n: usize) -> Vec<Op> {
+    // large sparse clears need only the mapped pages, in address order.
+    if (physical.views.is_empty() || physical.views.capacity() <= n / 8)
+        && let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len))
+    {
+        if physical.views.is_empty() {
+            return Vec::new();
+        }
+        let mut ops: Vec<_> = physical
+            .views
+            .keys()
+            .copied()
+            .filter(|&at| at >= base && at < end && (at - base).is_multiple_of(PAGE))
+            .map(|at| Op::new(at, None))
+            .collect();
+        ops.sort_unstable_by_key(|op| op.at);
+        return ops;
+    }
+    (0..n).map(|i| Op::new(base + i * PAGE, None)).collect()
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub(crate) extern "system" fn XMemMapPhysicalPages(
@@ -1102,7 +1123,7 @@ pub(crate) extern "system" fn XMemMapPhysicalPages(
             };
             ops
         }
-        None => (0..n).map(|i| Op::new(base + i * PAGE, None)).collect(),
+        None => clear_ops(&physical, base, n),
     };
     if bind::apply(&mut physical, &mut ops) {
         address
