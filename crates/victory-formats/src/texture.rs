@@ -710,6 +710,59 @@ impl Layout {
         self.walk::<true>(tiled, linear, mip, slice, row_pitch, depth_pitch)
     }
 
+    /// Writes a verified all-zero tiled mip into only its linear texel bytes.
+    /// Uses the same bounds and layout checks as `detile`; padding is untouched.
+    pub fn detile_zero(
+        &self,
+        tiled: &[u8],
+        mip: u32,
+        slice: u32,
+        linear: &mut [u8],
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
+        let m = self.mips.get(mip as usize).ok_or(Error::Invalid)?;
+        let first = if self.desc.dimension == Dimension::Tex3d {
+            if slice != 0 {
+                return Err(Error::Invalid);
+            }
+            0
+        } else {
+            slice
+        };
+        if first >= self.slices {
+            return Err(Error::Invalid);
+        }
+        if !self.addressable() {
+            return Err(Error::Unsupported);
+        }
+        let bytes = m.width as usize * self.desc.element_bytes as usize;
+        let slice_bytes = (m.height as usize - 1)
+            .checked_mul(row_pitch)
+            .and_then(|offset| offset.checked_add(bytes))
+            .ok_or(Error::TooSmall)?;
+        if m.depth > 1 && depth_pitch < slice_bytes {
+            return Err(Error::TooSmall);
+        }
+        let need = (m.depth as usize - 1)
+            .checked_mul(depth_pitch)
+            .and_then(|offset| offset.checked_add(slice_bytes))
+            .ok_or(Error::TooSmall)?;
+        if tiled.len() < self.bytes_from(mip) as usize
+            || linear.len() < need
+            || row_pitch < bytes
+        {
+            return Err(Error::TooSmall);
+        }
+        for z in 0..m.depth as usize {
+            for y in 0..m.height as usize {
+                let at = z * depth_pitch + y * row_pitch;
+                linear[at..at + bytes].fill(0);
+            }
+        }
+        Ok(())
+    }
+
     /// The reverse of [`Layout::detile`]: linear rows into tiled memory.
     pub fn tile(
         &self,
@@ -2135,5 +2188,95 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod zero_detile_exact_tests {
+    use super::{Desc, Dimension, Error, Layout, Swizzle};
+
+    #[test]
+    fn zero_mips_match_tiled_detile_including_padding_and_tail() {
+        let modes = [
+            Swizzle::LINEAR,
+            Swizzle::SW_256B_S,
+            Swizzle::SW_4KB_S,
+            Swizzle::SW_4KB_D,
+            Swizzle::SW_64KB_S,
+            Swizzle::SW_64KB_R_X,
+        ];
+        let mut cases = 0usize;
+        for mode in modes {
+            for (width, height) in [(1, 1), (17, 9), (67, 35), (128, 128)] {
+                for (bytes, block) in [(1, 1), (4, 1), (8, 4), (16, 4)] {
+                    for (dimension, depth, mips) in [
+                        (Dimension::Tex2d, 1, 1),
+                        (Dimension::Tex2d, 3, 5),
+                        (Dimension::Tex3d, 4, 4),
+                    ] {
+                        let desc = Desc {
+                            dimension,
+                            width,
+                            height,
+                            depth,
+                            mips,
+                            element_bytes: bytes,
+                            block,
+                            samples: 1,
+                            swizzle: mode,
+                        };
+                        let Ok(layout) = Layout::new(&desc) else { continue };
+                        for mip in 0..mips {
+                            let part = &layout.mips[mip as usize];
+                            let row_bytes = part.width as usize * bytes as usize;
+                            let row_pitch = row_bytes.next_multiple_of(256) + 32;
+                            let depth_pitch = row_pitch * part.height as usize + 64;
+                            let linear_len = (part.depth as usize - 1) * depth_pitch
+                                + (part.height as usize - 1) * row_pitch
+                                + row_bytes;
+                            let tiled = vec![0u8; layout.bytes_from(mip) as usize];
+                            for slice in 0..if dimension == Dimension::Tex3d { 1 } else { depth } {
+                                let mut reference = vec![0xa5u8; linear_len + 32];
+                                let mut optimized = reference.clone();
+                                layout.detile(&tiled, mip, slice, &mut reference, row_pitch, depth_pitch).unwrap();
+                                layout.detile_zero(&tiled, mip, slice, &mut optimized, row_pitch, depth_pitch).unwrap();
+                                assert_eq!(optimized, reference, "mode={mode:?} desc={desc:?} mip={mip} slice={slice}");
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(cases >= 300, "insufficient swizzle/mip coverage {cases}");
+    }
+
+    #[test]
+    fn zero_mips_preserve_invalid_bounds_failures() {
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 37,
+            height: 23,
+            depth: 2,
+            mips: 3,
+            element_bytes: 4,
+            block: 1,
+            samples: 1,
+            swizzle: Swizzle::SW_4KB_S,
+        }).unwrap();
+        let data = vec![0u8; layout.bytes_from(0) as usize];
+        let mut target = vec![0xa5u8; 65536];
+        let check = |source: &[u8], mip: u32, slice: u32, row: usize, depth: usize, output: &mut [u8]| {
+            let mut reference = output.to_vec();
+            let a = layout.detile(source, mip, slice, &mut reference, row, depth);
+            let b = layout.detile_zero(source, mip, slice, output, row, depth);
+            assert_eq!(a, b);
+            assert_eq!(reference, output);
+        };
+        check(&data, 3, 0, 256, 16384, &mut target);
+        check(&data, 0, 2, 256, 16384, &mut target);
+        check(&data, 0, 0, 1, 16384, &mut target);
+        check(&data, 0, 0, 256, 16384, &mut target[..32]);
+        assert_eq!(layout.detile_zero(&data[..0], 0, 0, &mut target, 256, 16384), Err(Error::TooSmall));
     }
 }
