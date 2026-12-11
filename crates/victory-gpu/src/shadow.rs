@@ -2384,4 +2384,80 @@ mod immutable_upload_audit_tests {
         assert_eq!(total_verified, 35651584);
         println!("IMMUTABLE_AUDIT_COMPLETE frames=64 bytes={total_verified}");
     }
+
+    #[test]
+    #[ignore = "explicit synthetic D3D12 destination writer control"]
+    fn immutable_upload_writer_control_exact() {
+        assert_eq!(std::env::var("VICTORY_IMMUTABLE_UPLOAD_AUDIT").as_deref(), Ok("1"));
+        let host = host().expect("D3D12 device");
+        let mut verified = 0u64;
+        for size in [65536usize, 1048576] {
+            for partial in [false, true] {
+                let source = Watched::new(size);
+                let shadow = find(source.at as u64, size as u64).expect("registered shadow");
+                assert!(!shadow.in_place());
+                assert!(shadow.card.as_ref().unwrap().on_card);
+                assert!(!shadow.changes_only.load(Ordering::Relaxed));
+                let (writer, mapped) = host.shared_buffer(size as u64).expect("writer buffer");
+                let back = host.read_back_buffer(size as u64).expect("readback");
+                let list = host.new_list().expect("list");
+                let initial: Vec<u8> = (0..size).map(|i| (i as u8).wrapping_mul(17).wrapping_add(9)).collect();
+                let changed: Vec<u8> = initial.iter().map(|b| b ^ 0x5a).collect();
+                // separate synchronous submissions keep the resource transitions and readback ordered
+                let read = |refresh: bool, expected: &[u8]| {
+                    if refresh {
+                        shadow.refresh(&list, source.at as u64, size as u64);
+                    }
+                    list.keep(&shadow.buffer);
+                    list.keep(&back);
+                    unsafe { list.list.CopyBufferRegion(&back, 0, &shadow.buffer, 0, size as u64); }
+                    list.close();
+                    host.execute(&[&list]);
+                    list.reset();
+                    let mut p = std::ptr::null_mut();
+                    unsafe {
+                        back.Map(0, None, Some(&mut p)).expect("map");
+                        assert!(!p.is_null());
+                        assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), size), expected);
+                        back.Unmap(0, None);
+                    }
+                };
+                unsafe {
+                    std::ptr::copy_nonoverlapping(initial.as_ptr(), source.at as *mut u8, size);
+                    std::ptr::copy_nonoverlapping(changed.as_ptr(), mapped, size);
+                }
+                read(true, &initial);
+                let (from, len) = if partial { (size / 4, size / 2) } else { (0, size) };
+                let mut expected = initial.clone();
+                expected[from..from + len].copy_from_slice(&changed[from..from + len]);
+                list.keep(&writer);
+                list.keep(&shadow.buffer);
+                unsafe {
+                    list.list.CopyBufferRegion(&shadow.buffer, from as u64, &writer, from as u64, len as u64);
+                }
+                list.close();
+                host.execute(&[&list]);
+                list.reset();
+                read(false, &expected);
+                assert_eq!(unsafe { std::slice::from_raw_parts(shadow.data, size) }, initial.as_slice());
+                let before = CARD_STATS[0].load(Ordering::Relaxed);
+                let observed_before = AUDIT_BYTES[0].load(Ordering::Relaxed);
+                let identical_before = AUDIT_BYTES[1].load(Ordering::Relaxed);
+                unsafe { std::ptr::copy_nonoverlapping(initial.as_ptr(), source.at as *mut u8, size); }
+                read(true, &initial);
+                let uploaded = CARD_STATS[0].load(Ordering::Relaxed) - before;
+                let observed = AUDIT_BYTES[0].load(Ordering::Relaxed) - observed_before;
+                let identical = AUDIT_BYTES[1].load(Ordering::Relaxed) - identical_before;
+                assert_eq!(uploaded, size as u64);
+                assert_eq!(observed, size as u64);
+                assert_eq!(identical, size as u64);
+                verified += 3 * size as u64;
+                println!("IMMUTABLE_WRITER_CONTROL_EXACT size={size} partial={partial} overwritten={len} uploaded={uploaded} identical={identical}");
+            }
+        }
+        assert_eq!(host.log_messages(), None);
+        assert_eq!(verified, 6684672);
+        println!("IMMUTABLE_WRITER_CONTROL_COMPLETE cases=4 bytes={verified}");
+    }
+
 }
