@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = 'c4308f60a259f4b955231fad6f04fbafee12c4d3'
+$base = '5f269e737162d1cf56a6c94db040f3d9e16751d5'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-smem-native'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -11,7 +11,7 @@ git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-x
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
 $expected = @{
-	'crates/victory-shader/src/emit/host.rs' = '04612bf4b92e56871237ac76b8cc5229bd6c0cc8'
+	'crates/victory-shader/src/emit/host.rs' = '9296d334c4f868737d511d32e3580f9ca32c873a'
 	'crates/victory-shader/src/emit/raw_load_tests.rs' = '6fa47a38d75d4c9f40f4af32b603c4f5dc7c378b'
 }
 foreach ($p in $expected.Keys) {
