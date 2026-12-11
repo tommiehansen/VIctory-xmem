@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = 'bdbcb7b49ccc093470c70a72c78786f2a55f7cdc'
-$root = Join-Path $env:RUNNER_TEMP 'shadow-staging-reuse'
+$source_sha = '421046a009f0277014c06da6bb563dc64424b57d'
+$root = Join-Path $env:RUNNER_TEMP 'shadow-staging-256k'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -12,10 +12,10 @@ git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-x
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source mismatch' }
 $check = @{
-  'crates/victory-gpu/src/shadow.rs' = '0cf126bad1d7d392f73ba3c8035fb35dae155d1c'
+  'crates/victory-gpu/src/shadow.rs' = 'e4278763198b2de404acddca5e961b39cd624847'
   'crates/victory-gpu/src/host.rs' = '76aba3f4d306986c7c77844ee0e73280ce34fe8b'
-  'crates/victory-gpu/src/shadow/staging_pool.rs' = 'eee5a993afe1ed9542b54142240c5d6c3c8fe132'
-  'crates/victory-gpu/src/shadow/staging_reuse.rs' = '843d6e9e1f885f4f6389bcc34de20188ebe7bdfc'
+  'crates/victory-gpu/src/shadow/staging_pool.rs' = '855606a6239debbf4aac646b823dbeab2793397f'
+  'crates/victory-gpu/src/shadow/staging_reuse.rs' = '34447de00cf69871d7b3e72842da8f53ba78556e'
 }
 foreach ($item in $check.GetEnumerator()) {
   if ((git -C $root hash-object $item.Key).Trim() -ne $item.Value) { throw ('source blob mismatch: ' + $item.Key) }
@@ -35,17 +35,19 @@ try {
   }
   if ($exes.Count -ne 1 -or -not (Test-Path $exes[0])) { throw 'expected one verified test executable' }
   Copy-Item $exes[0] (Join-Path $payload 'victory-gpu.exe')
-  foreach ($name in @('staging_retirement_and_zero_oracle', 'staging_reuse_smoke')) {
+  foreach ($name in @('staging_retirement_and_zero_oracle', 'staging_cap_pressure_and_fallback', 'staging_reuse_smoke')) {
     $log = Join-Path $payload "$name.log"
     & (Join-Path $payload 'victory-gpu.exe') --exact "shadow::staging_reuse::$name" --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
     if ($LASTEXITCODE -ne 0) { throw "WARP staging test failed: $name" }
     $results = Get-Content $log -Raw
     if ($results -notmatch 'test result: ok\. 1 passed; 0 failed') { throw "test absent: $name" }
     if ($name -eq 'staging_retirement_and_zero_oracle') {
-      if ($results -notmatch 'STAGING_LIFETIME_PASS arc=1 com=1 retired=1 exact_size=1 zero_bytes=65536 fresh_id=1') { throw 'lifetime evidence absent' }
+      if ($results -notmatch 'STAGING_LIFETIME_PASS arc=1 com=1 retired=1 exact_size=1 zero_bytes=262144 fresh_id=1') { throw 'lifetime evidence absent' }
+    } elseif ($name -eq 'staging_cap_pressure_and_fallback') {
+      if ($results -notmatch 'STAGING256_CAP_PASS cap_bytes=67108864 admitted=256 refused=1 pressure=1 expiry_take=1 expiry_trim=1 fallback_sizes=5') { throw 'cap/pressure evidence absent' }
     } else {
-      if ([regex]::Matches($results, 'STAGING_PAIR size=65536 count=4 .*exact_bytes=262144').Count -ne 8) { throw 'eight exact paired smoke rows required' }
+      if ([regex]::Matches($results, 'STAGING256_PAIR warm=(true|false) size=(65536|262144) count=4 .*exact_bytes=(262144|1048576)').Count -ne 32) { throw '32 exact paired smoke rows required' }
     }
   }
 } finally { Pop-Location }
-@('source=bdbcb7b49ccc093470c70a72c78786f2a55f7cdc', 'base=8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451', 'family=shadow-staging-reuse-v1', 'adapter=WARP-software-only') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=421046a009f0277014c06da6bb563dc64424b57d', 'base=8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451', 'family=shadow-staging-256k-v2', 'adapter=WARP-software-only') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
