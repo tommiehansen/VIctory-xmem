@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -465,6 +465,11 @@ pub(crate) fn fence_completed() -> u64 {
     unsafe { h.fence.GetCompletedValue() }
 }
 
+// A removed D3D12 device reports the maximum fence value, not completion.
+fn fence_completion_proven(completed: u64, target: u64, device_ok: bool) -> bool {
+    device_ok && completed != u64::MAX && target != 0 && completed >= target
+}
+
 /// Blocks until `Host::fence` reaches `target` (which must already have been
 /// signalled, i.e. `target <= fence_sent()`). Returns `false` if the device
 /// was removed or the wait failed.
@@ -481,15 +486,25 @@ pub(crate) fn wait_fence(target: u64) -> bool {
     // SAFETY: `h.fence` and `h.device` are live; passing a null `HANDLE`
     // blocks the calling thread until `h.fence >= target`.
     unsafe {
-        if h.fence.GetCompletedValue() >= target {
-            return true;
-        }
-        if h.device.GetDeviceRemovedReason().is_err() {
+        let completed = h.fence.GetCompletedValue();
+        let device_ok = h.device.GetDeviceRemovedReason().is_ok();
+        if completed == u64::MAX || !device_ok {
             return false;
         }
-        h.fence
+        if fence_completion_proven(completed, target, device_ok) {
+            return true;
+        }
+        if h.fence
             .SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE::default())
-            .is_ok()
+            .is_err()
+        {
+            return false;
+        }
+        fence_completion_proven(
+            h.fence.GetCompletedValue(),
+            target,
+            h.device.GetDeviceRemovedReason().is_ok(),
+        )
     }
 }
 
@@ -5721,17 +5736,32 @@ impl Host {
                     working(false);
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(Some(*submitted));
-                    WaitForSingleObject(self.event, INFINITE);
+                    let status = WaitForSingleObject(self.event, INFINITE);
                     stood(sent_at);
                     working(true);
+                    if status != WAIT_OBJECT_0 {
+                        fail(format_args!("host submission wait failed ({status:?})"));
+                    }
                 }
-                Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                Err(e) => fail(format_args!("host submission not waited for ({e})")),
             }
         }
+        // Prove completion before publishing FINISHED or recycling resources.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        let device_ok = unsafe { self.device.GetDeviceRemovedReason() }.is_ok();
+        if !fence_completion_proven(completed, *submitted, device_ok) {
+            fail(format_args!(
+                "host GPU completion unproven for {} lists (target {}, completed {}, device_ok {}){}{}",
+                runs.len(),
+                *submitted,
+                completed,
+                device_ok,
+                self.removal_data(runs),
+                last_notes(runs)
+            ));
+        }
         let _ = &firsts;
-        preludes_sent(pooled, *submitted, unsafe {
-            self.fence.GetCompletedValue()
-        });
+        preludes_sent(pooled, *submitted, completed);
         placed_landed(this_submission);
         FINISHED.store(this_submission, Ordering::Release);
         if crate::framegen::direct() {
@@ -5772,15 +5802,6 @@ impl Host {
                 ?pipelines,
                 "slow host submission"
             );
-        }
-        // SAFETY: a plain query.
-        if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
-            fail(format_args!(
-                "host GPU device removed after a submission of {} lists{}{}",
-                runs.len(),
-                self.removal_data(runs),
-                last_notes(runs)
-            ));
         }
         submitting(3, runs.len());
         stage.next("submit: telling the title");

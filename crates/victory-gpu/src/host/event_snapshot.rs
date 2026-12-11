@@ -140,19 +140,16 @@ mod tests {
         assert!(first_weak.upgrade().is_none() && second_weak.upgrade().is_none());
     }
 
-    // A removed device reports u64::MAX, not successful completion.
-    fn completion_proven(completed: u64, target: u64, device_ok: bool) -> bool {
-        device_ok && completed != u64::MAX && target != 0 && completed >= target
-    }
+    use super::super::fence_completion_proven;
 
     #[test]
     fn snapshot_completion_rejects_removed_device_sentinel() {
-        assert!(!completion_proven(0, 1, true));
-        assert!(!completion_proven(u64::MAX, 1, true));
-        assert!(!completion_proven(1, 1, false));
-        assert!(!completion_proven(1, 0, true));
-        assert!(completion_proven(1, 1, true));
-        assert!(completion_proven(2, 1, true));
+        assert!(!fence_completion_proven(0, 1, true));
+        assert!(!fence_completion_proven(u64::MAX, 1, true));
+        assert!(!fence_completion_proven(1, 1, false));
+        assert!(!fence_completion_proven(1, 0, true));
+        assert!(fence_completion_proven(1, 1, true));
+        assert!(fence_completion_proven(2, 1, true));
     }
 
     #[test]
@@ -215,7 +212,7 @@ mod tests {
                 loop {
                     let completed = done.GetCompletedValue();
                     let device_ok = host.device.GetDeviceRemovedReason().is_ok();
-                    if completion_proven(completed, target, device_ok) { break; }
+                    if fence_completion_proven(completed, target, device_ok) { break; }
                     if !device_ok || completed == u64::MAX || Instant::now() >= deadline {
                         // Fail the isolated test without unwinding in-flight resources.
                         eprintln!("snapshot completion unproven: target={target} completed={completed} device_ok={device_ok}");
