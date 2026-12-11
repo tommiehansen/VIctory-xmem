@@ -710,8 +710,8 @@ struct Had {
 
 #[cfg(test)]
 thread_local! {
-    static ROOT_TABLE_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static ROOT_TABLE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ROOT_TABLE_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static ROOT_TABLE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn root_table_publication_enabled() -> bool {
