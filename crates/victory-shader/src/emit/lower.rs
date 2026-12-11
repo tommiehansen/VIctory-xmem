@@ -42,6 +42,16 @@ thread_local! {
     static FIRST_LANE_HELPER_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(all(test, windows))]
+pub(super) fn with_first_lane_literal_test<T>(enabled: bool, f: impl FnOnce() -> T) -> (T, u32) {
+    FIRST_LANE_LITERAL_TEST.with(|v| v.set(Some(enabled)));
+    FIRST_LANE_HELPER_CALLS.with(|n| n.set(0));
+    let out = f();
+    let calls = FIRST_LANE_HELPER_CALLS.with(|n| n.get());
+    FIRST_LANE_LITERAL_TEST.with(|v| v.set(None));
+    (out, calls)
+}
+
 fn literal_first_lane_on() -> bool {
     #[cfg(test)]
     if let Some(on) = FIRST_LANE_LITERAL_TEST.with(std::cell::Cell::get) {

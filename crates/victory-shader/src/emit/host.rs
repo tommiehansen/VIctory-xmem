@@ -901,8 +901,8 @@ impl Host {
                 .map_err(err)?;
             let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
             dev.CreateRenderTargetView(&target, None, rtv);
+            list.ClearRenderTargetView(rtv, &[0.0; 4], None);
             let resolved = if sample_count > 1 {
-                list.ClearRenderTargetView(rtv, &[0.0; 4], None);
                 Some(make(
                     D3D12_HEAP_TYPE_DEFAULT,
                     &tex_desc(w, h, D3D12_RESOURCE_FLAG_NONE),

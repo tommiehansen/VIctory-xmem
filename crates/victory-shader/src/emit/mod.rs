@@ -2693,6 +2693,114 @@ mod tests {
         drawn
     }
 
+    // Strict hardware readback, including triangle edges with helper lanes.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires actual D3D12 raster execution"]
+    fn pixel_first_lane_literal_native_exact() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Host::new(false).expect("actual D3D12 device");
+        let system = |name: &str, kind, interp, usage| SigElement {
+            name: name.into(), index: 0, kind, comp: 9, interp, row: Some(0),
+            col: 0, cols: 4, usage, half: false,
+        };
+        let isg1 = container::signature(&[system("SV_Position", 3, 4, 3)], true);
+        let osg1 = container::signature(&[system("SV_Target", 16, 0, 15)], false);
+        let bytes = crate::dxbc::build(&[(FourCC::ISG1, &isg1), (FourCC::OSG1, &osg1)]);
+        let c = Container::parse(&bytes).unwrap();
+        let swizzle = |dst: u32, src: u32, pattern: u32| {
+            [0xD800_0000 | 0x35 << 18 | 0x8000 | pattern, dst << 24 | src]
+        };
+        let mut total = 0usize;
+        for (name, producer, literal, edge) in [
+            ("literal", vec![0x7E02_02FFu32, 0x3F800000], Some(1.0f32), false),
+            ("literal_after_position", vec![0x7E02_0302, 0x7E02_02FF, 0x40000000], Some(2.0), false),
+            ("varying_position", vec![0x7E02_0302], None, false),
+            ("edge_derivative", vec![0x7E02_02FF, 0x40000000], Some(2.0), true),
+        ] {
+            let mut words = vec![0xBEFC_0380u32];
+            words.extend(producer);
+            words.extend([0x7E0E_0501, 0x7E0C_0207]); // first lane s7, then v6
+            words.extend([0x7E0E_02FF, 0x3F800000]); // alpha = 1.0
+            if edge {
+                words.extend(swizzle(4, 2, 0xB1));
+                words.extend(swizzle(5, 3, 0x4E));
+                words.extend([0x0808_0504, 0x080A_0705, 0xF800_180F, 0x0706_0504]);
+            } else {
+                words.extend([0xF800_180F, 0x0706_0606]);
+            }
+            words.push(0xBF81_0000);
+            let mut native = emit_native(&words, 1 << 1 | 1 << 8 | 1 << 9);
+            native.vgprs = 8;
+            let p = ir::build(&native.patched_code(), native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let shaders = [false, true].map(|enabled| {
+                let (r, calls) = super::lower::with_first_lane_literal_test(enabled, ||
+                    emit(&c, &native, &p, &st, &io, &res));
+                let shader = r.expect("native pixel lowering");
+                assert_eq!(calls, if enabled && literal.is_some() { 0 } else { 1 }, "{name}");
+                validate(&shader);
+                shader
+            });
+            if literal.is_some() {
+                assert_ne!(shaders[0].dxil, shaders[1].dxil, "{name}");
+            } else {
+                assert_eq!(shaders[0].dxil, shaders[1].dxil, "{name}");
+            }
+            let ms = triangle_mesh_to(TRIANGLE, if edge { 1.3 } else { 4.0 }).unwrap();
+            let pipelines = shaders.each_ref().map(|ps| {
+                let root = host.root_signature_for(&[
+                    (&ms, D3D12_SHADER_VISIBILITY_MESH), (ps, D3D12_SHADER_VISIBILITY_PIXEL),
+                ]).expect("root signature");
+                let pso = host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil).expect("actual mesh/pixel pipeline");
+                (root, pso)
+            });
+            for size in [16u32, 31] {
+                let draw = |arm: usize| {
+                    let (root, pso) = &pipelines[arm];
+                    host.draw(root, pso, &Draw {
+                        roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
+                        textures: &[], samplers: &[], vertices: &[], stride: 0,
+                        size: (size, size), mesh_groups: 1,
+                    }).expect("actual raster readback").into_iter().map(|t| t.map(f32::to_bits)).collect::<Vec<_>>()
+                };
+                let a = draw(0);
+                let b = draw(1);
+                assert_eq!(a.len(), (size * size) as usize);
+                assert_eq!(a, b, "{name} size={size}: A/B readback");
+                let mut covered = 0usize;
+                for (i, t) in a.iter().enumerate() {
+                    if t[3] == 0 {
+                        assert!(edge && *t == [0; 4], "{name} uncovered {i}");
+                        continue;
+                    }
+                    assert_eq!(t[3], 1.0f32.to_bits());
+                    covered += 1;
+                    if let Some(v) = literal {
+                        let bits = v.to_bits();
+                        let expected = if edge {
+                            let x: f32 = if i % size as usize % 2 == 0 { 1.0 } else { -1.0 };
+                            let y: f32 = if i / size as usize % 2 == 0 { 1.0 } else { -1.0 };
+                            [x.to_bits(), y.to_bits(), bits, 1.0f32.to_bits()]
+                        } else { [bits, bits, bits, 1.0f32.to_bits()] };
+                        assert_eq!(*t, expected, "{name} size={size} pixel={i}");
+                    }
+                }
+                assert!(covered > 0 && (!edge || covered < a.len()));
+                total += a.len();
+                println!("FIRSTLANE_RASTER_EXACT case={name} size={size} pixels={} covered={covered}", a.len());
+            }
+        }
+        assert_eq!(total, 4868);
+        println!("FIRSTLANE_RASTER_PASS cases=8 pixels={total}");
+    }
+
     #[test]
     #[cfg(windows)]
     fn b9_sample_coverage_translated_exact() {
