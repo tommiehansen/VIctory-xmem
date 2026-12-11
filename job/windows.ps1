@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = '5f269e737162d1cf56a6c94db040f3d9e16751d5'
+$base = 'cea2931e83fee90ad805dae9f8248c53b416faf5'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-smem-native'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -12,7 +12,9 @@ git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
 $expected = @{
 	'crates/victory-shader/src/emit/host.rs' = '9296d334c4f868737d511d32e3580f9ca32c873a'
-	'crates/victory-shader/src/emit/raw_load_tests.rs' = '6fa47a38d75d4c9f40f4af32b603c4f5dc7c378b'
+	'crates/victory-shader/src/emit/raw_load_tests.rs' = '3c856c154dec4eddb7aa4029fce8e1e5afcefc67'
+	'crates/victory-shader/src/emit/mod.rs' = '5bd01ac199f647360b5caf60bc8cb234dfb3815c'
+	'crates/victory-shader/src/emit/wide_smem_fixture.rs' = '4f2041cc44ba86c6cadc43f81fed29814aa4de71'
 }
 foreach ($p in $expected.Keys) {
 	if ((git -C $root rev-parse "HEAD:$p").Trim() -ne $expected[$p]) { throw "source blob mismatch: $p" }
