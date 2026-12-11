@@ -8553,11 +8553,15 @@ void main(){output.Store(at*4,input.Load(0));}
                 let mut ns=[0u128;6];
                 let mut hits=[0usize;6];
                 for (i,arm) in order.into_iter().enumerate() {
-                    let result=run(arm==1);
-                    ns[i]=result.0;
-                    hits[i]=result.1;
+                    // Independent fenced runs; keep every individual readback and
+                    // activation assertion. Aggregate eight samples to reduce jitter.
+                    for _ in 0..8 {
+                        let result=run(arm==1);
+                        ns[i]+=result.0;
+                        hits[i]+=result.1;
+                    }
                 }
-                println!("ROOT_TABLE_CURRENT_BLOCK kind=table case={case} block={block} order={order:?} ns={ns:?} hits={hits:?} exact=1");
+                println!("ROOT_TABLE_CURRENT_BLOCK kind=table case={case} block={block} order={order:?} ns={ns:?} hits={hits:?} repeats=8 exact=1");
             }
         }
     }
@@ -8706,11 +8710,15 @@ void main(){
                 let mut ns=[0u128;6];
                 let mut hits=[0usize;6];
                 for (i,arm) in order.into_iter().enumerate() {
-                    let result=run(arm==1);
-                    ns[i]=result.0;
-                    hits[i]=result.1;
+                    // Independent fenced runs; keep every individual readback and
+                    // activation assertion. Aggregate eight samples to reduce jitter.
+                    for _ in 0..8 {
+                        let result=run(arm==1);
+                        ns[i]+=result.0;
+                        hits[i]+=result.1;
+                    }
                 }
-                println!("ROOT_TABLE_CURRENT_BLOCK kind=uav case={case} block={block} order={order:?} ns={ns:?} hits={hits:?} exact=1");
+                println!("ROOT_TABLE_CURRENT_BLOCK kind=uav case={case} block={block} order={order:?} ns={ns:?} hits={hits:?} repeats=8 exact=1");
             }
         }
     }
