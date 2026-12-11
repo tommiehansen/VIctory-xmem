@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = '8c4186f9cbb1d0db3e32dc07ba585fec8ec2a2fe'
+$base = 'd431141724a4a13ebfe06578fa20b00ec08228a6'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-wide-cbv-current'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -11,8 +11,9 @@ git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-x
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
 $expected = @{
+	'crates/victory-shader/src/emit/host.rs' = '9296d334c4f868737d511d32e3580f9ca32c873a'
 	'crates/victory-shader/src/emit/bitcode.rs' = '2ffd753ff4a8876987928482021ebaccd730fbdc'
-	'crates/victory-shader/src/emit/valu_tests.rs' = '526c8699629ddddfd1a0db7d7bc990c9f52ee179'
+	'crates/victory-shader/src/emit/valu_tests.rs' = '372b4f59afe475c12de85df6e77c178a7a11024f'
 	'crates/victory-shader/src/emit/mod.rs' = '0ce74475205c95ae07ce703a5aa773b0c4f89b2c'
 	'crates/victory-shader/src/emit/lower.rs' = '46a6a3cd3314006f4f6517ce8b0107bbfb354723'
 }
