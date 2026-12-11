@@ -103,6 +103,8 @@ mod permlane_tests;
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod raw_load_tests;
+#[cfg(test)]
+mod wide_smem_fixture;
 #[cfg(all(test, windows))]
 mod rayquery_tests;
 pub mod loop_probe;
