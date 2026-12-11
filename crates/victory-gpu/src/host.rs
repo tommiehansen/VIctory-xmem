@@ -1951,8 +1951,17 @@ static PRELUDE_POOL: Mutex<Vec<Pooled>> = Mutex::new(Vec::new());
 pub(crate) static PRELUDE_POOL_STATS: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
-fn take_prelude(host: &Host) -> Option<Pooled> {
+// The removal sentinel is not a completed fence, including for preludes.
+fn prelude_completed(host: &Host) -> u64 {
     let completed = unsafe { host.fence.GetCompletedValue() };
+    if completed == u64::MAX {
+        fail(format_args!("host GPU removed before prelude reuse"));
+    }
+    completed
+}
+
+fn take_prelude(host: &Host) -> Option<Pooled> {
+    let completed = prelude_completed(host);
     let taken = {
         let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.iter()
@@ -1987,7 +1996,7 @@ fn take_preludes(host: &Host, count: usize) -> Vec<(Pooled, bool)> {
     if count == 0 {
         return Vec::new();
     }
-    let completed = unsafe { host.fence.GetCompletedValue() };
+    let completed = prelude_completed(host);
     let mut out = Vec::with_capacity(count);
     {
         let mut pool = PRELUDE_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -3494,6 +3503,9 @@ fn relay_spent(which: usize, from: crate::clock::Instant) -> crate::clock::Insta
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
+    if completed == u64::MAX {
+        return 0;
+    }
     line.iter()
         .position(|f| f.is_some_and(|f| f > completed))
         .unwrap_or(line.len())
@@ -3513,7 +3525,8 @@ mod relay_tests {
         assert_eq!(landable(&line, 4), 0);
         assert_eq!(landable(&line, 5), 3);
         assert_eq!(landable(&line, 6), 5);
-        assert_eq!(landable(&line, u64::MAX), 5);
+        assert_eq!(landable(&line, u64::MAX), 0);
+        assert_eq!(landable(&[None, None], u64::MAX), 0);
         // Signals with no flight ahead land at once; behind one they wait.
         assert_eq!(landable(&[None, None], 0), 2);
         assert_eq!(landable(&[None, Some(9), None], 8), 1);
@@ -4392,6 +4405,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
+                if completed == u64::MAX {
+                    // Report outside the line lock; do not drain any items.
+                    break Err(u64::MAX);
+                }
                 let n = landable(&fences, completed);
                 if n == 0 {
                     // The first thing is a flight the card has not run.
@@ -4412,17 +4429,22 @@ fn relay_worker() {
         match next {
             Ok(items) => host.relay_land(items),
             Err(target) => {
+                if target == u64::MAX {
+                    fail(format_args!("host GPU removed before flight landing"));
+                }
                 let waiting = crate::clock::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
                 let waited = unsafe {
                     host.fence.SetEventOnCompletion(target, event).map(|()| {
-                        WaitForSingleObject(event, INFINITE);
+                        WaitForSingleObject(event, INFINITE)
                     })
                 };
-                if waited.is_err() {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                match waited {
+                    Ok(WAIT_OBJECT_0) => {}
+                    Ok(status) => fail(format_args!("host relay fence wait failed ({status:?})")),
+                    Err(e) => fail(format_args!("host relay fence event failed ({e})")),
                 }
                 RELAY_STATS[2].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
@@ -5656,13 +5678,16 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
-            if signalled.is_ok() {
-                FENCE_SENT.fetch_max(*submitted, Ordering::Release);
-                for list in runs {
-                    let (ua, uu, aa, au) = list.take_vsharp_rings_submitted();
-                    if (ua | uu | aa | au) != 0 {
-                        crate::records::on_list_vsharp_submitted(ua, uu, aa, au, *submitted);
-                    }
+            if let Err(e) = signalled {
+                fail(format_args!(
+                    "a submission sent ahead could not be followed by a signal ({e})"
+                ));
+            }
+            FENCE_SENT.fetch_max(*submitted, Ordering::Release);
+            for list in runs {
+                let (ua, uu, aa, au) = list.take_vsharp_rings_submitted();
+                if (ua | uu | aa | au) != 0 {
+                    crate::records::on_list_vsharp_submitted(ua, uu, aa, au, *submitted);
                 }
             }
             #[cfg(feature = "diagnostics")]
@@ -5670,15 +5695,8 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp);
             self.card_sent();
-            preludes_sent(pooled, *submitted, unsafe {
-                self.fence.GetCompletedValue()
-            });
+            preludes_sent(pooled, *submitted, prelude_completed(self));
             stage.next("submit: noting what is in the air");
-            if let Err(e) = signalled {
-                fail(format_args!(
-                    "a submission sent ahead could not be followed by a signal ({e})"
-                ));
-            }
             split.part(split::SEND);
             for list in runs {
                 texture_back_ranges.extend(

@@ -318,4 +318,78 @@ mod tests {
         assert_eq!(LIVE.load(Ordering::Acquire), before);
     }
 
+
+    #[test]
+    #[ignore = "requires isolated native D3D12 host and automatic list recycler"]
+    fn snapshot_retained_until_detached_flight_recycled() {
+        use std::time::{Duration, Instant};
+        use super::super::{fence_completed, fence_sent, submissions, BURY_LAG};
+
+        let host = super::super::host().expect("requires D3D12");
+        let list = host.new_list().unwrap();
+        let data: Vec<u8> = (0..65536).map(|i| (i ^ (i >> 5)) as u8).collect();
+        let before = LIVE.load(Ordering::Acquire);
+        let snap = Snapshot::capture(host, &data).unwrap();
+        let weak = Arc::downgrade(&snap.0);
+        let back = host.read_back_buffer(data.len() as u64).unwrap();
+        unsafe { assert!(snap.record_copy(&list, &back, 0, 0, data.len())); }
+        drop(snap);
+        list.close();
+        let (stop, watch) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if watch.recv_timeout(Duration::from_secs(30)).is_err() {
+                eprintln!("detached flight recycling timed out");
+                std::process::abort();
+            }
+        });
+        let (started_before, finished_before) = submissions();
+        assert_eq!(started_before, finished_before);
+        let gate: ID3D12Fence = unsafe {
+            host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()
+        };
+        unsafe { host.queue.Wait(&gate, 1).unwrap(); }
+        let sent_before = fence_sent();
+        host.execute_parts(vec![crate::list::Detached::from_host_for_test(list)], vec![0], &[]);
+        let (number, finished) = submissions();
+        let sent = fence_sent();
+        let completed = fence_completed();
+        let pending = number > started_before && finished < number &&
+            sent > sent_before && completed != u64::MAX && completed < sent;
+        let retained = weak.upgrade().is_some() &&
+            LIVE.load(Ordering::Acquire) == before + GRANULE;
+        if unsafe { gate.Signal(1) }.is_err() { std::process::abort(); }
+        super::super::settle_for_fence();
+        assert!(fence_completion_proven(fence_completed(), sent,
+            unsafe { host.device.GetDeviceRemovedReason() }.is_ok()));
+        assert!(submissions().1 >= number);
+        assert!(pending && retained);
+        // The normal lag still owns the detached recording after landing.
+        assert!(weak.upgrade().is_some());
+        unsafe {
+            let mut ptr = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut ptr)).unwrap();
+            assert!(!ptr.is_null());
+            let exact = std::slice::from_raw_parts(ptr.cast::<u8>(), data.len()) == data.as_slice();
+            back.Unmap(0, None);
+            assert!(exact);
+        }
+        // Advance the actual relay's landed backlog without bypassing its
+        // normal lag or directly resetting the detached recording.
+        let empty = host.new_list().unwrap();
+        empty.close();
+        for _ in 0..=BURY_LAG {
+            assert_ne!(host.execute_own(&empty), 0);
+            super::super::settle_for_fence();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while weak.upgrade().is_some() {
+            if Instant::now() >= deadline { std::process::abort(); }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(LIVE.load(Ordering::Acquire), before);
+        empty.reset();
+        stop.send(()).unwrap();
+        watchdog.join().unwrap();
+    }
+
 }
