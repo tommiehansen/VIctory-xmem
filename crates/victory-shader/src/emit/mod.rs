@@ -325,6 +325,7 @@ pub fn wide_scalar_cbv_rows() -> bool {
 #[cfg(test)]
 thread_local! {
     static TEST_WIDE_SCALAR_CBV_ROWS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_WIDE_SCALAR_CBV_BATCHES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Group consecutive guest loads only where their page and guard are proven.

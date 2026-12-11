@@ -3252,3 +3252,128 @@ fn rdna_nan_guard_color16_and_color32_match_integer_path() {
         assert_eq!(a, b, "Color32 mismatch for {c:#010x?}: int={a:#010x?}, rdna={b:#010x?}");
     }
 }
+
+// count, static byte offset, mode (0: aligned dynamic, 1: unknown, 2: constant)
+const WIDE_CBV_CURRENT_CASES: [(u32,u32,u32);10] = [
+    (4,0,0), (4,4,0), (4,12,0), (8,0,0), (16,0,0), (4,0,1), (4,4,2), (16,4,0), (16,0,1), (16,12,0),
+];
+
+fn wide_cbv_current_shader(case: usize) -> HostShader {
+    let (count,offset,mode) = WIDE_CBV_CURRENT_CASES[case];
+    let mut words = vec![
+        s_mov_b32(5,128),
+        0xF4080202, 0xFA000000, // CBV descriptor at table offset 0
+        0xF4080302, 0xFA000040, // UAV descriptor at table offset 64
+        0xBF8CC07F,
+    ];
+    if mode == 0 {
+        words.push(sop2(0x1e,6,0,132)); // s6 = s0 << 4
+    }
+    let soffset = match mode { 0=>6, 1=>0, _=>125 };
+    let opcode = match count {4=>0xa,8=>0xb,16=>0xc,_=>unreachable!()};
+    words.extend([0xF4000000 | opcode << 18 | 16 << 6 | 4, soffset << 25 | offset]);
+    words.push(0xBF8CC07F);
+    for k in 0..count {
+        words.push(vop1(1,1,sgpr(16+k as u8)));
+        words.extend(buffer_store_dword(1,12,(k*4) as u16));
+    }
+    words.push(S_ENDPGM);
+    let native = NativeProgram {
+        stage: HwStage::Cs, wave64: false, vgprs: 8,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords:0, sgprs:4,
+                base_register:0, user_data:0, slot:0 },
+            RootParam { root: RootType::Table, table_offset_dwords:0, sgprs:1,
+                base_register:0, user_data:4, slot:1 },
+        ],
+        used: vec![
+            UsedResource { kind:ResourceType::Cbv, root:RootType::Table, table_offset_dwords:0,
+                lower_bound:0, stride:0, dwords:4, user_data:4, slot:1 },
+            UsedResource { kind:ResourceType::Uav, root:RootType::Table, table_offset_dwords:16,
+                lower_bound:0, stride:0, dwords:4, user_data:4, slot:1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2:5<<1, threads:[1,1,1] }),
+        code: words.iter().flat_map(|w|w.to_le_bytes()).collect(),
+    };
+    let p=ir::build(&native.code,native.wave64,native.vgprs).unwrap();
+    let st=structure::structure(&p).unwrap();
+    let res=resource::track(&p,&native.layout,native.stage,Some(&st)).unwrap();
+    let io=io::raise(&p,&native).unwrap();
+    super::shader::RECORDS_HERE.set(Some(0));
+    super::shader::RAW_VIEWS_HERE.set(Some(0));
+    let l=lower::lower(&lower::Parts {
+        native:&native,p:&p,st:&st,io:&io,res:&res,inputs:vec![],outputs:vec![],
+        prims:vec![],mesh_stride:0,
+    });
+    super::shader::RECORDS_HERE.set(None);
+    super::shader::RAW_VIEWS_HERE.set(None);
+    let l=l.unwrap();
+    let shader=HostShader {
+        stage:HwStage::Cs,dxil:l.dxil,user_data:l.user_data,samplers:l.samplers,
+        static_samplers:vec![],root_cbvs:l.root_cbvs,root_srvs:l.root_srvs,
+        root_uavs:l.root_uavs,root_indexed_views:res.root_indexed_views,half_views:l.half_views,
+    };
+    if let Ok(mut v)=validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        v.validate(&mut shader.dxil.clone()).expect("DXIL validation");
+    }
+    shader
+}
+
+#[test]
+#[ignore = "actual WARP wide scalar CBV exact and wrap differential"]
+fn wide_scalar_cbv_current_exact() {
+    let _one=ONE_AT_A_TIME.lock().unwrap_or_else(|e|e.into_inner());
+    let host=Host::new(true).expect("WARP required");
+    let data:Vec<u32>=(0..256u32).map(|i|i.wrapping_mul(0x9e3779b9)^0x1234abcd).collect();
+    let mut arms=0;
+    let mut words=0;
+    let mut valid=0;
+    let mut wrapped=0;
+    for (case,&(count,offset,mode)) in WIDE_CBV_CURRENT_CASES.iter().enumerate() {
+        let expected=if count==16 && mode==0 {(offset+4*(count-1))/16+1} else {0};
+        super::TEST_WIDE_SCALAR_CBV_ROWS.set(Some(false));
+        super::TEST_WIDE_SCALAR_CBV_BATCHES.set(0);
+        let baseline=wide_cbv_current_shader(case);
+        assert_eq!(super::TEST_WIDE_SCALAR_CBV_BATCHES.get(),0);
+        super::TEST_WIDE_SCALAR_CBV_ROWS.set(Some(true));
+        super::TEST_WIDE_SCALAR_CBV_BATCHES.set(0);
+        let candidate=wide_cbv_current_shader(case);
+        assert_eq!(super::TEST_WIDE_SCALAR_CBV_BATCHES.get(),expected,"case={case} activation");
+        super::TEST_WIDE_SCALAR_CBV_ROWS.set(None);
+        if expected==0 {assert_eq!(baseline.dxil,candidate.dxil,"fallback DXIL case={case}");}
+        let (r0,p0)=host.compute_pipeline(&baseline).expect("baseline pipeline");
+        let (r1,p1)=host.compute_pipeline(&candidate).expect("candidate pipeline");
+        for input in (0..16u32).chain([0x0fff_fffb,0x0fff_fffc,0x0fff_fffd,0x0fff_fffe,0x0fff_ffff,0x10000000,0x10000001]) {
+            let value=if mode==1 {(input&15)*4} else {input};
+            let byte=offset.wrapping_add(match mode {0=>input.wrapping_mul(16),1=>value,_=>0});
+            let nrows=((byte&15)+4*(count-1))/16+1;
+            if expected>0 && byte>>4>0x0fff_ffff-(nrows-1) {wrapped+=1;}
+            let mut reference=None;
+            for (shader,root,pso) in [(&baseline,&r0,&p0),(&candidate,&r1,&p1)] {
+                let mut ud=vec![0u32;shader.user_data_dwords() as usize];
+                for u in &shader.user_data {
+                    if u.root==RootType::Constants && u.dword==0 {ud[u.index as usize]=value;}
+                }
+                let out=host.dispatch(root,pso,&Dispatch {
+                    roots:vec![(0,Root::Constants(ud))],
+                    views:&[View::Cbv(&data),View::Cbv(&data),View::RawUav(count)],
+                    samplers:&[],groups:[1,1,1],
+                }).expect("dispatch");
+                assert_eq!(out[0].len(),count as usize);
+                for k in 0..count {
+                    let at=(byte.wrapping_add(4*k)/4) as usize;
+                    if at<data.len() {
+                        assert_eq!(out[0][k as usize],data[at],"case={case} input={input:#x} k={k}");
+                        valid+=1;
+                    }
+                }
+                if let Some(ref old)=reference {assert_eq!(&out[0],old,"paired wrap/OOB");words+=count;} else {reference=Some(out[0].clone());}
+                arms+=1;
+            }
+        }
+        println!("WIDE_CBV_CURRENT_EXACT case={case} rows={expected}");
+    }
+    assert_eq!(arms,460);
+    assert_eq!(wrapped,11);
+    println!("WIDE_CBV_CURRENT_COMPLETE arms={arms} paired_words={words} valid_words={valid} wrapped_cases={wrapped}");
+}

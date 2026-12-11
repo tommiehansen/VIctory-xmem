@@ -11319,6 +11319,8 @@ impl<'a> Lower<'a> {
                         arms.push(values);
                     }
                     self.cur = join;
+                    #[cfg(test)]
+                    super::TEST_WIDE_SCALAR_CBV_BATCHES.set(super::TEST_WIDE_SCALAR_CBV_BATCHES.get() + nrows);
                     for k in 0..count {
                         let phi = self.s.m.phi(join, self.s.t.i32);
                         self.s.m.set_phi(phi, vec![(arms[0][k as usize], linear), (arms[1][k as usize], wrapping)]);
