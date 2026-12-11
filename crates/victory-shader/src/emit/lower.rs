@@ -36,6 +36,12 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(test)]
+std::thread_local! {
+    static FIRST_LANE_CENSUS: std::cell::Cell<(u32, u32)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -8216,6 +8222,11 @@ impl<'a> Lower<'a> {
         if !self.s.pixel {
             return (first, any);
         }
+        #[cfg(test)]
+        FIRST_LANE_CENSUS.with(|counts| {
+            let (plain, guarded) = counts.get();
+            counts.set(if guard.is_some() { (plain, guarded + 1) } else { (plain + 1, guarded) });
+        });
         let helper = self.helper_lane();
         let c = self.cur;
         let yes = self.s.m.bool(true);
@@ -21262,6 +21273,40 @@ mod tests {
         });
         super::super::bitcode::EVAL_INPUTS.with(|i| *i.borrow_mut() = None);
         l
+    }
+
+    // baseline census: no helper bypass or uniformity assumptions
+    #[test]
+    fn pixel_first_lane_helper_census() {
+        let cases = [
+            ("literal", vec![0x7E02_0287u32]),
+            ("position", vec![0x7E02_0302u32]),
+            ("overwritten", vec![0x7E02_0287u32, 0x7E02_0302]),
+            ("constant_after_position", vec![0x7E02_0302u32, 0x7E02_0287]),
+        ];
+        for (name, mut words) in cases {
+            words.extend_from_slice(&[
+                0x7E0E_0501, // v_readfirstlane_b32 s7, v1
+                0x7E06_0207, // v_mov_b32 v3, s7
+                0xF800_180F, 0x0303_0303, // exp mrt0 v3, v3, v3, v3
+                S_ENDPGM,
+            ]);
+            FIRST_LANE_CENSUS.with(|c| c.set((0, 0)));
+            let sig = vec![ps_element("SV_Position", 3, 9, 4, 0, 4)];
+            let lowered = lower_pixel(&words, 0x8002, vec![], sig, None,
+                |op, a| match (op, a) {
+                    ("dx.op.loadInput.f32", [0, 0, 0, _]) => Some(u64::from(5.5f32.to_bits())),
+                    ("dx.op.loadInput.f32", [0, 0, 1, _]) => Some(u64::from(7.5f32.to_bits())),
+                    _ => None,
+                }).expect("decoded pixel first-lane control");
+            let (plain, guarded) = FIRST_LANE_CENSUS.with(|c| c.get());
+            if matches!(name, "position" | "overwritten") {
+                assert!(plain + guarded > 0, "varying control must reach helper path");
+                assert!(lowered.wave_ops);
+            }
+            println!("FIRSTLANE_HELPER_CENSUS case={name} plain={plain} guarded={guarded} wave_ops={}", lowered.wave_ops);
+        }
+        println!("FIRSTLANE_HELPER_COMPLETE cases=4");
     }
 
     /// A pixel input signature element (`kind` 3 `SV_Position`, 13 `SV_IsFrontFace`, 0 an
