@@ -4692,13 +4692,8 @@ fn direct_twin_current_exact() {
     let blocks = if physical { 12 } else { 1 };
     for format in [28u32, 71] {
         for width in [256u32, 1024, 2048] {
-            let desc = crate::resource::ResourceDesc {
-                dimension: 3, alignment: 0, width: width.into(), height: width,
-                depth_or_array_size: 2, mip_levels: 3, format,
-                sample_count: 1, sample_quality: 0, layout: 0, flags: 0,
-            };
-            let src = crate::resource::HostTexture::test_twin_backing(&desc, false, false).unwrap();
-            let dst = crate::resource::HostTexture::test_twin_backing(&desc, false, false).unwrap();
+            let src = crate::resource::HostTexture::test_twin_backing(width, format, false, false).unwrap();
+            let dst = crate::resource::HostTexture::test_twin_backing(width, format, false, false).unwrap();
             assert!(src.independently_committed && dst.independently_committed);
             let d = unsafe { src.texture.GetDesc() };
             assert_eq!(d.Format, DXGI_FORMAT(format as i32));
@@ -4725,7 +4720,7 @@ fn direct_twin_current_exact() {
             let (again,made) = twin_buffer(host,key,&src,&dst,3).unwrap();
             assert!(!made && Arc::ptr_eq(&again,&cached));
             assert!(twin_buffer(host,key,&src,&dst,1).is_none());
-            let replacement = crate::resource::HostTexture::test_twin_backing(&desc,false,false).unwrap();
+            let replacement = crate::resource::HostTexture::test_twin_backing(width, format,false,false).unwrap();
             let (changed,made) = twin_buffer(host,key,&src,&replacement,3).unwrap();
             assert!(made && !Arc::ptr_eq(&changed,&cached) && changed.to == replacement.serial);
             TWINS.lock().unwrap().as_mut().unwrap().remove(&key);

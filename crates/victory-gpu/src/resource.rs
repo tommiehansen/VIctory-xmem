@@ -4430,9 +4430,14 @@ fn host_bytes(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) ->
 #[cfg(windows)]
 impl HostTexture {
     #[cfg(test)]
-    pub(crate) fn test_twin_backing(desc: &ResourceDesc, reserved: bool, allow_pool: bool) -> Option<std::sync::Arc<Self>> {
+    pub(crate) fn test_twin_backing(width: u32, format: u32, reserved: bool, allow_pool: bool) -> Option<std::sync::Arc<Self>> {
+        let desc = ResourceDesc {
+            dimension: 3, alignment: 0, width: width.into(), height: width,
+            depth_or_array_size: 2, mip_levels: 3, format,
+            sample_count: 1, sample_quality: 0, layout: 0, flags: 0,
+        };
         let (texture, castable, casts, state, independently_committed) =
-            host_texture_in(desc, 0, std::ptr::null(), reserved, true, allow_pool, &[])?;
+            host_texture_in(&desc, 0, std::ptr::null(), reserved, true, allow_pool, &[])?;
         let mut copy = Self::new(texture, state.unwrap_or(0));
         copy.castable_r9g9b9e5 = castable;
         copy.casts = casts;
