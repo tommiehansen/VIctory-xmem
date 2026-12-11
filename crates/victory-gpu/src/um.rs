@@ -2437,7 +2437,11 @@ mod tests {
         let um = get().expect("requires actual unified memory");
         assert!(um.paging() && demand::on());
         let host = crate::host::host().expect("requires D3D12");
-        let bytes = 4 << 20;
+        let mib = std::env::var("SGM_INDEX_RASTER_MIB").ok().map(|v| v.parse::<usize>().unwrap()).unwrap_or(4);
+        assert!([4, 16, 64].contains(&mib));
+        let repeats = std::env::var("SGM_INDEX_RASTER_REPEATS").ok().map(|v| v.parse::<usize>().unwrap()).unwrap_or(1);
+        assert!((1..=16).contains(&repeats));
+        let bytes = mib << 20;
         let (id, _) = pool(bytes as u64, false, true).expect("physical pool");
         let window = pool_to_card(id).expect("64 KiB demand conversion");
         assert!(is_demand_pool(id));
@@ -2568,6 +2572,8 @@ float lit(V v) : SV_Target { return v.value; }
         let rtv = host.rtv(Some(&target), None);
         let list = host.new_list().unwrap();
         crate::pipeline::with_host_pipeline_for_test(pipe, |pipeline| {
+            let mut retained = None;
+            for round in 0..repeats {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
             state.set_topology(&list, 4);
@@ -2579,10 +2585,15 @@ float lit(V v) : SV_Target { return v.value; }
                 state.set_index_buffer(Some(&crate::draw::IndexView::for_test(
                     at as u64, bytes as u32, format.0 as u32)));
             };
+            let begin = Instant::now();
             bind(&mut state, aliases[0]);
+            let mut first_record_ns = 0;
+            let mut intermediate_ready_ns = 0;
             for draw in 0..draws {
-                if draw == 4 {
+                if draw == 4 && round == 0 {
+                    let ready = Instant::now();
                     assert_residency(false);
+                    intermediate_ready_ns = ready.elapsed().as_nanos();
                 }
                 // Three distinct index offsets; the second reuses the cached binding.
                 // The fourth rebinds the other alias and draws the first offset again.
@@ -2599,6 +2610,7 @@ float lit(V v) : SV_Target { return v.value; }
                 } else {
                     state.draw_indexed(&list, 3, 1, (page * K64 / stride) as u32, 0, 0);
                 }
+                if draw == 0 { first_record_ns = begin.elapsed().as_nanos(); }
                 let from = D3D12_TEXTURE_COPY_LOCATION {
                     pResource: unsafe { std::mem::transmute_copy(&target) },
                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -2622,11 +2634,17 @@ float lit(V v) : SV_Target { return v.value; }
                 }
             }
             list.close();
+            let record_ns = begin.elapsed().as_nanos();
             // The direct-only path stays bounded. Unknown indirect counts
             // must instead promote the complete cached index view.
+            let ready = Instant::now();
             assert_residency(indirect);
-            let hold = hold_window(window, bytes);
+            let ready_ns = ready.elapsed().as_nanos();
+            if retained.is_none() { retained = Some(hold_window(window, bytes)); }
+            let execute = Instant::now();
             host.execute(&[&list]);
+            let execute_ns = execute.elapsed().as_nanos();
+            let total_ns = begin.elapsed().as_nanos();
             unsafe {
                 let mut ptr = std::ptr::null_mut();
                 back.Map(0, None, Some(&mut ptr)).unwrap();
@@ -2641,8 +2659,12 @@ float lit(V v) : SV_Target { return v.value; }
                 }
                 back.Unmap(0, None);
             }
-            drop(hold);
             list.reset();
+            if repeats > 1 {
+                println!("SGM_INDEX_RASTER_TIMING bounded={bounded} stride={stride} mib={mib} indirect={indirect} round={round} first_record_ns={first_record_ns} record_ns={record_ns} intermediate_ready_ns={intermediate_ready_ns} ready_ns={ready_ns} execute_ns={execute_ns} total_ns={total_ns} pixels={} promoted_bytes={} exact=1", draws * 16, if indirect || !bounded { bytes } else { pages.len() * K64 });
+            }
+            }
+            drop(retained);
         });
         drop(list);
         pool_gone(id);
