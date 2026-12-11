@@ -1714,6 +1714,42 @@ mod x86 {
         }
     }
 
+    #[target_feature(enable = "bmi2,sse4.1,ssse3")]
+    unsafe fn pack_bc7_grouped(ep: &Bc7Ep, ix: &Bc7Ix, layout: &Bc7Pack, out: &mut [u8]) {
+        let g = &layout.grouped;
+        let pair = |row: usize, channel: usize| {
+            u64::from(ep.rows[row][2 * channel])
+                | (u64::from(ep.rows[row][2 * channel + 1]) << 16)
+        };
+        let pair01 = |channel| pair(0, channel) | (pair(1, channel) << 32);
+        let mut value = u128::from(g.header);
+        for &(channel, mask, third, at) in &g.groups[..g.count] {
+            let channel = usize::from(channel);
+            let mut field = _pext_u64(pair01(channel), mask);
+            if third != 0 {
+                field |= _pext_u64(pair(2, channel), u64::from(third)) << mask.count_ones();
+            }
+            value |= u128::from(field) << at;
+        }
+        if g.p_mask != 0 || g.p_third != 0 {
+            let mut field = _pext_u64(pair01(0), g.p_mask);
+            if g.p_third != 0 {
+                field |= _pext_u64(pair(2, 0), u64::from(g.p_third)) << g.p_mask.count_ones();
+            }
+            value |= u128::from(field) << g.p_at;
+        }
+        for &(set, bits, at, second, third) in &layout.sets[..usize::from(layout.counts[3])] {
+            // SAFETY: the caller checked the SIMD features.
+            let codes = unsafe { low_bytes(ix.ix[usize::from(set)].as_ptr()) };
+            let codes = _mm_and_si128(codes, _mm_set1_epi8((1 << bits) - 1));
+            let field = unsafe { anchored(pack_codes(codes, bits), bits, second, third) };
+            if at < 128 {
+                value |= u128::from(field) << at;
+            }
+        }
+        out.copy_from_slice(&value.to_le_bytes());
+    }
+
     /// A BC6H block: the mode's runs, then the indices.
     #[target_feature(enable = "sse4.1,ssse3")]
     unsafe fn pack_bc6(
@@ -1779,8 +1815,34 @@ mod x86 {
         (x | x >> 15) as u16
     }
 
+    // The low five control bits select the endpoint precision, including rotation.
+    const BC7_ENDPOINT_SCALE: [[u16; 8]; 32] = {
+        let mut table = [[0; 8]; 32];
+        let mut code = 0;
+        while code < 32 {
+            let mode = code & 7;
+            let rot = if mode == 4 || mode == 5 { code >> 3 } else { 0 };
+            let mut prec = BC7_BITS[mode];
+            if rot != 0 {
+                let p = prec[rot - 1];
+                prec[rot - 1] = prec[3];
+                prec[3] = p;
+            } else if matches!(mode, 0 | 1 | 3 | 6 | 7) {
+                prec[0] += 1;
+            }
+            let mut lane = 0;
+            while lane < 8 {
+                let p = prec[lane / 2];
+                table[code][lane] = if p == 0 { 0 } else { 1 << (16 - p) };
+                lane += 1;
+            }
+            code += 1;
+        }
+        table
+    };
+
     /// [`bc7`] with the index residuals and the packing in vectors.
-    unsafe fn bc7<'a>(
+    unsafe fn bc7<'a, const GROUPED: bool>(
         t: &Tables,
         records: impl Iterator<Item = &'a [u8]>,
         out: impl Iterator<Item = &'a mut [u8]>,
@@ -1798,7 +1860,6 @@ mod x86 {
                 }
                 let mode = usize::from(ctrl & 7);
                 let subsets = usize::from((ctrl & 0xff) >> 6);
-                let prec = bc7_precision(ctrl);
                 let three = subsets == 3;
                 let (or0, if3) = (
                     |v: u8| if three { 0 } else { v },
@@ -1834,19 +1895,24 @@ mod x86 {
                 };
                 // Rows the reference lacks build on its first row.
                 let common = subsets.min(usize::from((r.ctrl & 0xff) >> 6));
-                for c in 0..if prec[3] > 0 { 8 } else { 6 } {
-                    let p = prec[c / 2];
-                    if p == 0 {
-                        continue;
-                    }
-                    let mask = 0xffffu16 << (16 - p);
-                    for (row, st) in stored.iter().enumerate().take(subsets) {
-                        let v = st[c];
-                        let residual =
-                            (u16::from(v >> 1) ^ (v & 1).wrapping_neg() as i8 as u16) << (16 - p);
-                        let base = r.rows[if row < common { row } else { 0 }][c] & mask;
-                        ep.rows[row][c] = base.wrapping_add(residual);
-                    }
+                let scale = _mm_loadu_si128(
+                    BC7_ENDPOINT_SCALE[usize::from(ctrl & 31)].as_ptr().cast(),
+                );
+                let zero_vec = _mm_setzero_si128();
+                let mask = _mm_sub_epi16(zero_vec, scale);
+                let one = _mm_set1_epi16(1);
+                for (row, st) in stored.iter().enumerate().take(subsets) {
+                    let bytes = _mm_cvtepu8_epi16(_mm_loadl_epi64(st.as_ptr().cast()));
+                    let sign = _mm_sub_epi16(zero_vec, _mm_and_si128(bytes, one));
+                    let residual = _mm_xor_si128(_mm_srli_epi16(bytes, 1), sign);
+                    let base = _mm_loadu_si128(
+                        r.rows[if row < common { row } else { 0 }].as_ptr().cast(),
+                    );
+                    let value = _mm_and_si128(
+                        _mm_add_epi16(base, _mm_mullo_epi16(residual, scale)),
+                        mask,
+                    );
+                    _mm_storeu_si128(ep.rows[row].as_mut_ptr().cast(), value);
                 }
                 let rx = &pick(i, ix_ref, &history, &t.bc7, &zero).1;
                 let bits = BC7_INDEX[mode];
@@ -1877,7 +1943,11 @@ mod x86 {
                     );
                 }
                 history[i % HISTORY] = (ep, ix);
-                pack_bc7(&ep, &ix, &t.bc7_pack[code], block);
+                if GROUPED {
+                    pack_bc7_grouped(&ep, &ix, &t.bc7_pack[code], block);
+                } else {
+                    pack_bc7(&ep, &ix, &t.bc7_pack[code], block);
+                }
             }
             Ok(())
         }
@@ -1993,7 +2063,8 @@ mod x86 {
                     Ok(())
                 }
                 6 => bc6(t, records, out),
-                _ => bc7(t, records, out),
+                _ if std::arch::is_x86_feature_detected!("bmi2") => bc7::<true>(t, records, out),
+                _ => bc7::<false>(t, records, out),
             }
         }
     }
@@ -2037,6 +2108,10 @@ mod x86 {
                 unsafe { pack_bc7(&ep, &ix, &layout, &mut fast) };
                 bc7_pack(&ep, &ix, bc7_precision(ctrl), &mut slow);
                 assert_eq!(fast, slow, "ctrl {ctrl:#06x}");
+                if std::arch::is_x86_feature_detected!("bmi2") {
+                    unsafe { pack_bc7_grouped(&ep, &ix, &layout, &mut fast) };
+                    assert_eq!(fast, slow, "grouped ctrl {ctrl:#06x}");
+                }
             }
         }
     }
@@ -2642,6 +2717,8 @@ fn bc7_pack(ep: &Bc7Ep, ix: &Bc7Ix, prec: [u8; 4], out: &mut [u8]) {
 /// of subset 2 and of subset 3, 16 for none).
 #[derive(Clone, Copy)]
 struct Bc7Pack {
+    #[cfg(target_arch = "x86_64")]
+    grouped: Bc7Grouped,
     header: [(u16, u8, u8); 3],
     ends: [(u8, u8, u8); 24],
     ps: [(u8, u8, u8); 6],
@@ -2650,12 +2727,63 @@ struct Bc7Pack {
     counts: [u8; 4],
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy, Default)]
+struct Bc7Grouped {
+    header: u64,
+    // channel, first two rows' mask, third row's mask, output offset
+    groups: [(u8, u64, u32, u8); 4],
+    count: usize,
+    p_mask: u64,
+    p_third: u32,
+    p_at: u8,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Bc7Grouped {
+    fn new(layout: &Bc7Pack) -> Self {
+        let mut result = Self::default();
+        for &(value, width, at) in &layout.header[..usize::from(layout.counts[0])] {
+            result.header |= (u64::from(value) & ((1u64 << width) - 1)) << at;
+        }
+        for &(word, shift, at) in &layout.ends[..usize::from(layout.counts[1])] {
+            let channel = word % 8 / 2;
+            if result.count == 0 || result.groups[result.count - 1].0 != channel {
+                result.groups[result.count] = (channel, 0, 0, at);
+                result.count += 1;
+            }
+            let group = &mut result.groups[result.count - 1];
+            let mask = u64::from(u16::MAX << shift);
+            let lane = word % 2 * 16;
+            if word < 16 {
+                group.1 |= mask << (word / 8 * 32 + lane);
+            } else {
+                group.2 |= (mask as u32) << lane;
+            }
+        }
+        if layout.counts[2] != 0 {
+            result.p_at = layout.ps[0].2;
+        }
+        for &(word, shift, _) in &layout.ps[..usize::from(layout.counts[2])] {
+            let lane = word % 2 * 16 + shift;
+            if word < 16 {
+                result.p_mask |= 1u64 << (word / 8 * 32 + lane);
+            } else {
+                result.p_third |= 1u32 << lane;
+            }
+        }
+        result
+    }
+}
+
 impl Bc7Pack {
     fn new(ctrl: u16) -> Bc7Pack {
         let mode = usize::from(ctrl & 7);
         let (part, rot) = (usize::from(ctrl >> 8 & 63), rotation(ctrl));
         let (prec, subsets) = (bc7_precision(ctrl), usize::from((ctrl & 0xff) >> 6));
         let mut pack = Bc7Pack {
+            #[cfg(target_arch = "x86_64")]
+            grouped: Bc7Grouped::default(),
             header: [(0, 0, 0); 3],
             ends: [(0, 0, 0); 24],
             ps: [(0, 0, 0); 6],
@@ -2749,6 +2877,10 @@ impl Bc7Pack {
             );
             pack.counts[3] += 1;
             at += 16 * bits - anchors.len() as u8;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            pack.grouped = Bc7Grouped::new(&pack);
         }
         pack
     }
