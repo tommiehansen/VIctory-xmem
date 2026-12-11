@@ -8769,3 +8769,6 @@ uint lit(Out o) : SV_Target { return o.value; }
         println!("IA mode={mode} exact_pixels=64 recording_ns={record_ns} submit_wait_ns={submit_ns}");
     }
 }
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+mod geometry_pair;
