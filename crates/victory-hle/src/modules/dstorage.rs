@@ -2745,6 +2745,89 @@ mod tests {
         println!("DSTORAGE_ADMISSION_COMPLETE cases={cases}");
     }
 
+    // measure the real workers; no scheduler policy change
+    #[test]
+    fn mixed_real_worker_status_census() {
+        let n = 4 * 1024 * 1024;
+        let mut seed = 0x12345678u32;
+        let plain: Vec<u8> = (0..n).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as u8
+        }).collect();
+        let packed = compress_zlib(&plain);
+        let mut contents = plain.clone();
+        contents.extend_from_slice(&packed);
+        let (_dir, file) = file_with(&contents);
+        let scheduler = super::scheduler().expect("workers");
+        let previous = scheduler.lock().staging;
+        for constrained in [false, true] {
+            let cap = if constrained { packed.len() } else { packed.len() * 4 };
+            assert_eq!(super::set_staging_buffer_size(factory().cast(), cap as u32), S_OK);
+            for _ in 0..4 {
+                let file_queue = new_queue(0);
+                let memory_queue = new_queue(1);
+                let array = status_array(3);
+                let mut first = vec![0u8; n];
+                let mut second = vec![0u8; n];
+                let mut mem = vec![0u8; n];
+                let mut raw = vec![0u8; 65536];
+                let mut raw_mem = vec![0u8; 65536];
+                let before = scheduler.lock().refused;
+                enqueue(file_queue, &request(ZLIB, first.as_mut_ptr().cast(), n, file, n as u64, packed.len()));
+                enqueue_status(file_queue, array, 0);
+                enqueue(file_queue, &request(ZLIB, second.as_mut_ptr().cast(), n, file, n as u64, packed.len()));
+                enqueue(file_queue, &request(0, raw.as_mut_ptr().cast(), raw.len(), file, 256, raw.len()));
+                enqueue_status(file_queue, array, 1);
+                enqueue(memory_queue, &request(ZLIB | MEMORY_SOURCE, mem.as_mut_ptr().cast(), n, packed.as_ptr().cast(), 0, packed.len()));
+                enqueue(memory_queue, &request(MEMORY_SOURCE, raw_mem.as_mut_ptr().cast(), raw_mem.len(), plain.as_ptr().cast(), 0, raw_mem.len()));
+                enqueue_status(memory_queue, array, 2);
+                let started = Instant::now();
+                void(file_queue, 0x30);
+                void(memory_queue, 0x30);
+                let mut completed = [None; 3];
+                let mut blocked_idle = Duration::ZERO;
+                let mut previous_sample = started;
+                let mut previous_blocked = false;
+                while completed.iter().any(Option::is_none) {
+                    let now = Instant::now();
+                    assert!(now.duration_since(started) < Duration::from_secs(10));
+                    for i in 0..3 {
+                        if completed[i].is_none() {
+                            let hr = result(array, i as u32);
+                            if hr != E_PENDING {
+                                assert_eq!(hr, S_OK);
+                                if i == 1 { assert_ne!(result(array, 0), E_PENDING); }
+                                completed[i] = Some(now.duration_since(started).as_micros());
+                            }
+                        }
+                    }
+                    if previous_blocked { blocked_idle += now.duration_since(previous_sample); }
+                    {
+                        let l = scheduler.lock();
+                        previous_blocked = l.starved && IDLE_WORKERS.load(Ordering::Relaxed) > 0
+                            && l.lanes.values().any(|lane| lane.reads.front().is_some_and(|(_, r)|
+                                staging_bytes(&r.request) == 0));
+                    }
+                    previous_sample = now;
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                let refused = scheduler.lock().refused.saturating_sub(before);
+                assert_eq!(first, plain);
+                assert_eq!(second, plain);
+                assert_eq!(mem, plain);
+                assert_eq!(raw, plain[256..256 + 65536]);
+                assert_eq!(raw_mem, plain[..65536]);
+                void(file_queue, 0x40);
+                void(memory_queue, 0x40);
+                println!("DSTORAGE_REAL_WORKER constrained={constrained} status_us={completed:?} refused={refused} sampled_blocked_idle_us={}", blocked_idle.as_micros());
+            }
+        }
+        scheduler.lock().staging = previous;
+        println!("DSTORAGE_REAL_WORKER_COMPLETE cases=8");
+    }
+
     #[test]
     fn staging_bounds_compressed_bytes_in_flight() {
         let mut l = lanes(100);
