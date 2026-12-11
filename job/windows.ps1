@@ -2,8 +2,8 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = '47f9361f2462eacd886148447c9086d1c56d65f2'
-$root = Join-Path $env:RUNNER_TEMP 'dev7-adaptive-membership'
+$source_sha = 'b02e5501d658aae6b9e5d709ca86a50f34314c8f'
+$root = Join-Path $env:RUNNER_TEMP 'dev7-real-paired'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -11,13 +11,13 @@ git -C $root config core.autocrlf false
 git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git $source_sha
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source mismatch' }
-if ((git -C $root hash-object 'crates/victory-gpu/src/list.rs').Trim() -ne '492efb40b33665eebcca4506ed791c57457d4ef4') { throw 'real submission fixture blob mismatch' }
+if ((git -C $root hash-object 'crates/victory-gpu/src/list.rs').Trim() -ne 'be1729bbb96a1f6c2f0ec7fec485e8656afd9572') { throw 'test/production source blob mismatch' }
 Push-Location $root
 try {
   & rustc +stable -Vv | Set-Content -Encoding ascii (Join-Path $payload 'rustc.txt')
   $build = Join-Path $payload 'gpu-build.jsonl'
   & cargo +stable test --locked --release -p victory-gpu --lib --features diagnostics --no-run --message-format=json-render-diagnostics 1> $build
-  if ($LASTEXITCODE -ne 0) { throw 'victory-gpu actual submission compile failed' }
+  if ($LASTEXITCODE -ne 0) { throw 'victory-gpu paired compile failed' }
   $exes = @()
   Get-Content $build | ForEach-Object {
     try { $item = $_ | ConvertFrom-Json } catch { $item = $null }
@@ -26,13 +26,13 @@ try {
   if ($exes.Count -ne 1 -or -not (Test-Path $exes[0])) { throw 'expected single test exe' }
   $binary = Join-Path $payload 'victory-gpu.exe'
   Copy-Item $exes[0] $binary
-  $test = 'list::submission_membership_baseline_tests::real_detach_membership_profile'
-  $log = Join-Path $payload 'submission-membership-real.log'
+  $test = 'list::submission_membership_baseline_tests::real_detach_interleaved_ab_aa'
+  $log = Join-Path $payload 'real-submission-paired-win.log'
   & $binary --exact $test --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $log
-  if ($LASTEXITCODE -ne 0) { throw 'real membership profiling failed' }
+  if ($LASTEXITCODE -ne 0) { throw 'actual real path exact paired test failed' }
   $result = Get-Content $log -Raw
-  if ($result -notmatch 'test result: ok\. 1 passed; 0 failed') { throw 'real membership test absent' }
-  $rows = [regex]::Matches($result, 'SUBMISSION_MEMBERSHIP_BASELINE scenario=(?:unique|half_repeated|all_repeated|null_mixed) unique=(?:1|2|4|8|16|32|64|128) total=\d+ duplicates=\d+ nulls=\d+ detach_ns=\d+ parts_ns=\d+ exact=1')
-  if ($rows.Count -ne 32) { throw ('expected 32 real membership rows, got ' + $rows.Count) }
+  if ($result -notmatch 'test result: ok\. 1 passed; 0 failed') { throw 'test not completed' }
+  $rows = [regex]::Matches($result, 'SUBMISSION_REAL_PAIR path=(?:detach|parts) scenario=(?:unique|half_repeated|all_repeated|null_mixed) count=(?:1|2|4|8|16|32|64|128) block=\d+ family=(?:ab|aa) leg=[0-3] candidate=(?:true|false) ns=\d+ exact=1')
+  if ($rows.Count -ne 3328) { throw ('expected 3328 real rows, got ' + $rows.Count) }
 } finally { Pop-Location }
-@('source=47f9361f2462eacd886148447c9086d1c56d65f2','production=6d35379e9622b490ffcd1ff6b77da212c4554aa5','base=6d35379e9622b490ffcd1ff6b77da212c4554aa5','family=submission-membership-adaptive-v1','adapter=Windows-WARP-real-device') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=b02e5501d658aae6b9e5d709ca86a50f34314c8f','production=6d35379e9622b490ffcd1ff6b77da212c4554aa5','base=6d35379e9622b490ffcd1ff6b77da212c4554aa5','family=submission-real-paired-v1','adapter=Windows-WARP-real-device') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
