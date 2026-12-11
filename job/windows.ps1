@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = 'ac6a1e764b7e83729e559c1fb116211d95910589'
+$base = 'd88f6712a524b67fcf83e1940685445ee5f8f7cb'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-root-table-current'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -10,9 +10,9 @@ git -C $root config core.autocrlf false
 git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git $base
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
-$fixture = 'd5e8ee23be2a6d3dd29889551801df320a713af7'
+$fixture = '1fa498ac6fad7014cf66fcf6d01e571a70d3d58c'
 if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/draw.rs').Trim() -ne $fixture) { throw 'fixture mismatch' }
-if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/pipeline/host.rs').Trim() -ne 'c1b6c723704649c6d79dac6d538aaaf1ee924eac') { throw 'graphics fixture mismatch' }
+if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/pipeline/host.rs').Trim() -ne '9b148479a5f6f34cc8220aa88702e9321075b139') { throw 'graphics fixture mismatch' }
 $env:VICTORY_D3D12_WARP = '1'
 Remove-Item Env:VICTORY_ROOT_TABLE_PHYSICAL -ErrorAction SilentlyContinue
 Push-Location $root
