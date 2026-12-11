@@ -17,8 +17,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-msvc
+      - name: Install Direct3D debug layer if needed
+        shell: pwsh
+        run: |
+          $cap = Get-WindowsCapability -Online -Name 'Tools.Graphics.DirectX~~~~0.0.1.0'
+          if ($cap.State -ne 'Installed') { Add-WindowsCapability -Online -Name $cap.Name }
       - name: Quant24 isolated with uncaptured output
         run: cargo test --locked -p victory-gpu --lib hwrt::tests::decode_quant24_gpu_matches_cpu_bit_for_bit -- --exact --nocapture --test-threads=1
-      - name: BLAS clone isolated with uncaptured output
+      - name: BLAS clone isolated with debug layer
         if: always()
-        run: cargo test --locked -p victory-gpu --lib hwrt::tests::same_list_blas_build_and_copy_clones_valid_bvh_header -- --exact --nocapture --test-threads=1
+        env:
+          VICTORY_D3D12_DEBUG: '1'
+        run: cargo test --locked -p victory-gpu --features diagnostics --lib hwrt::tests::same_list_blas_build_and_copy_clones_valid_bvh_header -- --exact --nocapture --test-threads=1
