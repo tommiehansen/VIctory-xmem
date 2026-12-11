@@ -63,6 +63,8 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides ([`by_address`]): `buffer` is the side
     /// shaders see, and this is the rest of the copy.
     card: Option<Card>,
+    #[cfg(feature = "diagnostics")]
+    zero_source: bool,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
@@ -1107,14 +1109,27 @@ impl Shadow {
     }
 
     #[cfg(feature = "diagnostics")]
-    pub(crate) fn geometry_backing(&self) -> &'static str {
-        if self.place.is_some() {
+    fn geometry_backing_kind(placed: bool, on_card: Option<bool>, zero_source: bool) -> &'static str {
+        if placed {
             "placed"
-        } else if let Some(card) = &self.card {
-            if card.on_card { "two-sided-device-local" } else { "two-sided-host-visible" }
+        } else if zero_source {
+            "zero-filled-host-visible"
         } else {
-            "single-sided-shadow"
+            match on_card {
+                Some(true) => "two-sided-device-local",
+                Some(false) => "two-sided-host-visible",
+                None => "single-sided-shadow",
+            }
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn geometry_backing(&self) -> &'static str {
+        Self::geometry_backing_kind(
+            self.place.is_some(),
+            self.card.as_ref().map(|card| card.on_card),
+            self.zero_source,
+        )
     }
 
     /// Whether this is an unsized loose 4 MiB window outside any title buffer.
@@ -1181,6 +1196,8 @@ impl Shadow {
         let mut shadow = Shadow::new(buffer, data, gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
+        #[cfg(feature = "diagnostics")]
+        { shadow.zero_source = true; }
         Some(shadow)
     }
 
@@ -1221,6 +1238,8 @@ impl Shadow {
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
             card: None,
+            #[cfg(feature = "diagnostics")]
+            zero_source: false,
             window: false,
             changes_only: Default::default(),
             place: None,
@@ -2242,4 +2261,20 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod geometry_provenance_tests {
+    use super::Shadow;
+
+    #[test]
+    fn geometry_backing_classifies_real_and_zero_sources() {
+        let kind = Shadow::geometry_backing_kind;
+        assert_eq!(kind(true, None, false), "placed");
+        assert_eq!(kind(false, Some(true), false), "two-sided-device-local");
+        assert_eq!(kind(false, Some(false), false), "two-sided-host-visible");
+        assert_eq!(kind(false, None, false), "single-sided-shadow");
+        assert_eq!(kind(false, None, true), "zero-filled-host-visible");
+        assert_eq!(kind(true, None, true), "placed");
+    }
 }
