@@ -4,18 +4,20 @@ $script = @'
 set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
-export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-index-helper-target}")"
-pin=aba4357dbfadf55bcb2f4a860e92a1c753895677
-dir="$(cygpath -u "$RUNNER_TEMP")/sgm-index-helper-source"
+export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-index-raster-target}")"
+pin=d99c39159f435b395a8e101c39eed83e4626fff7
+dir="$(cygpath -u "$RUNNER_TEMP")/sgm-index-raster-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/um.rs)" = 676de78b555776383907b349837641052b4e3111
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/draw.rs)" = 24dd05aa3e0e4ad62d7b4d712c2ef01ddfa1caff
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/draw.rs)" = 44a89e517feb89ee9bc5843b843853c84ffbca9b
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/pipeline.rs)" = 12f1a2534fae7ef063a6385e7a6725689f588e5c
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/pipeline/make.rs)" = 82a6d3c993ff960213be1146852aeef612891216
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/um.rs)" = 945436bb379209ba0aec4cbcec3c3aaee2152f5f
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/um/lazy.rs)" = 4a78c8580c852d16f553d1c574c3f070af937987
-(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/um.rs crates/victory-gpu/src/draw.rs crates/victory-gpu/src/um/lazy.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
+(cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/draw.rs crates/victory-gpu/src/pipeline.rs crates/victory-gpu/src/pipeline/make.rs crates/victory-gpu/src/um.rs crates/victory-gpu/src/um/lazy.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 status=0
 (cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
 python -c 'import json,sys; [print(x.get("message",{}).get("rendered") or "") for l in open(sys.argv[1],encoding="utf-8") if (x:=json.loads(l)).get("reason")=="compiler-message"]' "$out/build.json"
@@ -24,6 +26,7 @@ exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]
 cp "$exe" "$out/gpu-tests.exe"
 "$out/gpu-tests.exe" --list > "$out/tests.txt"
 grep -Fx 'um::tests::sgm_index_demand_helper_exact: test' "$out/tests.txt"
+grep -Fx 'um::tests::sgm_index_demand_raster_exact: test' "$out/tests.txt"
 grep -Fx 'draw::bounded_index_demand_range_is_exact_or_full: test' "$out/tests.txt"
 "$out/gpu-tests.exe" --exact draw::bounded_index_demand_range_is_exact_or_full --nocapture --test-threads=1 2>&1 | tee "$out/index-range.log"
 grep -F '1 passed; 0 failed' "$out/index-range.log"
