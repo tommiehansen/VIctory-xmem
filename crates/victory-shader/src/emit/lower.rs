@@ -21846,7 +21846,9 @@ mod tests {
             ]);
             for helper in [false, true] {
                 let first = literal.unwrap_or(if name == "negative_inline" { u32::MAX } else { 0x00020001 });
-                let expected = literal.unwrap_or(if name == "negative_inline" { u32::MAX } else if helper { 0x00070005 } else { first });
+                let expected = literal.unwrap_or(if name == "negative_inline" {
+                    if nan_guard_on() { 0 } else { u32::MAX }
+                } else if helper { 0x00070005 } else { first });
                 let arms = [false, true].map(|enabled| {
                     super::FIRST_LANE_LITERAL_TEST.with(|v| v.set(Some(enabled)));
                     super::FIRST_LANE_HELPER_CALLS.with(|n| n.set(0));
@@ -21854,7 +21856,10 @@ mod tests {
                     let result = lower_pixel(&words, 0x8002, vec![], sig, None, move |op, a| match (op, a) {
                         ("dx.op.loadInput.f32", [0, 0, 0, _]) => Some(u64::from(5.5f32.to_bits())),
                         ("dx.op.loadInput.f32", [0, 0, 1, _]) => Some(u64::from(7.5f32.to_bits())),
-                        ("dx.op.waveReadLaneFirst.i32", [_]) => Some(u64::from(first)),
+                        ("dx.op.waveReadLaneFirst.i32", [raw]) => {
+                            if name == "negative_inline" { assert_eq!(*raw, u64::from(u32::MAX)); }
+                            Some(u64::from(first))
+                        },
                         ("dx.op.isHelperLane.i1", []) => Some(u64::from(helper)),
                         _ => None,
                     });
