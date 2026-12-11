@@ -72,7 +72,14 @@
             let close=|| assert_eq!(XMemMapPhysicalPages(addr,n,std::ptr::null()),addr);
             let check=|p:&[usize]| {
                 let physical=physical();
-                for (i,&page) in p.iter().enumerate(){assert_eq!(physical.views.get(&(addr as usize+i*PAGE)).unwrap().index,page);}
+                let table=page_table();
+                for (i,&page) in p.iter().enumerate(){
+                    let actual=physical.views.get(&(addr as usize+i*PAGE)).unwrap();
+                    let expected=table.pages.get(&page).unwrap();
+                    assert_eq!(actual.index,expected.index);
+                    assert!(std::sync::Arc::ptr_eq(&actual.section,&expected.section));
+                }
+                drop(table);
                 drop(physical);
                 let gpu=victory_gpu::um::benchmark_batch9_readback(addr as usize,bytes);
                 let cpu=unsafe{std::slice::from_raw_parts(addr.cast::<u8>(),bytes)};
