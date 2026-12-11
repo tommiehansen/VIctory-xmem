@@ -2962,4 +2962,267 @@ mod tests {
         assert!(static_card_fits(501 * MIB, 710 * MIB, room_7600m));
         assert!(!static_card_fits(501 * MIB, 2_199 * MIB, room_7600m));
     }
+
+    #[test]
+    #[ignore = "on the card: physical Semantic GPU Memory Access Tracking correctness and paired A/B benchmark"]
+    fn semantic_gpu_memory_access_tracking_physical_ab_exact() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        let Some(um) = get() else {
+            eprintln!("no unified memory: RADV of setup.sh (VK_DRIVER_FILES) and an AMD card");
+            return;
+        };
+        assert!(um.paging(), "the driver does not move pages");
+        assert!(
+            std::env::var_os("VICTORY_PAGES").is_some_and(|v| v == "1"),
+            "VICTORY_PAGES=1 required"
+        );
+        let seen_mode = std::env::var_os("VICTORY_PAGES_SEEN").is_some_and(|v| v == "1");
+        let _pause = residency::PauseGovern::new();
+        assert!(crate::safecopy::on(), "safecopy handler must initialize");
+
+        const STREAM_PAGES: usize = 64; // 4 MiB cross-tick CPU-written streaming ring
+        const RO_PAGES: usize = 64; // 4 MiB read-only replicated GPU+CPU data
+        const STATIC_PAGES: usize = 32; // 2 MiB one-shot static upload control
+        const TOTAL_PAGES: usize = STREAM_PAGES + RO_PAGES + STATIC_PAGES;
+        const TOTAL_BYTES: usize = TOTAL_PAGES * K64;
+
+        let mut base_tick = 100u64;
+        let run_primary = |provenance_on: bool, tick_cursor: &mut u64, verify_gpu: bool| -> (u128, [u64; 5]) {
+            residency::set_access_provenance(provenance_on);
+            let (id, win) = pool(TOTAL_BYTES as u64, false, true).expect("paged RAM pool");
+            let at = title_range(TOTAL_BYTES);
+            assert_eq!(lazy::bind_committed(id, 0, TOTAL_BYTES, at), Some(true));
+            span(at, TOTAL_BYTES);
+
+            // Seed read-only replicated region and promote it cleanly before timed loop.
+            fill(win, STREAM_PAGES..STREAM_PAGES + RO_PAGES, 11);
+            fill(win, STREAM_PAGES + RO_PAGES..TOTAL_PAGES, 21);
+            let ro_at = at + STREAM_PAGES * K64;
+            let static_win = win + (STREAM_PAGES + RO_PAGES) * K64;
+            let static_at = at + (STREAM_PAGES + RO_PAGES) * K64;
+
+            // Pre-warm RO region into VRAM replicas across 2 ticks + 1 wave.
+            for _ in 0..2 {
+                residency::heat(ro_at, RO_PAGES * K64, Reader::Buffer);
+                *tick_cursor += 1;
+                residency::test_step(*tick_cursor);
+            }
+            while !tick_cursor.is_multiple_of(5) {
+                residency::heat(ro_at, RO_PAGES * K64, Reader::Buffer);
+                *tick_cursor += 1;
+                residency::test_step(*tick_cursor);
+            }
+            assert!(
+                window_on_card(win + STREAM_PAGES * K64, RO_PAGES * K64),
+                "RO region replicated"
+            );
+
+            // Drain any pending background settlement before timing.
+            assert!(um.settle());
+            let mut cpu_read_buf = vec![0u8; 16 * K64];
+            let counts_before = residency::test_counts();
+            let started = Instant::now();
+
+            for step in 0..6u64 {
+                // Multi-page CPU read-through on replicated RO region (16 pages).
+                let ok = unsafe {
+                    crate::safecopy::copy(
+                        cpu_read_buf.as_mut_ptr(),
+                        (ro_at + K64) as *const u8,
+                        16 * K64,
+                    )
+                };
+                assert!(ok, "safecopy read_through must succeed");
+
+                // Advance across a full 5-tick wave per cycle, with streaming writes
+                // recurring across distinct ticks (sub 0 and sub 2) as GPU reads them.
+                for sub in 0..5u64 {
+                    if sub == 0 || sub == 2 {
+                        let salt = 30 + step * 2 + u64::from(sub == 2);
+                        fill(win, 0..STREAM_PAGES, salt);
+                        residency::window_written(win, STREAM_PAGES * K64);
+                    }
+                    residency::heat(at, STREAM_PAGES * K64, Reader::Buffer);
+                    residency::heat(ro_at, RO_PAGES * K64, Reader::Buffer);
+                    if seen_mode {
+                        lazy::want(at, STREAM_PAGES * K64, lazy::Who::Record);
+                    }
+                    *tick_cursor += 1;
+                    residency::test_step(*tick_cursor);
+                }
+            }
+            let elapsed_ns = started.elapsed().as_nanos();
+            let counts_after = residency::test_counts();
+            let delta = [
+                counts_after[0].saturating_sub(counts_before[0]),
+                counts_after[1].saturating_sub(counts_before[1]),
+                counts_after[2].saturating_sub(counts_before[2]),
+                counts_after[3].saturating_sub(counts_before[3]),
+                counts_after[4].saturating_sub(counts_before[4]),
+            ];
+
+            assert_eq!(
+                wrong(&cpu_read_buf, STREAM_PAGES + 1, 11),
+                Vec::<usize>::new(),
+                "CPU read_through byte parity"
+            );
+            if verify_gpu {
+                // Verify both final streaming RAM-written bytes (salt = 30 + 5*2 + 1 = 41)
+                // and RO replicated bytes on physical GPU.
+                assert_eq!(
+                    wrong(&card(at, STREAM_PAGES * K64), 0, 41),
+                    Vec::<usize>::new(),
+                    "GPU streaming bytes exact"
+                );
+                assert_eq!(
+                    wrong(&card(ro_at, RO_PAGES * K64), STREAM_PAGES, 11),
+                    Vec::<usize>::new(),
+                    "GPU replicated RO bytes exact"
+                );
+                assert_eq!(
+                    wrong(&cpu(win, 0..STREAM_PAGES), 0, 41),
+                    Vec::<usize>::new(),
+                    "CPU streaming window bytes exact"
+                );
+                let _ = (static_win, static_at);
+            }
+
+            assert_eq!(lazy::unbind(at, TOTAL_BYTES), Some(true));
+            pool_gone(id);
+            unsafe { assert_ne!(VirtualFree(at as *mut c_void, 0, MEM_RELEASE), 0) };
+            (elapsed_ns, delta)
+        };
+
+        let run_control_static = |provenance_on: bool, tick_cursor: &mut u64, verify_gpu: bool| -> u128 {
+            residency::set_access_provenance(provenance_on);
+            let bytes = STATIC_PAGES * K64;
+            let (id, win) = pool(bytes as u64, false, true).expect("static control pool");
+            let at = title_range(bytes);
+            assert_eq!(lazy::bind_committed(id, 0, bytes, at), Some(true));
+            span(at, bytes);
+            fill(win, 0..STATIC_PAGES, 41);
+            assert!(um.settle());
+
+            let started = Instant::now();
+            // Two sub-page chunks uploaded in the SAME tick (one-shot static asset).
+            for p in 0..STATIC_PAGES {
+                residency::window_written(win + p * K64, 32 << 10);
+                residency::window_written(win + p * K64 + (32 << 10), 32 << 10);
+            }
+            for _ in 0..10u64 {
+                residency::heat(at, bytes, Reader::Buffer);
+                if seen_mode {
+                    lazy::want(at, bytes, lazy::Who::Record);
+                }
+                *tick_cursor += 1;
+                residency::test_step(*tick_cursor);
+            }
+            let elapsed_ns = started.elapsed().as_nanos();
+
+            if verify_gpu {
+                assert!(
+                    window_on_card(win, bytes),
+                    "one-shot static upload must promote cleanly (provenance={provenance_on})"
+                );
+                assert_eq!(
+                    wrong(&card(at, bytes), 0, 41),
+                    Vec::<usize>::new(),
+                    "GPU one-shot static bytes exact"
+                );
+            }
+
+            assert_eq!(lazy::unbind(at, bytes), Some(true));
+            pool_gone(id);
+            unsafe { assert_ne!(VirtualFree(at as *mut c_void, 0, MEM_RELEASE), 0) };
+            elapsed_ns
+        };
+
+        // 1. Correctness and bounce-elimination verification pass.
+        let (_, base_delta) = run_primary(false, &mut base_tick, true);
+        let (_, cand_delta) = run_primary(true, &mut base_tick, true);
+        let _ = run_control_static(false, &mut base_tick, true);
+        let _ = run_control_static(true, &mut base_tick, true);
+
+        assert!(
+            cand_delta[0] == 0 && cand_delta[1] == 0 && cand_delta[2] == 0 && cand_delta[3] == 0,
+            "Access Tracking candidate must eliminate streaming first-bounce moves and false DOWN_TOUCHED (got {cand_delta:?}, baseline={base_delta:?})"
+        );
+        assert!(
+            base_delta[0] > 0 && base_delta[2] > 0 && base_delta[3] > 0,
+            "Baseline must exhibit the measured first-bounce and read_through churn being fixed (got {base_delta:?})"
+        );
+
+        let median = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+
+        // 2. Paired ABBA / BAAB primary and static-control benchmarks.
+        for _ in 0..2 {
+            let _ = run_primary(false, &mut base_tick, false);
+            let _ = run_primary(true, &mut base_tick, false);
+            let _ = run_control_static(false, &mut base_tick, false);
+            let _ = run_control_static(true, &mut base_tick, false);
+        }
+
+        const BLOCKS: usize = 12;
+        let (mut p_base, mut p_cand) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
+        let (mut c_base, mut c_cand) = (Vec::with_capacity(BLOCKS), Vec::with_capacity(BLOCKS));
+        for b in 0..BLOCKS {
+            let order = if b % 2 == 0 {
+                [false, true, true, false]
+            } else {
+                [true, false, false, true]
+            };
+            let (mut ba, mut ca) = (Vec::with_capacity(2), Vec::with_capacity(2));
+            let (mut bc, mut cc) = (Vec::with_capacity(2), Vec::with_capacity(2));
+            for on in order {
+                let (pt, _) = run_primary(on, &mut base_tick, false);
+                let ct = run_control_static(on, &mut base_tick, false);
+                if on {
+                    ca.push(pt as f64);
+                    cc.push(ct as f64);
+                } else {
+                    ba.push(pt as f64);
+                    bc.push(ct as f64);
+                }
+            }
+            p_base.push((ba[0] + ba[1]) * 0.5);
+            p_cand.push((ca[0] + ca[1]) * 0.5);
+            c_base.push((bc[0] + bc[1]) * 0.5);
+            c_cand.push((cc[0] + cc[1]) * 0.5);
+        }
+
+        // 3. Same-mode A/A variance controls (off-vs-off and on-vs-on).
+        let (mut p_aa0_a, mut p_aa0_b) = (Vec::with_capacity(8), Vec::with_capacity(8));
+        let (mut p_aa1_a, mut p_aa1_b) = (Vec::with_capacity(8), Vec::with_capacity(8));
+        for _ in 0..8 {
+            p_aa0_a.push(run_primary(false, &mut base_tick, false).0 as f64);
+            p_aa0_b.push(run_primary(false, &mut base_tick, false).0 as f64);
+            p_aa1_a.push(run_primary(true, &mut base_tick, false).0 as f64);
+            p_aa1_b.push(run_primary(true, &mut base_tick, false).0 as f64);
+        }
+
+        let p_b_med = median(p_base) / 1e3;
+        let p_c_med = median(p_cand) / 1e3;
+        let p_delta = (p_c_med - p_b_med) / p_b_med * 100.0;
+
+        let c_b_med = median(c_base) / 1e3;
+        let c_c_med = median(c_cand) / 1e3;
+        let c_delta = (c_c_med - c_b_med) / c_b_med * 100.0;
+
+        let aa0_base = median(p_aa0_a);
+        let aa1_base = median(p_aa1_a);
+        let aa0_delta = (median(p_aa0_b) - aa0_base) / aa0_base * 100.0;
+        let aa1_delta = (median(p_aa1_b) - aa1_base) / aa1_base * 100.0;
+
+        println!(
+            "SGM_ACCESS_TRACKING_EXACT seen={seen_mode} base_moves={}/{}/{}/{} cand_moves={}/{}/{}/{} exact=1",
+            base_delta[0], base_delta[1], base_delta[2], base_delta[3],
+            cand_delta[0], cand_delta[1], cand_delta[2], cand_delta[3],
+        );
+        println!(
+            "SGM_ACCESS_TRACKING_BENCH seen={seen_mode} primary_base_us={p_b_med:.1} primary_cand_us={p_c_med:.1} primary_delta_pct={p_delta:.2} static_base_us={c_b_med:.1} static_cand_us={c_c_med:.1} static_delta_pct={c_delta:.2} aa0_pct={aa0_delta:.2} aa1_pct={aa1_delta:.2}"
+        );
+    }
 }
