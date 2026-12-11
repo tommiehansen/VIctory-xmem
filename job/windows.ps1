@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$base = '213b2a2dd09984b5d190eb9e2f256e3ca37b4498'
+$base = '1e43664194507b608cb9087133696b51d4d743a6'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-root-table-current'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -10,8 +10,9 @@ git -C $root config core.autocrlf false
 git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git $base
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $base) { throw 'source mismatch' }
-$fixture = 'fec9f2db8b0658a093b395fdfdd24c6525b999c6'
+$fixture = 'd5e8ee23be2a6d3dd29889551801df320a713af7'
 if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/draw.rs').Trim() -ne $fixture) { throw 'fixture mismatch' }
+if ((git -C $root rev-parse 'HEAD:crates/victory-gpu/src/pipeline/host.rs').Trim() -ne '597b0a2bb9542ae0a91fda54dcf1880b48df5a43') { throw 'graphics fixture mismatch' }
 $env:VICTORY_D3D12_WARP = '1'
 Remove-Item Env:VICTORY_ROOT_TABLE_PHYSICAL -ErrorAction SilentlyContinue
 Push-Location $root
@@ -40,6 +41,10 @@ try {
 		if ([regex]::Matches($text,"ROOT_TABLE_BATCHED_NULL_EXACT kind=$tag baseline_hits=0 candidate_hits=255").Count -ne 1) { throw "missing batched null exact $kind" }
 		if ([regex]::Matches($text,'ROOT_TABLE_CURRENT_EXACT kind=').Count -ne $count -or $text -notmatch 'test result: ok\. 1 passed; 0 failed;') { throw "incomplete WARP matrix $kind" }
 	}
+	& $exe 'pipeline::host::tests::root_table_graphics_bind_exact' --exact --ignored --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath (Join-Path $out 'warp-graphics.log')
+	if ($LASTEXITCODE -ne 0) { throw 'graphics State::bind failed' }
+	$text = Get-Content (Join-Path $out 'warp-graphics.log') -Raw
+	if ([regex]::Matches($text,'ROOT_TABLE_GRAPHICS_BIND_EXACT case=').Count -ne 6 -or $text -notmatch 'test result: ok\. 1 passed; 0 failed;') { throw 'incomplete graphics matrix' }
 } finally { Pop-Location }
 @("source=$base","fixture=$fixture","family=root-table-publication-current-v1") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
 (Get-FileHash (Join-Path $out 'victory-gpu.exe') -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding ascii (Join-Path $out 'binary-sha256.txt')
