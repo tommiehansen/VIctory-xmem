@@ -2412,6 +2412,24 @@ impl std::hash::Hasher for PageHash {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static GUARD_COVERAGE_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GUARD_COVERAGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn guard_coverage(clean: &Blocks, first: usize, last: usize) -> bool {
+    #[cfg(test)]
+    {
+        GUARD_COVERAGE_CALLS.set(GUARD_COVERAGE_CALLS.get() + 1);
+        if GUARD_COVERAGE_BASELINE.get() {
+            return clean.range(first..last).count() == last - first;
+        }
+    }
+    clean.covers_or_empty(first, last)
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -2438,7 +2456,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let unsure: Vec<usize> = {
         let of = |g: &Guards| -> Option<Vec<usize>> {
-            if g.clean.covers_or_empty(first, last) && !BESIDE.any(first, last) {
+            if guard_coverage(&g.clean, first, last) && !BESIDE.any(first, last) {
                 return None;
             }
             Some(
@@ -5105,6 +5123,107 @@ mod tests {
         assert!(!writable(two) && !writable(one));
         assert_eq!(guard(one, one + BLOCK), Some(Vec::new()));
         drop_views(section, &[one, two], BLOCK);
+    }
+
+    #[test]
+    fn guard_coverage_word_oracle() {
+        let set = Blocks::new();
+        let boundary = Blocks::IN_PIECE;
+        for start in [0, 60, boundary - 4] {
+            for block in start..start + 12 {
+                set.insert(block);
+            }
+        }
+        for start in [0, 56, boundary - 8, 2 * boundary - 4] {
+            for first in start..start + 16 {
+                for last in first..=first + 16 {
+                    assert_eq!(set.covers_or_empty(first, last),
+                        set.range(first..last).count() == last - first,
+                        "{first}..{last}");
+                }
+            }
+        }
+        set.remove(64);
+        assert!(!set.covers_or_empty(63, 66));
+        assert!(set.covers_or_empty(64, 64));
+    }
+
+    #[test]
+    fn guard_coverage_mixed_smoke() {
+        guard_coverage_matrix(1, &[2, 64]);
+    }
+
+    #[test]
+    #[ignore = "physical paired guard qualification"]
+    fn guard_coverage_mixed_paired() {
+        guard_coverage_matrix(24, &[2, 64, 256]);
+    }
+
+    fn guard_coverage_matrix(pairs: usize, sizes: &[usize]) {
+        use std::{hint::black_box, time::Instant};
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                GUARD_COVERAGE_BASELINE.set(false);
+                GUARD_COVERAGE_CALLS.set(0);
+            }
+        }
+        let _reset = Reset;
+        for &blocks in sizes {
+            let bytes = blocks * BLOCK;
+            let (section, view, other) = two_views(bytes);
+            let all = (0..blocks).map(|i| (view + i * BLOCK) / PAGE).collect::<Vec<_>>();
+            assert_eq!(guard(view, view + bytes), Some(all.clone()));
+            assert_eq!(guard(view, view + bytes), Some(Vec::new()));
+            let plain = unsafe {
+                VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize
+            };
+            assert_ne!(plain, 0);
+            assert_eq!(guard(plain, plain + bytes), None);
+            for shape in ["clean", "mixed-first", "mixed-last", "remap", "private"] {
+                let rounds = match shape { "clean" | "private" => 2048, "remap" => 4, _ => 128 };
+                for pair in 0..pairs {
+                    for family in ["ab", "aa"] {
+                        let order = if pair % 2 == 0 { [true, false, false, true] } else { [false, true, true, false] };
+                        for (leg, mut baseline) in order.into_iter().enumerate() {
+                            if family == "aa" { baseline = true; }
+                            GUARD_COVERAGE_BASELINE.set(baseline);
+                            assert_eq!(guard(view, view + bytes), Some(Vec::new()));
+                            GUARD_COVERAGE_CALLS.set(0);
+                            let mut dirty = 0usize;
+                            let start = Instant::now();
+                            for i in 0..rounds {
+                                if shape == "private" {
+                                    assert_eq!(black_box(guard(black_box(plain), black_box(plain + bytes))), None);
+                                } else if shape == "remap" {
+                                    title_memory_remapped(other, bytes);
+                                    crate::inplace::title_memory_view(other, bytes, section, 0);
+                                    assert_eq!(black_box(guard(view, view + bytes)), Some(all.clone()));
+                                    assert_eq!(black_box(guard(view, view + bytes)), Some(Vec::new()));
+                                    dirty += blocks;
+                                } else if shape != "clean" && i % 8 == 0 {
+                                    let block = if shape == "mixed-first" { 0 } else { blocks - 1 };
+                                    unsafe { ((other + block * BLOCK + 8) as *mut u8).write((pair + leg + i + 1) as u8); }
+                                    assert_eq!(black_box(guard(view, view + bytes)), Some(vec![all[block]]));
+                                    dirty += 1;
+                                } else {
+                                    assert_eq!(black_box(guard(black_box(view), black_box(view + bytes))), Some(Vec::new()));
+                                }
+                            }
+                            let ns = start.elapsed().as_nanos();
+                            let calls = GUARD_COVERAGE_CALLS.get();
+                            let want = if shape == "private" { 0 } else if shape == "remap" { rounds * 2 } else { rounds };
+                            assert_eq!(calls, want);
+                            println!("GUARD801 blocks={blocks} shape={shape} family={family} pair={pair} leg={leg} baseline={baseline} rounds={rounds} calls={calls} dirty={dirty} ns={ns} exact=true");
+                        }
+                    }
+                }
+            }
+            GUARD_COVERAGE_BASELINE.set(false);
+            drop_views(section, &[view, other], bytes);
+            title_memory_unmapping(plain, bytes);
+            unsafe { VirtualFree(plain as *mut _, 0, MEM_RELEASE); }
+        }
     }
 
     /// The set of blocks against another of the same.
