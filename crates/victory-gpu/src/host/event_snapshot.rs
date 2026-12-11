@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Immutable native capture proof using the existing recording-owned lifetime.
+//! Not connected to semantic ownership, engine events or refresh bypass.
+
+use super::{Host, HostList};
+use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+use windows::Win32::Graphics::Direct3D12::*;
+
+const LIMIT: u64 = 64 << 20;
+const GRANULE: u64 = 64 << 10;
+static LIVE: AtomicU64 = AtomicU64::new(0);
+
+struct Charge(u64);
+impl Charge {
+    fn reserve(len: usize) -> Option<Self> {
+        let bytes = u64::try_from(len).ok()?.checked_next_multiple_of(GRANULE)?;
+        if bytes == 0 { return None; }
+        LIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            n.checked_add(bytes).filter(|&v| v <= LIMIT)
+        }).ok()?;
+        Some(Self(bytes))
+    }
+}
+impl Drop for Charge {
+    fn drop(&mut self) {
+        LIVE.fetch_sub(self.0, Ordering::AcqRel);
+    }
+}
+
+struct Storage {
+    buffer: ID3D12Resource,
+    len: usize,
+    _charge: Charge,
+}
+
+/// No writable mapping or mutable resource handle is exposed after capture.
+#[derive(Clone)]
+pub(super) struct Snapshot(Arc<Storage>);
+
+impl Snapshot {
+    /// Caller supplies a stable event-time byte slice, not a live title pointer.
+    pub(super) fn capture(host: &Host, bytes: &[u8]) -> Option<Self> {
+        let charge = Charge::reserve(bytes.len())?;
+        let (buffer, dst) = host.upload_buffer(bytes.len() as u64)?;
+        if dst.is_null() {
+            unsafe { buffer.Unmap(0, None); }
+            return None;
+        }
+        // The upload resource is freshly allocated and exclusively mapped.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+            #[cfg(target_arch = "x86_64")]
+            std::arch::x86_64::_mm_sfence();
+            #[cfg(not(target_arch = "x86_64"))]
+            std::sync::atomic::fence(Ordering::SeqCst);
+            buffer.Unmap(0, None);
+        }
+        Some(Self(Arc::new(Storage { buffer, len: bytes.len(), _charge: charge })))
+    }
+
+    /// The caller orders this recording before its consumer and provides a
+    /// valid COPY_DEST buffer. The list retains both resources until reset
+    /// following its last execution; a discarded recording releases them too.
+    pub(super) unsafe fn record_copy(&self, list: &HostList, dest: &ID3D12Resource,
+        dst: u64, from: usize, len: usize) -> bool {
+        if len == 0 || !from.checked_add(len).is_some_and(|end| end <= self.0.len) {
+            return false;
+        }
+        let desc = unsafe { dest.GetDesc() };
+        if desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+            !dst.checked_add(len as u64).is_some_and(|end| end <= desc.Width) {
+            return false;
+        }
+        list.hold(Box::new((self.0.clone(), dest.clone())));
+        unsafe { list.list.CopyBufferRegion(dest, dst, &self.0.buffer, from as u64, len as u64); }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_charge_is_bounded_and_released() {
+        assert!(Charge::reserve(0).is_none());
+        assert!(Charge::reserve(usize::MAX).is_none());
+        assert!(Charge::reserve(LIMIT as usize + 1).is_none());
+        let before = LIVE.load(Ordering::Acquire);
+        let charge = Charge::reserve(1).unwrap();
+        assert_eq!(LIVE.load(Ordering::Acquire), before + GRANULE);
+        drop(charge);
+        assert_eq!(LIVE.load(Ordering::Acquire), before);
+    }
+
+    #[test]
+    #[ignore = "requires native D3D12; use explicit WARP or physical AMD GPU"]
+    fn immutable_snapshots_survive_recording_and_completion() {
+        let host = super::super::host().expect("requires D3D12");
+        let list = host.new_list().expect("native command list");
+        let n = 64usize << 10;
+        let mut bytes: Vec<u8> = (0..n).map(|i| (i ^ (i >> 8)) as u8).collect();
+        let original = bytes.clone();
+        let first = Snapshot::capture(host, &bytes).unwrap();
+        for b in &mut bytes { *b = !*b; }
+        let second = Snapshot::capture(host, &bytes).unwrap();
+        let expected_second = bytes.clone();
+        bytes.fill(0);
+        let back = host.read_back_buffer((2 * n) as u64).unwrap();
+        let first_weak = Arc::downgrade(&first.0);
+        let second_weak = Arc::downgrade(&second.0);
+        unsafe {
+            assert!(!first.record_copy(&list, &back, 0, n, 1));
+            assert!(!first.record_copy(&list, &back, u64::MAX, 0, 1));
+            assert!(!first.record_copy(&list, &back, 0, 0, 0));
+            assert!(first.record_copy(&list, &back, 0, 0, n));
+            assert!(second.record_copy(&list, &back, n as u64, 0, n));
+        }
+        drop(first);
+        drop(second);
+        assert!(first_weak.upgrade().is_some() && second_weak.upgrade().is_some());
+        let prior = super::super::fence_sent();
+        list.close();
+        host.execute(&[&list]);
+        let sent = super::super::fence_sent();
+        let completed = super::super::fence_completed();
+        assert!(sent > prior && completed != u64::MAX && completed >= sent);
+        unsafe { host.device.GetDeviceRemovedReason().unwrap(); }
+        assert!(first_weak.upgrade().is_some() && second_weak.upgrade().is_some());
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut data)).unwrap();
+            assert!(!data.is_null());
+            let actual = std::slice::from_raw_parts(data.cast::<u8>(), 2 * n);
+            assert_eq!(&actual[..n], original.as_slice());
+            assert_eq!(&actual[n..], expected_second.as_slice());
+            back.Unmap(0, None);
+        }
+        list.reset();
+        assert!(first_weak.upgrade().is_none() && second_weak.upgrade().is_none());
+    }
+}

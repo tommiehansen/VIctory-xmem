@@ -4549,6 +4549,8 @@ mod rtbench;
 pub(crate) mod rtstamps;
 mod send;
 #[cfg(feature = "diagnostics")]
+mod event_snapshot;
+#[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
 mod stamps;
