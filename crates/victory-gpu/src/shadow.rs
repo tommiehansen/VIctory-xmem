@@ -77,6 +77,9 @@ pub(crate) struct Shadow {
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
 }
 
+#[cfg(all(test, feature = "diagnostics"))]
+static AUDIT_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// What a copy in the card's memory ([`by_address`]) has beside the buffer
 /// shaders see.
 struct Card {
@@ -1541,6 +1544,13 @@ impl Shadow {
             let bytes = self.copy(from, to);
             let held = unsafe { std::slice::from_raw_parts(ptr, n) };
             let identical = before.as_slice() == held;
+            #[cfg(test)]
+            {
+                AUDIT_BYTES[0].fetch_add(bytes as u64, Ordering::Relaxed);
+                if identical {
+                    AUDIT_BYTES[1].fetch_add(bytes as u64, Ordering::Relaxed);
+                }
+            }
             tracing::info!(
                 sample, shadow = self.id, bytes, identical,
                 audit_us = started.elapsed().as_micros() as u64,
@@ -2279,4 +2289,99 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod immutable_upload_audit_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::*;
+
+    struct Watched {
+        at: usize,
+        size: usize,
+    }
+
+    impl Watched {
+        fn new(size: usize) -> Self {
+            let at = unsafe { VirtualAlloc(std::ptr::null(), size,
+                MEM_RESERVE | MEM_COMMIT | 0x20_0000, PAGE_READWRITE) } as usize;
+            assert_ne!(at, 0);
+            register(at, at as u64, size as u64);
+            Self { at, size }
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            unregister(self.at, self.at as u64);
+            crate::watch::title_memory_unmapping(self.at, self.size);
+            unsafe { VirtualFree(self.at as _, 0, MEM_RELEASE); }
+        }
+    }
+
+    #[test]
+    #[ignore = "explicit synthetic D3D12 Shadow readback"]
+    fn immutable_upload_audit_exact() {
+        assert_eq!(std::env::var("VICTORY_IMMUTABLE_UPLOAD_AUDIT").as_deref(), Ok("1"));
+        let host = host().expect("D3D12 device");
+        let mut total_verified = 0u64;
+        for size in [65536usize, 1048576] {
+            for mode in ["clean", "repeat", "change", "mixed"] {
+                let source = Watched::new(size);
+                let shadow = find(source.at as u64, size as u64).expect("registered shadow");
+                assert!(!shadow.in_place());
+                assert!(shadow.card.is_some());
+                let on_card = shadow.card.as_ref().unwrap().on_card;
+                let back = host.read_back_buffer(size as u64).expect("readback");
+                let list = host.new_list().expect("list");
+                let mut data = vec![0u8; size];
+                let mut prev = data.clone();
+                for i in 0..8u32 {
+                    let write = i == 0 || mode != "clean";
+                    let generation = match mode {
+                        "clean" | "repeat" => 1,
+                        "change" => i + 1,
+                        "mixed" => i / 2 + 1,
+                        _ => unreachable!(),
+                    };
+                    if write {
+                        for (k, b) in data.iter_mut().enumerate() {
+                            *b = (k.wrapping_mul(17) as u8).wrapping_add(generation as u8);
+                        }
+                        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), source.at as *mut u8, size); }
+                    }
+                    let prior = [AUDIT_BYTES[0].load(Ordering::Relaxed), AUDIT_BYTES[1].load(Ordering::Relaxed)];
+                    let before = CARD_STATS[0].load(Ordering::Relaxed);
+                    shadow.refresh(&list, source.at as u64, size as u64);
+                    list.keep(&shadow.buffer);
+                    list.keep(&back);
+                    unsafe { list.list.CopyBufferRegion(&back, 0, &shadow.buffer, 0, size as u64); }
+                    list.close();
+                    host.execute(&[&list]);
+                    list.reset();
+                    let mut p = std::ptr::null_mut();
+                    unsafe {
+                        back.Map(0, None, Some(&mut p)).expect("map");
+                        assert!(!p.is_null());
+                        assert_eq!(std::slice::from_raw_parts(p.cast::<u8>(), size), data.as_slice());
+                        back.Unmap(0, None);
+                    }
+                    let uploaded = CARD_STATS[0].load(Ordering::Relaxed) - before;
+                    let observed = AUDIT_BYTES[0].load(Ordering::Relaxed) - prior[0];
+                    let identical = AUDIT_BYTES[1].load(Ordering::Relaxed) - prior[1];
+                    assert!(identical <= observed && observed <= uploaded);
+                    if i == 0 || !write { assert_eq!(observed, 0); }
+                    if i != 0 && data == prev { assert_eq!(identical, observed); }
+                    if i != 0 && data != prev { assert_eq!(identical, 0); }
+                    println!("IMMUTABLE_AUDIT_EXACT size={size} mode={mode} frame={i} on_card={on_card} uploaded={uploaded} observed={observed} identical={identical}");
+                    prev.copy_from_slice(&data);
+                    total_verified += size as u64;
+                }
+            }
+        }
+        assert_eq!(host.log_messages(), None);
+        assert_eq!(total_verified, 35651584);
+        println!("IMMUTABLE_AUDIT_COMPLETE frames=64 bytes={total_verified}");
+    }
 }

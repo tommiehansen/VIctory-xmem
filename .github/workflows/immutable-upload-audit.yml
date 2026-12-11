@@ -1,0 +1,31 @@
+name: Immutable upload audit
+on:
+  push:
+    branches: [dev2/immutable-shadow-repeat-audit-windows-v1]
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      VICTORY_D3D12_WARP: "1"
+      VICTORY_WARP: "1"
+      VICTORY_IMMUTABLE_UPLOAD_AUDIT: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Compile and execute actual Shadow readback
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --release -p victory-gpu --features diagnostics --lib immutable_upload_audit_exact -- --ignored --nocapture --test-threads=1 2>&1 | tee audit.txt
+          test "$(grep -c 'IMMUTABLE_AUDIT_EXACT size=' audit.txt)" -eq 64
+          grep -F 'IMMUTABLE_AUDIT_COMPLETE frames=64 bytes=35651584' audit.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: audit
+          path: audit.txt
