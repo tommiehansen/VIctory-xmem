@@ -25,6 +25,8 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 mod staging_pool;
+#[cfg(test)]
+mod staging_reuse;
 
 /// What the card is given for a stretch of title memory: the title's own
 /// memory, placed (`crate::inplace`); zeros where that cannot be

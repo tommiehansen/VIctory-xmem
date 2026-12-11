@@ -88,6 +88,8 @@ pub(super) fn give(buffer: ID3D12Resource, data: *mut u8, size: u64) {
 
 pub(super) fn trim() {
     let low_ram = crate::host::available_physical_ram().is_some_and(|n| n < 512 << 20);
+    #[cfg(test)]
+    let low_ram = low_ram || FORCE_PRESSURE.load(std::sync::atomic::Ordering::Relaxed);
     let mut gone = Vec::new();
     if let Ok(mut pool) = POOL.try_lock() {
         let mut bytes = pool.bytes;
@@ -108,4 +110,37 @@ pub(super) fn trim() {
     }
     // Resource destruction does not hold the pool lock.
     drop(gone);
+}
+
+#[cfg(test)]
+pub(super) static FORCE_PRESSURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub(super) fn count(size: u64) -> usize {
+    POOL.lock().unwrap().bins.get(&size).map_or(0, Vec::len)
+}
+
+#[cfg(test)]
+pub(super) fn bytes() -> u64 {
+    POOL.lock().unwrap().bytes
+}
+
+#[cfg(test)]
+pub(super) fn age_stock() {
+    let mut pool = POOL.lock().unwrap();
+    for bin in pool.bins.values_mut() {
+        for spare in bin {
+            spare.since = Instant::now().checked_sub(IDLE).unwrap();
+        }
+    }
+}
+
+#[cfg(test)]
+pub(super) fn clear() {
+    let mut pool = POOL.lock().unwrap();
+    let old = std::mem::take(&mut pool.bins);
+    pool.bytes = 0;
+    drop(pool);
+    drop(old);
 }
