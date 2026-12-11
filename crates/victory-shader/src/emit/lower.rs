@@ -11120,7 +11120,7 @@ impl<'a> Lower<'a> {
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(inst, soffset)?;
             if super::wide_scalar_cbv_rows() && count == 16 && extra.is_none() {
-                let (bits, low) = self.s.m.low_bits_of(so, 8);
+                let (bits, low) = self.s.m.wide_cbv_low_bits(so, 8);
                 if bits >= 4 {
                     wide_cbv_residue = Some(low.wrapping_add(*offset as u32) & 15);
                 }

@@ -557,6 +557,22 @@ impl Module {
         }
     }
 
+    // The scalar shift lowerer masks even literal shift amounts before emitting Shl.
+    // Keep this stronger proof local to the opt-in wide CBV path.
+    pub(crate) fn wide_cbv_low_bits(&self, v: V, depth: u8) -> (u32, u32) {
+        let baseline = self.low_bits_of(v, depth);
+        if baseline.0 >= 4 || depth == 0 { return baseline; }
+        let V::Inst(i) = v else { return baseline; };
+        let Op::Bin(Bin::Shl, a, b) = self.insts[i as usize].op else {
+            return baseline;
+        };
+        let (shift_bits, shift) = self.low_bits_of(b, depth - 1);
+        if shift_bits != 32 || shift >= 32 { return baseline; }
+        let (bits, low) = self.low_bits_of(a, depth - 1);
+        let proven = (bits + shift).min(32);
+        if proven > baseline.0 { (proven, low << shift) } else { baseline }
+    }
+
     pub(crate) fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
