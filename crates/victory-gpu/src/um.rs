@@ -2983,42 +2983,43 @@ mod tests {
         const STREAM_PAGES: usize = 64; // 4 MiB cross-tick CPU-written streaming ring
         const RO_PAGES: usize = 64; // 4 MiB read-only replicated GPU+CPU data
         const STATIC_PAGES: usize = 32; // 2 MiB one-shot static upload control
-        const TOTAL_PAGES: usize = STREAM_PAGES + RO_PAGES + STATIC_PAGES;
-        const TOTAL_BYTES: usize = TOTAL_PAGES * K64;
+        const STREAM_BYTES: usize = STREAM_PAGES * K64;
+        const RO_BYTES: usize = RO_PAGES * K64;
 
         let mut base_tick = 100u64;
         let run_primary = |provenance_on: bool, tick_cursor: &mut u64, verify_gpu: bool| -> (u128, [u64; 5]) {
             residency::set_access_provenance(provenance_on);
-            let (id, win) = pool(TOTAL_BYTES as u64, false, true).expect("paged RAM pool");
-            let at = title_range(TOTAL_BYTES);
-            assert_eq!(lazy::bind_committed(id, 0, TOTAL_BYTES, at), Some(true));
-            span(at, TOTAL_BYTES);
-
-            // Seed read-only replicated region and promote it cleanly before timed loop.
-            fill(win, STREAM_PAGES..STREAM_PAGES + RO_PAGES, 11);
-            fill(win, STREAM_PAGES + RO_PAGES..TOTAL_PAGES, 21);
-            let ro_at = at + STREAM_PAGES * K64;
-            let static_win = win + (STREAM_PAGES + RO_PAGES) * K64;
-            let static_at = at + (STREAM_PAGES + RO_PAGES) * K64;
+            // Isolate read-only replicated pool during pre-warm so `bind_committed`
+            // on the streaming pool cannot trigger `seen` before the timed loop starts.
+            let (ro_id, ro_win) = pool(RO_BYTES as u64, false, true).expect("paged RO pool");
+            let ro_at = title_range(RO_BYTES);
+            assert_eq!(lazy::bind_committed(ro_id, 0, RO_BYTES, ro_at), Some(true));
+            span(ro_at, RO_BYTES);
+            fill(ro_win, 0..RO_PAGES, 11);
 
             // Pre-warm RO region into VRAM replicas across 2 ticks + 1 wave.
             for _ in 0..2 {
-                residency::heat(ro_at, RO_PAGES * K64, Reader::Buffer);
+                residency::heat(ro_at, RO_BYTES, Reader::Buffer);
                 *tick_cursor += 1;
                 residency::test_step(*tick_cursor);
             }
             while !tick_cursor.is_multiple_of(5) {
-                residency::heat(ro_at, RO_PAGES * K64, Reader::Buffer);
+                residency::heat(ro_at, RO_BYTES, Reader::Buffer);
                 *tick_cursor += 1;
                 residency::test_step(*tick_cursor);
             }
-            assert!(
-                window_on_card(win + STREAM_PAGES * K64, RO_PAGES * K64),
-                "RO region replicated"
-            );
-
-            // Drain any pending background settlement before timing.
+            assert!(window_on_card(ro_win, RO_BYTES), "RO region replicated");
             assert!(um.settle());
+
+            let (stream_id, stream_win) =
+                pool(STREAM_BYTES as u64, false, true).expect("paged streaming pool");
+            let stream_at = title_range(STREAM_BYTES);
+            assert_eq!(
+                lazy::bind_committed(stream_id, 0, STREAM_BYTES, stream_at),
+                Some(true)
+            );
+            span(stream_at, STREAM_BYTES);
+
             let mut cpu_read_buf = vec![0u8; 16 * K64];
             let counts_before = residency::test_counts();
             let started = Instant::now();
@@ -3039,13 +3040,13 @@ mod tests {
                 for sub in 0..5u64 {
                     if sub == 0 || sub == 2 {
                         let salt = 30 + step * 2 + u64::from(sub == 2);
-                        fill(win, 0..STREAM_PAGES, salt);
-                        residency::window_written(win, STREAM_PAGES * K64);
+                        fill(stream_win, 0..STREAM_PAGES, salt);
+                        residency::window_written(stream_win, STREAM_BYTES);
                     }
-                    residency::heat(at, STREAM_PAGES * K64, Reader::Buffer);
-                    residency::heat(ro_at, RO_PAGES * K64, Reader::Buffer);
+                    residency::heat(stream_at, STREAM_BYTES, Reader::Buffer);
+                    residency::heat(ro_at, RO_BYTES, Reader::Buffer);
                     if seen_mode {
-                        lazy::want(at, STREAM_PAGES * K64, lazy::Who::Record);
+                        lazy::want(stream_at, STREAM_BYTES, lazy::Who::Record);
                     }
                     *tick_cursor += 1;
                     residency::test_step(*tick_cursor);
@@ -3062,7 +3063,7 @@ mod tests {
             ];
 
             assert_eq!(
-                wrong(&cpu_read_buf, STREAM_PAGES + 1, 11),
+                wrong(&cpu_read_buf, 1, 11),
                 Vec::<usize>::new(),
                 "CPU read_through byte parity"
             );
@@ -3070,26 +3071,28 @@ mod tests {
                 // Verify both final streaming RAM-written bytes (salt = 30 + 5*2 + 1 = 41)
                 // and RO replicated bytes on physical GPU.
                 assert_eq!(
-                    wrong(&card(at, STREAM_PAGES * K64), 0, 41),
+                    wrong(&card(stream_at, STREAM_BYTES), 0, 41),
                     Vec::<usize>::new(),
                     "GPU streaming bytes exact"
                 );
                 assert_eq!(
-                    wrong(&card(ro_at, RO_PAGES * K64), STREAM_PAGES, 11),
+                    wrong(&card(ro_at, RO_BYTES), 0, 11),
                     Vec::<usize>::new(),
                     "GPU replicated RO bytes exact"
                 );
                 assert_eq!(
-                    wrong(&cpu(win, 0..STREAM_PAGES), 0, 41),
+                    wrong(&cpu(stream_win, 0..STREAM_PAGES), 0, 41),
                     Vec::<usize>::new(),
                     "CPU streaming window bytes exact"
                 );
-                let _ = (static_win, static_at);
             }
 
-            assert_eq!(lazy::unbind(at, TOTAL_BYTES), Some(true));
-            pool_gone(id);
-            unsafe { assert_ne!(VirtualFree(at as *mut c_void, 0, MEM_RELEASE), 0) };
+            assert_eq!(lazy::unbind(stream_at, STREAM_BYTES), Some(true));
+            pool_gone(stream_id);
+            unsafe { assert_ne!(VirtualFree(stream_at as *mut c_void, 0, MEM_RELEASE), 0) };
+            assert_eq!(lazy::unbind(ro_at, RO_BYTES), Some(true));
+            pool_gone(ro_id);
+            unsafe { assert_ne!(VirtualFree(ro_at as *mut c_void, 0, MEM_RELEASE), 0) };
             (elapsed_ns, delta)
         };
 

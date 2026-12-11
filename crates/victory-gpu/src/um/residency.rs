@@ -1175,10 +1175,14 @@ fn note_ram_write(paged: &Paged, index: usize) {
     if !access_provenance_on() || paged.combined.load(Ordering::Relaxed) || index >= paged.pages() {
         return;
     }
-    if paged.flags[index].load(Ordering::Acquire) & ON_CARD != 0 {
+    let flags = paged.flags[index].load(Ordering::Acquire);
+    if flags & ON_CARD != 0 {
         return;
     }
     paged.hits[index].store(0, Ordering::Relaxed);
+    if settled_strikes(flags) {
+        return;
+    }
     let acc = &paged.access[index];
     let mut cur = acc.load(Ordering::Relaxed);
     loop {
