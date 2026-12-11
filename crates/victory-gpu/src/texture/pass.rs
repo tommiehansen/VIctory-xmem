@@ -39,6 +39,8 @@ impl Rider {
     /// It went with submission `number`.
     pub(crate) fn sent(&self, number: u64) {
         self.sent.store(number, Relaxed);
+        #[cfg(test)]
+        if TEST_BASELINE.load(Relaxed) { return; }
         RETIREMENT.notify();
     }
 }
@@ -78,8 +80,15 @@ static RETIREMENT: RetirementWake = RetirementWake::new();
 #[cfg(test)]
 static TEST_FULL_WAITS: AtomicU64 = AtomicU64::new(0);
 
+// Exclusive ignored paired test: restore baseline notifications and retirement together.
+#[cfg(test)]
+static TEST_BASELINE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Called after the host publishes its completed submission number.
 pub(crate) fn submission_finished() {
+    #[cfg(test)]
+    if TEST_BASELINE.load(Relaxed) { return; }
     RETIREMENT.notify();
 }
 
@@ -157,6 +166,10 @@ fn list(
     idle: &mut Vec<Arc<Rider>>,
     flying: &mut Vec<Arc<Rider>>,
 ) -> Option<Arc<Rider>> {
+    #[cfg(test)]
+    if TEST_BASELINE.load(Relaxed) {
+        return baseline_list(host, idle, flying);
+    }
     loop {
         let finished = crate::host::submissions().1;
         retire_landed(flying, idle, |r| landed(r.sent.load(Relaxed), finished), |r| {
@@ -179,6 +192,35 @@ fn list(
             let finished = crate::host::submissions().1;
             flying.iter().any(|r| landed(r.sent.load(Relaxed), finished))
         });
+    }
+}
+
+// Exact upstream retirement and polling, with the same test-only wait witness.
+#[cfg(test)]
+fn baseline_list(
+    host: &crate::host::Host,
+    idle: &mut Vec<Arc<Rider>>,
+    flying: &mut Vec<Arc<Rider>>,
+) -> Option<Arc<Rider>> {
+    loop {
+        let finished = crate::host::submissions().1;
+        let (landed, still): (Vec<_>, Vec<_>) = std::mem::take(flying).into_iter().partition(|r| {
+            let sent = r.sent.load(Relaxed);
+            sent != 0 && sent <= finished
+        });
+        *flying = still;
+        for rider in landed {
+            rider.list.reset();
+            rider.sent.store(0, Relaxed);
+            idle.push(rider);
+        }
+        if let Some(rider) = idle.pop() { return Some(rider); }
+        if flying.len() < LISTS {
+            let list = host.new_list().ok()?;
+            return Some(Arc::new(Rider { list, sent: AtomicU64::new(0) }));
+        }
+        TEST_FULL_WAITS.fetch_add(1, Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
 
@@ -579,10 +621,11 @@ mod rider_lifecycle_tests {
             unsafe {
                 let mut mapped = std::ptr::null_mut();
                 self.readback.Map(0, None, Some(&mut mapped)).expect("readback map");
-                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), SIZE);
                 for y in 0..HEIGHT {
+                    // Only the initialized texels, not undefined row padding.
+                    let bytes = std::slice::from_raw_parts(mapped.cast::<u8>().add(y * PITCH), WIDTH * 4);
                     for x in 0..WIDTH * 4 {
-                        assert_eq!(bytes[y * PITCH + x], Self::byte(round, slot, y, x),
+                        assert_eq!(bytes[x], Self::byte(round, slot, y, x),
                             "round {round}, rider {slot}, row {y}, byte {x}");
                     }
                 }
@@ -662,6 +705,121 @@ mod rider_lifecycle_tests {
             idle.push(rider);
             flying = still;
             println!("RIDER_RELAY_LIFECYCLE round={round} riders={LISTS} exact_bytes={} full_wait=1", LISTS * WIDTH * HEIGHT * 4);
+        }
+    }
+    struct RestoreCandidate;
+    impl Drop for RestoreCandidate {
+        fn drop(&mut self) { TEST_BASELINE.store(false, Relaxed); }
+    }
+
+    fn submission_trial(
+        host: &'static crate::host::Host,
+        payloads: &[Payload],
+        candidate: bool,
+        count: usize,
+        seed: usize,
+        round: usize,
+    ) -> u64 {
+        assert!(take().is_empty());
+        TEST_BASELINE.store(!candidate, Relaxed);
+        let _restore = RestoreCandidate;
+        let (mut idle, mut flying) = if candidate {
+            (Vec::with_capacity(LISTS), Vec::with_capacity(LISTS))
+        } else { (Vec::new(), Vec::new()) };
+        let copies = count.max(1);
+        for (slot, payload) in payloads.iter().take(count).enumerate() {
+            let rider = list(host, &mut idle, &mut flying).expect("rider");
+            payload.record_upload(&rider.list, round, slot);
+            rider.list.close();
+            flying.push(rider);
+        }
+        let ids: Vec<_> = flying.iter().map(|r| Arc::as_ptr(r) as usize).collect();
+        put_back(flying.clone());
+        let title = host.new_list().expect("title list");
+        if count == 0 { payloads[0].record_upload(&title, round, 0); }
+        for payload in payloads.iter().take(copies) { payload.record_readback(&title); }
+        title.close();
+        let before = crate::host::submissions().1;
+        let waits = TEST_FULL_WAITS.load(Relaxed);
+        let elapsed;
+        if count == LISTS {
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let rider = list(host, &mut idle, &mut flying).expect("retired rider");
+                let observed = Instant::now();
+                tx.send((rider, idle, flying, observed)).unwrap();
+            });
+            let waiting = Instant::now();
+            while TEST_FULL_WAITS.load(Relaxed) == waits {
+                assert!(waiting.elapsed() < Duration::from_secs(5), "full pool never waited");
+                std::thread::yield_now();
+            }
+            assert!(rx.try_recv().is_err(), "unsent rider recycled");
+            // Alternate matched short submission gaps outside measured interval.
+            std::thread::sleep(Duration::from_micros(40 + (seed * 83) as u64));
+            let started = Instant::now();
+            host.execute_late(vec![crate::list::Detached::for_rider_test(title)], vec![0]);
+            crate::host::settle_for_fence();
+            let (rider, returned, still, observed) = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            elapsed = Instant::now().max(observed).duration_since(started);
+            worker.join().unwrap();
+            assert!(still.is_empty());
+            assert_eq!(returned.len(), LISTS - 1);
+            assert_eq!(Arc::as_ptr(&rider) as usize, *ids.last().unwrap());
+            assert_eq!(returned.iter().map(|r| Arc::as_ptr(r) as usize).collect::<Vec<_>>(), ids[..LISTS-1]);
+            assert_eq!(rider.sent.load(Relaxed), 0);
+        } else {
+            // Include the real publication and subsequent retirement/reset even
+            // when no full-pool wait is required. Zero riders need no retirement.
+            let started = Instant::now();
+            host.execute_late(vec![crate::list::Detached::for_rider_test(title)], vec![0]);
+            crate::host::settle_for_fence();
+            if count != 0 {
+                let rider = list(host, &mut idle, &mut flying).expect("retired rider");
+                elapsed = started.elapsed();
+                assert!(flying.is_empty());
+                assert_eq!(Arc::as_ptr(&rider) as usize, *ids.last().unwrap());
+                assert_eq!(idle.iter().map(|r| Arc::as_ptr(r) as usize).collect::<Vec<_>>(), ids[..count-1]);
+                assert_eq!(rider.sent.load(Relaxed), 0);
+            } else {
+                elapsed = started.elapsed();
+            }
+            assert_eq!(TEST_FULL_WAITS.load(Relaxed), waits);
+        }
+        assert!(take().is_empty());
+        assert!(crate::host::submissions().1 > before);
+        for (slot, payload) in payloads.iter().take(copies).enumerate() { payload.verify(round, slot); }
+        elapsed.as_nanos().max(1) as u64
+    }
+
+    #[test]
+    #[ignore = "exclusive real relay submission AB/AA; no gameplay"]
+    fn rider_submission_actual_ab_aa() {
+        let host = crate::host::host().expect("D3D12 host required");
+        let payloads: Vec<_> = (0..LISTS).map(|_| Payload::new(host)).collect();
+        for count in [0usize, 1, 4, LISTS] {
+            for seed in 0..2 {
+                let sample = |candidate, round| {
+                    let mut samples = [0u64; 5];
+                    for (i, ns) in samples.iter_mut().enumerate() {
+                        *ns = submission_trial(host, &payloads, candidate, count, seed, round * 5 + i);
+                    }
+                    samples.sort_unstable();
+                    samples[2]
+                };
+                sample(false, 0);
+                sample(true, 1);
+                for block in 0..13 {
+                    let aa = block >= 10;
+                    let order = if block % 2 == 0 { [false, true, true, false] }
+                        else { [true, false, false, true] };
+                    for (leg, arm) in order.into_iter().enumerate() {
+                        let ns = sample(arm && !aa, 2 + block * 4 + leg);
+                        println!("RIDER_SUBMIT_PAIR count={count} seed={seed} block={block} family={} leg={leg} candidate={arm} ns={ns} exact=1 copies={} full={}",
+                            if aa { "aa" } else { "ab" }, count.max(1) * 5, usize::from(count == LISTS));
+                    }
+                }
+            }
         }
     }
 }
