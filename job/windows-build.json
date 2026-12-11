@@ -2,8 +2,8 @@
   "repository": "tommiehansen/VIctory-xmem",
   "source_repository": "tommiehansen/VIctory-xmem",
   "baseline": "f202962206f2358774eabf53eaac09efaf7dfd40",
-  "candidate": "67f728c2446062e6df6440d9f96736b1953b8c08",
+  "candidate": "2d84d2940a569cf722685e3535db204ad115b73a",
   "inputs": {
-    "job/windows.ps1": "64c4f1b1b1342906188420c6a5997ab59d38e3b4"
+    "job/windows.ps1": "f1e9940149599eecd47c9c27f03d604edd7a3419"
   }
 }
