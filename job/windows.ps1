@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
 $env:VICTORY_D3D12_WARP = '1'
-$source_sha = 'e5060a844443e5a765c67c1c67c30f8724ea8387'
+$source_sha = 'bea868d99056897f653a7cda18203d0a101241b8'
 $root = Join-Path $env:RUNNER_TEMP 'pool-nofit-hint'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
@@ -12,7 +12,7 @@ git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-x
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source mismatch' }
 $check = @{
-  'crates/victory-gpu/src/pool.rs' = 'ec8b035aafeb6b646a30ea5a060a4f97784e77c2'
+  'crates/victory-gpu/src/pool.rs' = 'f9390477bc35511b73f1a6e5c88246ed945d47fb'
 }
 foreach ($item in $check.GetEnumerator()) {
   if ((git -C $root hash-object $item.Key).Trim() -ne $item.Value) { throw ('source blob mismatch: ' + $item.Key) }
@@ -45,5 +45,5 @@ try {
   $rows = [regex]::Matches($result, 'POOL26_PAIR scenario=(?:fragmented_nofit|alternating_nofit|fragmented_fit|quiet_fit) block=(?:[0-9]|10|11) family=(?:ab|aa) leg=[0-3] hinted=(?:true|false) ns=\d+ exact=1')
   if ($rows.Count -ne 384) { throw ('expected 384 exact rows, got ' + $rows.Count) }
 } finally { Pop-Location }
-@('source=e5060a844443e5a765c67c1c67c30f8724ea8387','production=e5060a844443e5a765c67c1c67c30f8724ea8387','base=8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451','family=pool-nofit-hint-v1','adapter=Windows-CPU-software-only') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=bea868d99056897f653a7cda18203d0a101241b8','production=bea868d99056897f653a7cda18203d0a101241b8','base=8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451','family=pool-nofit-hint-v2','adapter=Windows-CPU-software-only') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
 
