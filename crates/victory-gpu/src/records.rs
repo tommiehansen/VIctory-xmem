@@ -454,6 +454,70 @@ pub(crate) fn read_canon_desc_locked(cslot: u32, null_desc: [u32; 8]) -> [u32; 8
 ///   `propagate_dirty_tsharps` observes `hint_len` or drains dirty bits.
 static TSHARP_SYNC: RwLock<()> = RwLock::new(());
 
+// opt-in diagnostics only; log after the exclusive guard has dropped.
+#[cfg(feature = "diagnostics")]
+struct TsharpPropagationProfile {
+    started: std::time::Instant,
+    acquired: Option<std::time::Instant>,
+    scan_started: Option<std::time::Instant>,
+    scan_ns: u64,
+    dirty_seen: bool,
+    heap_cells: usize,
+    overflow_slots: usize,
+    scanned_cells: usize,
+    matched_cells: usize,
+    canon_reads: usize,
+}
+
+#[cfg(feature = "diagnostics")]
+impl TsharpPropagationProfile {
+    fn new() -> Option<Self> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        if !*ENABLED.get_or_init(|| {
+            std::env::var("VICTORY_TSHARP_PROFILE").as_deref() == Ok("1")
+        }) {
+            return None;
+        }
+        Some(Self {
+            started: std::time::Instant::now(),
+            acquired: None,
+            scan_started: None,
+            scan_ns: 0,
+            dirty_seen: false,
+            heap_cells: 0,
+            overflow_slots: 0,
+            scanned_cells: 0,
+            matched_cells: 0,
+            canon_reads: 0,
+        })
+    }
+
+    fn elapsed_ns(duration: std::time::Duration) -> u64 {
+        duration.as_nanos().min(u64::MAX as u128) as u64
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for TsharpPropagationProfile {
+    fn drop(&mut self) {
+        let Some(acquired) = self.acquired else { return };
+        let finished = std::time::Instant::now();
+        tracing::info!(
+            frame = ?crate::frame::current(),
+            dirty = self.dirty_seen,
+            heap_cells = self.heap_cells,
+            overflow_slots = self.overflow_slots,
+            scanned_cells = self.scanned_cells,
+            matched_cells = self.matched_cells,
+            canon_reads = self.canon_reads,
+            lock_wait_ns = Self::elapsed_ns(acquired.duration_since(self.started)),
+            lock_held_ns = Self::elapsed_ns(finished.duration_since(acquired)),
+            scan_ns = self.scan_ns,
+            "records: tsharp propagation profile"
+        );
+    }
+}
+
 /// Propagates any canonical `T#` descriptors updated via `on_canon_descriptor_write`
 /// (texture upload flips, `refresh_texture`, `rest`, `unmake`, `stand_in`) into
 /// every live `heap_copy` `T#` mirror slot.
@@ -468,9 +532,20 @@ static TSHARP_SYNC: RwLock<()> = RwLock::new(());
 /// `POOLS[1].turn` across `each_view` while acquiring `TSHARP_SYNC.read()`
 /// per chunk (#924 AB-BA deadlock).
 fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
+    #[cfg(feature = "diagnostics")]
+    let mut profile = TsharpPropagationProfile::new();
     let _lock = TSHARP_SYNC.write().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    if let Some(p) = profile.as_mut() {
+        p.acquired = Some(std::time::Instant::now());
+        p.heap_cells = (count as usize).min(cells.len());
+    }
     if !TSHARP_ANY_DIRTY.swap(false, AcqRel) {
         return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(p) = profile.as_mut() {
+        p.dirty_seen = true;
     }
     let len = (count as usize).min(cells.len());
     if len == 0 {
@@ -542,11 +617,20 @@ fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
     if overflow_n == 0 {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    if let Some(p) = profile.as_mut() {
+        p.overflow_slots = overflow_n;
+        p.scan_started = Some(std::time::Instant::now());
+    }
     let tex_words = len.div_ceil(64).div_ceil(64).min(HEAP_COPY_TEX_WORDS);
     if overflow_n <= overflow_small.len() {
         let mut descs = [[0u32; 8]; 8];
         for i in 0..overflow_n {
             descs[i] = read_canon_desc(overflow_small[i], null_tsharp);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(p) = profile.as_mut() {
+            p.canon_reads = overflow_n;
         }
         let small_slice = &overflow_small[..overflow_n];
         for w_idx in 0..tex_words {
@@ -556,11 +640,19 @@ fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
                 mask &= mask - 1;
                 let lo = ((w_idx << 6) | b) << 6;
                 let hi = (lo + 64).min(len);
+                #[cfg(feature = "diagnostics")]
+                if let Some(p) = profile.as_mut() {
+                    p.scanned_cells += hi.saturating_sub(lo);
+                }
                 for index in lo..hi {
                     let cslot = cells[index].load(Relaxed);
                     if cslot >= min_slot && cslot <= max_slot {
                         for (i, &target) in small_slice.iter().enumerate() {
                             if cslot == target {
+                                #[cfg(feature = "diagnostics")]
+                                if let Some(p) = profile.as_mut() {
+                                    p.matched_cells += 1;
+                                }
                                 // SAFETY: `tdst_base + index * 32` is mapped in `HostHeap`'s `T#` mirror.
                                 unsafe { write_slot_32(tdst_base + index * 32, &descs[i]) };
                                 break;
@@ -592,12 +684,21 @@ fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
                 mask &= mask - 1;
                 let lo = ((w_idx << 6) | b) << 6;
                 let hi = (lo + 64).min(len);
+                #[cfg(feature = "diagnostics")]
+                if let Some(p) = profile.as_mut() {
+                    p.scanned_cells += hi.saturating_sub(lo);
+                }
                 for index in lo..hi {
                     let cslot = cells[index].load(Relaxed);
                     if cslot >= min_slot && cslot <= max_slot {
                         // SAFETY: `cslot <= max_slot < SLOTS`, so `(cslot >> 6) < WORDS`.
                         let w = unsafe { *dirty.get_unchecked((cslot >> 6) as usize) };
                         if (w >> (cslot & 63)) & 1 != 0 {
+                            #[cfg(feature = "diagnostics")]
+                            if let Some(p) = profile.as_mut() {
+                                p.matched_cells += 1;
+                                p.canon_reads += 1;
+                            }
                             let desc = read_canon_desc(cslot, null_tsharp);
                             // SAFETY: `tdst_base + index * 32` is mapped in `HostHeap`'s `T#` mirror.
                             unsafe { write_slot_32(tdst_base + index * 32, &desc) };
@@ -608,6 +709,12 @@ fn propagate_dirty_tsharps(at: usize, count: u32, cells: &[AtomicU32]) {
         }
         for w_idx in dirty_words {
             dirty[w_idx] = 0;
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(p) = profile.as_mut() {
+        if let Some(started) = p.scan_started {
+            p.scan_ns = TsharpPropagationProfile::elapsed_ns(started.elapsed());
         }
     }
 }
