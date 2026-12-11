@@ -2184,7 +2184,7 @@ mod tests {
                         l.detile(&tiled, 0, 0, &mut got, row, 0).unwrap();
                         assert_eq!(got, want);
                         let mut retiled = vec![0x33; l.size as usize];
-                        l.tile(&got, 0, 0, &mut retiled, row, 0).unwrap();
+                        l.tile(&mut retiled, 0, 0, &got, row, 0).unwrap();
                         for y in 0..5 {
                             for x in 0..width {
                                 let off = l.offset(0, x, y, 0).unwrap() as usize;
