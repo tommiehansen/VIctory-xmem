@@ -1114,6 +1114,8 @@ fn ask_run(
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    #[cfg(test)]
+    let _trace = texture_watch_probe::Call::new(guarded);
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Asked ahead with the submission's other ranges: the journal has it.
     // (The standing number changes only with the journal held alone, so its
@@ -1121,7 +1123,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let ahead = |j: &Journal| {
         j.ahead
             .holds(first, last)
-            .then(|| (j.ahead_asked, j.notes.range(first, last)))
+            .then(|| {
+                #[cfg(test)]
+                let _list = texture_watch_probe::ListTime::new();
+                (j.ahead_asked, j.notes.range(first, last))
+            })
     };
     // A fresh number and the notes of the range, its parts held meanwhile
     // (renderer port #7, switch or not: who notes shared takes its number
@@ -1129,9 +1135,18 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let fresh = || {
         let j = journal();
         let held = j.notes.hold(shards_of(first, last), false);
-        (next_asking(), held.range(first, last))
+        #[cfg(not(test))]
+        return (next_asking(), held.range(first, last));
+        #[cfg(test)]
+        {
+            let now = next_asking();
+            let _list = texture_watch_probe::ListTime::new();
+            (now, held.range(first, last))
+        }
     };
     if let Some(known) = ahead(&journal()) {
+        #[cfg(test)]
+        texture_watch_probe::mark(0);
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
@@ -1141,18 +1156,24 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             tally(2, 1);
             crate::faultbook::note(crate::faultbook::What::Known, first, last, 0);
         }
+        #[cfg(test)]
+        texture_watch_probe::mark(1);
         return Some(fresh());
     }
     // Renderer port #6: view memory, which the kernel would refuse, and the
     // caller does not ask the guards (textures, which then guard by a way of
     // their own): no kernel call, ~300 a frame (run guard-2).
     if !guarded && refused_as_view(start, end) {
+        #[cfg(test)]
+        texture_watch_probe::mark(2);
         return None;
     }
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
     if let Some(known) = ahead(&journal()) {
+        #[cfg(test)]
+        texture_watch_probe::mark(0);
         return Some(known);
     }
     let mut guards_asked = false;
@@ -1169,10 +1190,16 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     } else {
         kernel_written(first, last)
     } {
-        Some(pages) => pages,
+        Some(pages) => {
+            #[cfg(test)]
+            texture_watch_probe::mark(3);
+            pages
+        },
         None => {
             guards_asked = true;
             if !guarded {
+                #[cfg(test)]
+                texture_watch_probe::mark(4);
                 return None;
             }
             #[cfg(feature = "diagnostics")]
@@ -1199,6 +1226,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                     slow(us);
                 }
             }
+            #[cfg(test)]
+            texture_watch_probe::mark(if written.is_none() { 7 } else if guards_asked { 5 } else { 6 });
             written?
         }
     };
@@ -1219,6 +1248,8 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
             held.note(page, parts, now);
         }
         port7_count(P7_SHARED_NOTES, 1);
+        #[cfg(test)]
+        let _list = texture_watch_probe::ListTime::new();
         (now, held.range(first, last))
     };
     // Noted: what the guards made clean of it is known by its bits from
@@ -6254,6 +6285,67 @@ mod rearm_tests {
         // SAFETY: our allocation from above.
         unsafe {
             VirtualFree(at as *mut _, 0, MEM_RELEASE);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod texture_watch_probe {
+    use std::cell::Cell;
+    use std::time::Instant;
+
+    // per-thread counters; only enabled during diagnostic refreshes
+    #[derive(Clone, Copy, Debug, Default)]
+    pub(crate) struct Sample {
+        pub calls: [u64; 2],
+        pub call_ns: [u128; 2],
+        pub paths: [[u64; 8]; 2],
+        pub lists: u64,
+        pub list_ns: u128,
+    }
+    thread_local! {
+        static SAMPLE: Cell<Option<Sample>> = const { Cell::new(None) };
+        static SIDE: Cell<usize> = const { Cell::new(0) };
+    }
+    fn update(f: impl FnOnce(&mut Sample)) {
+        SAMPLE.with(|cell| {
+            if let Some(mut sample) = cell.get() {
+                f(&mut sample);
+                cell.set(Some(sample));
+            }
+        });
+    }
+    pub(crate) fn begin() { SAMPLE.with(|s| s.set(Some(Sample::default()))); }
+    pub(crate) fn end() -> Sample { SAMPLE.with(|s| s.replace(None).unwrap()) }
+    pub(super) struct Call { start: Option<Instant>, side: usize }
+    impl Call {
+        pub(super) fn new(guarded: bool) -> Self {
+            let side = usize::from(guarded);
+            SIDE.with(|s| s.set(side));
+            Self { start: SAMPLE.with(|s| s.get().map(|_| Instant::now())), side }
+        }
+    }
+    impl Drop for Call {
+        fn drop(&mut self) {
+            if let Some(start) = self.start {
+                update(|s| { s.calls[self.side] += 1; s.call_ns[self.side] += start.elapsed().as_nanos(); });
+            }
+        }
+    }
+    pub(super) fn mark(path: usize) {
+        SIDE.with(|side| update(|s| s.paths[side.get()][path] += 1));
+    }
+    pub(super) struct ListTime(Option<Instant>);
+    impl ListTime {
+        pub(super) fn new() -> Self {
+            Self(SAMPLE.with(|s| s.get().map(|_| Instant::now())))
+        }
+    }
+    impl Drop for ListTime {
+        fn drop(&mut self) {
+            if let Some(start) = self.0 {
+                update(|s| { s.lists += 1; s.list_ns += start.elapsed().as_nanos(); });
+            }
         }
     }
 }

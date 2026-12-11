@@ -4633,3 +4633,6 @@ mod allocation_costs {
         assert!(detiled.contains(&0) && detiled.contains(&1));
     }
 }
+
+#[cfg(test)]
+mod watch_diagnostic;
