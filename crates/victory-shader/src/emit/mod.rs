@@ -2698,6 +2698,18 @@ mod tests {
     #[cfg(windows)]
     #[ignore = "requires actual D3D12 raster execution"]
     fn pixel_first_lane_literal_native_exact() {
+        pixel_first_lane_literal_native_impl(false);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires actual D3D12 raster execution and timestamps"]
+    fn pixel_first_lane_literal_native_perf() {
+        pixel_first_lane_literal_native_impl(true);
+    }
+
+    #[cfg(windows)]
+    fn pixel_first_lane_literal_native_impl(timing: bool) {
         use super::host::{Draw, Host, Root};
         use windows::Win32::Graphics::Direct3D12::{
             D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
@@ -2799,7 +2811,37 @@ mod tests {
                 total += a.len();
                 println!("FIRSTLANE_RASTER_EXACT case={name} size={size} pixels={} covered={covered}", a.len());
             }
+            if timing {
+                for size in [128u32, 512] {
+                    let timed = |arm: usize| {
+                        let (root, pso) = &pipelines[arm];
+                        let (out, ns) = host.draw_timed(root, pso, &Draw {
+                            roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
+                            textures: &[], samplers: &[], vertices: &[], stride: 0,
+                            size: (size, size), mesh_groups: 1,
+                        }, 16).expect("GPU timestamp and readback");
+                        assert!(ns.is_finite() && ns > 0.0);
+                        (out.into_iter().map(|t| t.map(f32::to_bits)).collect::<Vec<_>>(), ns)
+                    };
+                    let reference = timed(0).0;
+                    assert_eq!(reference, timed(1).0, "{name} size={size} warmup readback");
+                    for block in 0..12 {
+                        let order = if block % 2 == 0 { [0, 1, 0, 0] } else { [0, 0, 1, 0] };
+                        let mut ns = [0.0; 4];
+                        for (i, arm) in order.into_iter().enumerate() {
+                            let (out, time) = timed(arm);
+                            assert_eq!(out, reference, "{name} size={size} block={block} arm={arm}");
+                            ns[i] = time;
+                        }
+                        let (base, cand, aa0, aa1) = if block % 2 == 0 {
+                            (ns[0], ns[1], ns[2], ns[3])
+                        } else { (ns[3], ns[2], ns[0], ns[1]) };
+                        println!("FIRSTLANE_RASTER_TIMING case={name} size={size} block={block} base_ns={base:.3} cand_ns={cand:.3} aa0_ns={aa0:.3} aa1_ns={aa1:.3} draws=16");
+                    }
+                }
+            }
         }
+        if timing { println!("FIRSTLANE_RASTER_TIMING_COMPLETE cells=8 blocks=96 draws_per_sample=16"); }
         assert_eq!(total, 4868);
         println!("FIRSTLANE_RASTER_PASS cases=8 pixels={total}");
     }
