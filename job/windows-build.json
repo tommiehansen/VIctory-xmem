@@ -1,0 +1,10 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "8ee35728a6fb9b13e3bd3e45c0861f0ee15a3451",
+  "candidate": "dca84e78ded6a5c45f7afbc86bf8c2fa2a811d52",
+  "inputs": {
+    "job/windows.ps1": "06d17bc4427712d401b9f167725f01f7a8a56edf"
+  },
+  "fixture_commit": "4f9b507a4e8ef0441034e5f5f215efb965d1845b",
+  "comparison": "identical fixture executable, feature off/on; actual scheduler"
+}
