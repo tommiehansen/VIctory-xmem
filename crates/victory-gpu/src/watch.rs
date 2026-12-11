@@ -1994,7 +1994,18 @@ fn publish(pages: &[usize]) {
 /// Whether `block` lies in a placeholder: a reservation in which pages come
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
+#[cfg(test)]
 fn placeholder(block: usize) -> bool {
+    placeholder_region(block, block + 1).0
+}
+
+// Class-wide failures, not address-specific failures such as an unmapped block.
+fn region_class_unavailable(status: i32) -> bool {
+    matches!(status as u32, 0xc000_0002 | 0xc000_0003)
+}
+
+// (classification, exclusive reusable bound, NT status)
+fn placeholder_region(block: usize, limit: usize) -> (bool, usize, i32) {
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2033,7 +2044,52 @@ fn placeholder(block: usize) -> bool {
             std::ptr::null_mut(),
         )
     };
-    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+    if status < 0 {
+        return (false, block + 1, status);
+    }
+    let kind = region.region_type & PLACEHOLDER_RESERVATION != 0;
+    let address = block * BLOCK;
+    let until = region.allocation_base.checked_add(region.region_size)
+        .filter(|&end| region.allocation_base <= address && address < end)
+        .map_or(block + 1, |end| end / BLOCK)
+        .min(limit)
+        .max(block + 1);
+    (kind, until, status)
+}
+
+// Local to one protection walk: never remember an address across remaps.
+#[derive(Default)]
+struct PlaceholderRun {
+    kind: bool,
+    until: usize,
+    unavailable: bool,
+}
+
+impl PlaceholderRun {
+    #[inline]
+    fn classify(
+        &mut self, block: usize, limit: usize,
+        query: impl FnOnce(usize, usize) -> (bool, usize, i32),
+    ) -> bool {
+        if self.unavailable {
+            return false;
+        }
+        if block >= self.until {
+            let (kind, until, status) = query(block, limit);
+            if region_class_unavailable(status) {
+                self.unavailable = true;
+                return false;
+            }
+            if status < 0 {
+                self.kind = false;
+                self.until = block + 1;
+            } else {
+                self.kind = kind;
+                self.until = until.min(limit).max(block + 1);
+            }
+        }
+        self.kind
+    }
 }
 
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
@@ -2795,6 +2851,17 @@ fn protect_here(g: &Guards, from: usize, to: usize) {
 }
 
 fn protect_mapped(g: &Guards, from: usize, to: usize) {
+    let mut run = PlaceholderRun::default();
+    protect_mapped_with(g, from, to, |block, limit| {
+        run.classify(block, limit, placeholder_region)
+    });
+}
+
+#[inline]
+fn protect_mapped_with(
+    g: &Guards, from: usize, to: usize,
+    mut classify: impl FnMut(usize, usize) -> bool,
+) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
         let mut old = 0;
@@ -2855,7 +2922,7 @@ fn protect_mapped(g: &Guards, from: usize, to: usize) {
         }
         if block < uncommitted_until {
             g.absent.insert(block);
-            if placeholder(block) {
+            if classify(block, uncommitted_until.min(to)) {
                 g.held.insert(block);
             }
         }
@@ -4197,6 +4264,116 @@ mod tests {
                 },
             )
         };
+    }
+
+    #[test]
+    fn placeholder_run_only_caches_class_wide_failures() {
+        use super::PlaceholderRun;
+        let mut run = PlaceholderRun::default();
+        for status in [0xc000_0005u32, 0xc000_00bbu32, 0xc000_000du32] {
+            assert!(!run.classify(7, 10, |_, _| (true, 10, status as i32)));
+            assert!(!run.unavailable);
+            run.until = 7;
+        }
+        assert!(run.classify(7, 9, |_, _| (true, 100, 0)));
+        assert!(run.classify(8, 9, |_, _| panic!("bounded classification missed")));
+        assert!(!run.classify(9, 10, |_, _| (false, 10, 0)));
+        for status in [0xc000_0002u32, 0xc000_0003u32] {
+            let mut run = PlaceholderRun::default();
+            assert!(!run.classify(20, 21, |_, _| (false, 21, status as i32)));
+            assert!(!run.classify(25, 30, |_, _| panic!("unsupported class queried again")));
+            // A new walk never inherits previous classification.
+            assert!(PlaceholderRun::default().classify(25, 30, |_, _| (true, 30, 0)));
+        }
+    }
+
+    // Same production protection walk, exact state comparison, real native
+    // queries. The unsupported-class case must activate on the tested host.
+    #[test]
+    fn placeholder_wine_protect_walk_exact() {
+        use super::{PlaceholderRun, Site, PROTECTED, PUBLISHED, guards,
+            placeholder_region, protect_mapped_with, region_class_unavailable};
+        use windows_sys::Win32::System::Memory::{
+            VirtualAlloc, VirtualAlloc2, VirtualFree, PAGE_NOACCESS,
+            MEM_RESERVE, MEM_RELEASE, MEM_RESERVE_PLACEHOLDER,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        for (case, blocks) in [(0, 1usize), (1, 64), (2, 512), (3, 48)] {
+            let at = if case == 3 {
+                placeholder(blocks)
+            } else if case == 2 {
+                unsafe { VirtualAlloc2(GetCurrentProcess(), std::ptr::null(), blocks * BLOCK,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, std::ptr::null_mut(), 0) as usize }
+            } else {
+                unsafe { VirtualAlloc(std::ptr::null(), blocks * BLOCK, MEM_RESERVE, PAGE_NOACCESS) as usize }
+            };
+            assert_ne!(at, 0);
+            let first = at / BLOCK;
+            let last = first + blocks;
+            let (_, _, status) = placeholder_region(first, last);
+            let unavailable = region_class_unavailable(status);
+            let g = guards(Site::Test);
+            let mut expected = None;
+            let mut counts = [0usize; 2];
+            for pair in 0..16 {
+                let ab = pair % 2 == 0;
+                let reverse = (pair / 2) % 2 != 0;
+                for arm in 0..4 {
+                    let cached = ab && ((arm == 1 || arm == 2) != reverse);
+                    for block in first..last {
+                        g.absent.remove(block);
+                        g.held.remove(block);
+                        g.clean.remove(block);
+                        g.protected.remove(block);
+                        PROTECTED.clear(block);
+                        PUBLISHED.clear(block);
+                    }
+                    let mut queries = 0usize;
+                    let mut cache = PlaceholderRun::default();
+                    let start = std::time::Instant::now();
+                    protect_mapped_with(&g, first, last, |block, limit| {
+                        if cached {
+                            cache.classify(block, limit, |block, limit| {
+                                queries += 1;
+                                placeholder_region(block, limit)
+                            })
+                        } else {
+                            queries += 1;
+                            placeholder_region(block, block + 1).0
+                        }
+                    });
+                    let ns = start.elapsed().as_nanos();
+                    let state: Vec<_> = (first..last).map(|block| (
+                        g.absent.contains(block), g.held.contains(block),
+                        g.protected.contains(block), g.clean.contains(block)
+                    )).collect();
+                    assert!(state.iter().all(|&(absent, _, protected, clean)| absent && !protected && !clean));
+                    if let Some(expected) = &expected {
+                        assert_eq!(&state, expected, "case={case} pair={pair} arm={arm}");
+                    } else {
+                        expected = Some(state);
+                    }
+                    assert_eq!(queries, if !cached { blocks } else if unavailable { 1 } else { queries });
+                    counts[usize::from(cached)] = queries;
+                    println!("PLACEHOLDER_WALK case={case} pair={pair} arm={arm} candidate={cached} status={:#x} queries={queries} ns={ns}", status as u32);
+                }
+            }
+            assert_eq!(counts[0], blocks);
+            if unavailable || (case == 2 && status >= 0) {
+                assert_eq!(counts[1], 1, "cache activation");
+            }
+            for block in first..last {
+                g.absent.remove(block);
+                g.held.remove(block);
+                PROTECTED.clear(block);
+                PUBLISHED.clear(block);
+            }
+            drop(g);
+            for offset in 0..if case == 3 { blocks } else { 1 } {
+                assert_ne!(unsafe { VirtualFree((at + offset * BLOCK) as *mut _, 0, MEM_RELEASE) }, 0);
+            }
+        }
+        println!("PLACEHOLDER_WALK exact=256");
     }
 
     /// A placeholder of `blocks` blocks, each its own.
