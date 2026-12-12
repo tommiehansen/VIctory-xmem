@@ -2776,3 +2776,95 @@ fn dxil_listing() {
         }
     }
 }
+
+
+// targeted actual-list recording: depth bounds and immediate budget writes
+#[test]
+#[ignore = "physical paired D3D12 interface recording, exact immediate readback"]
+fn rec_depth_immediate_interface_recording_ab_aa() {
+    use std::time::Instant;
+    let card = Card::new().expect("native D3D12 adapter required");
+    let base: ID3D12GraphicsCommandList = card.lists[0].cast().unwrap();
+    let recording = crate::host::rec::Rec::new(base.clone());
+    let buffer = buffer(&card.device, 256, D3D12_HEAP_TYPE_DEFAULT, false);
+    let readback = buffer(&card.device, 256, D3D12_HEAP_TYPE_READBACK, false);
+    let address = unsafe { buffer.GetGPUVirtualAddress() };
+    assert_ne!(address, 0);
+    let l1: ID3D12GraphicsCommandList1 = base.cast().expect("depth bounds interface");
+    let l2: ID3D12GraphicsCommandList2 = base.cast().expect("immediate interface");
+    assert_eq!(recording.depth_bounds_interface().unwrap().as_raw(), l1.as_raw());
+    assert_eq!(recording.immediate_interface().unwrap().as_raw(), l2.as_raw());
+    println!("REC46_INTERFACE_ADAPTER {}", card.name);
+
+    let mut trial = |kind: &str, candidate: bool, count: u32, cold: bool| -> u64 {
+        // the list is reset only after GPU completion, including the readback.
+        unsafe {
+            card.allocator.Reset().unwrap();
+            base.Reset(&card.allocator, None).unwrap();
+            let fresh = cold.then(|| crate::host::rec::Rec::new(base.clone()));
+            let rec = fresh.as_ref().unwrap_or(&recording);
+            if kind == "immediate" {
+                rec.ResourceBarrier(&[crate::host::transition(
+                    &buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
+            let started = Instant::now();
+            for _ in 0..count {
+                match (kind, candidate) {
+                    ("depth", true) => rec.depth_bounds_interface().unwrap().OMSetDepthBounds(0.0, 1.0),
+                    ("depth", false) => rec.cast::<ID3D12GraphicsCommandList1>().unwrap().OMSetDepthBounds(0.0, 1.0),
+                    ("immediate", true) => rec.immediate_interface().unwrap().WriteBufferImmediate(
+                        1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: address, Value: 0x46cafe68 }, None,
+                    ),
+                    ("immediate", false) => rec.cast::<ID3D12GraphicsCommandList2>().unwrap().WriteBufferImmediate(
+                        1, &D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: address, Value: 0x46cafe68 }, None,
+                    ),
+                    _ => panic!("unknown recording kind"),
+                }
+            }
+            let elapsed = started.elapsed().as_nanos().max(1) as u64;
+            if kind == "immediate" {
+                rec.ResourceBarrier(&[crate::host::transition(
+                    &buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                base.CopyBufferRegion(&readback, 0, &buffer, 0, 4);
+                rec.ResourceBarrier(&[crate::host::transition(
+                    &buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            base.Close().unwrap();
+            card.queue.ExecuteCommandLists(&[Some(base.cast::<ID3D12CommandList>().unwrap())]);
+            card.wait();
+            if kind == "immediate" {
+                let mut mapped = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut mapped)).unwrap();
+                assert_eq!(*(mapped as *const u32), 0x46cafe68, "immediate GPU output");
+                readback.Unmap(0, None);
+            }
+            elapsed
+        }
+    };
+    for kind in ["depth", "immediate"] {
+        // reset, cold and warm capability checks use the same real list.
+        for cold in [false, true] {
+            for candidate in [false, true] {
+                trial(kind, candidate, 1, cold);
+                println!("REC46_ORDER kind={kind} candidate={candidate} cold={cold} exact=1");
+            }
+        }
+        for count in [1u32, 32, 256] {
+            // alternating ABBA and control A/A, no GPU wait in timed region.
+            for block in 0..10 {
+                let aa = block >= 7;
+                let order = if block % 2 == 0 { [false, true, true, false] }
+                    else { [true, false, false, true] };
+                for (leg, arm) in order.into_iter().enumerate() {
+                    let actual_candidate = arm && !aa;
+                    let ns = trial(kind, actual_candidate, count, false);
+                    println!("REC46_INTERFACE_PAIR kind={kind} count={count} block={block} family={} leg={leg} candidate={actual_candidate} ns={ns} exact=1",
+                        if aa { "aa" } else { "ab" });
+                }
+            }
+        }
+    }
+}
