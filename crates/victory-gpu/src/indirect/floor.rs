@@ -2915,8 +2915,27 @@ fn mesh_rec_interface_recording_ab_aa() {
     let identity = base.cast::<ID3D12GraphicsCommandList6>().unwrap().as_raw();
     assert_eq!(rec.mesh().unwrap().as_raw(), identity);
     assert_eq!(rec.mesh().unwrap().as_raw(), identity);
+    let (signature, arguments) = unsafe {
+        let arg = D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH,
+            ..Default::default()
+        };
+        let mut signature: Option<ID3D12CommandSignature> = None;
+        card.device.CreateCommandSignature(
+            &D3D12_COMMAND_SIGNATURE_DESC {
+                ByteStride: 12, NumArgumentDescs: 1, pArgumentDescs: &arg, NodeMask: 0,
+            },
+            None::<&ID3D12RootSignature>, &mut signature,
+        ).unwrap();
+        let arguments = buffer(&card.device, 12, D3D12_HEAP_TYPE_UPLOAD, false);
+        let mut mapped = std::ptr::null_mut();
+        arguments.Map(0, None, Some(&mut mapped)).unwrap();
+        std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr(), mapped.cast::<u32>(), 3);
+        arguments.Unmap(0, None);
+        (signature.unwrap(), arguments)
+    };
     let mut reference: Option<Vec<u8>> = None;
-    let mut trial = |candidate: bool, count: u32| -> u64 {
+    let mut trial = |candidate: bool, count: u32, held: bool, cold: bool| -> u64 {
         // SAFETY: this test is exclusive; previous GPU work is fenced before
         // resetting and reading back; all referenced objects outlive execution.
         unsafe {
@@ -2933,18 +2952,41 @@ fn mesh_rec_interface_recording_ab_aa() {
             base.RSSetScissorRects(&[RECT {
                 left: 0, top: 0, right: SIDE as i32, bottom: SIDE as i32,
             }]);
+            let fresh = cold.then(|| crate::host::rec::Rec::new(base.clone()));
+            let recording = fresh.as_ref().unwrap_or(&rec);
+            if held {
+                assert_eq!(count, 0);
+                recording.hold(crate::indirect::merge::Held {
+                    signature: signature.clone(),
+                    buffer: arguments.clone(),
+                    at: 0,
+                    records: 1,
+                });
+            }
             let started = Instant::now();
-            if candidate {
+            if held {
+                // No direct draw. The accessor must flush the held dispatch
+                // before the following raw-list copy can read the image.
+                if candidate {
+                    assert_eq!(recording.mesh().unwrap().as_raw(), identity);
+                } else {
+                    assert_eq!(recording.cast::<ID3D12GraphicsCommandList6>().unwrap().as_raw(), identity);
+                }
+            } else if candidate {
                 for _ in 0..count {
-                    rec.mesh().unwrap().DispatchMesh(1, 1, 1);
+                    recording.mesh().unwrap().DispatchMesh(1, 1, 1);
                 }
             } else {
                 for _ in 0..count {
-                    rec.cast::<ID3D12GraphicsCommandList6>().unwrap().DispatchMesh(1, 1, 1);
+                    recording.cast::<ID3D12GraphicsCommandList6>().unwrap().DispatchMesh(1, 1, 1);
                 }
             }
             let elapsed = started.elapsed().as_nanos().max(1) as u64;
-            assert_eq!(rec.mesh().unwrap().as_raw(), identity);
+            if held {
+                assert!(!recording.join(signature.clone()), "indirect dispatch remained held");
+            } else {
+                assert_eq!(recording.mesh().unwrap().as_raw(), identity);
+            }
             base.ResourceBarrier(&[crate::host::transition(
                 &target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
@@ -2987,10 +3029,19 @@ fn mesh_rec_interface_recording_ab_aa() {
             elapsed
         }
     };
+    // Cold and warm cache with held indirect dispatch; exact render matches
+    // the direct draw reference, including after allocator/list reset.
+    trial(false, 1, false, false);
+    for cold in [false, true] {
+        for candidate in [false, true] {
+            trial(candidate, 0, true, cold);
+            println!("MESH_REC_ORDER exact=1 candidate={candidate} cold={cold}");
+        }
+    }
     for count in [1u32, 64, 1024] {
         let mut sample = |candidate| {
             let mut timings = [0u64; 5];
-            for time in &mut timings { *time = trial(candidate, count); }
+            for time in &mut timings { *time = trial(candidate, count, false, false); }
             timings.sort_unstable();
             timings[2]
         };
