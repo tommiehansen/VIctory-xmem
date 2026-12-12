@@ -81,7 +81,7 @@ fn census_enabled() -> bool {
 }
 
 #[cfg(feature = "diagnostics")]
-fn census() -> &'static PoolCensus {
+fn pool_census() -> &'static PoolCensus {
     CENSUS.get_or_init(PoolCensus::default)
 }
 
@@ -101,7 +101,7 @@ fn census_burst() {
     const COUNT_MASK: u64 = (1 << COUNT_BITS) - 1;
     let epoch = (START.get_or_init(std::time::Instant::now).elapsed().as_millis() / 16)
         .min(u128::from(u64::MAX >> COUNT_BITS)) as u64;
-    let c = census();
+    let c = pool_census();
     let mut previous = c.burst_window.load(Relaxed);
     loop {
         let old_epoch = previous >> COUNT_BITS;
@@ -124,13 +124,49 @@ fn census_burst() {
     }
 }
 
+// includes unlock time and covers early returns from allocation.
 #[cfg(feature = "diagnostics")]
-struct PoolHoldSpan(std::time::Instant);
+struct MeasuredPoolGuard {
+    guard: Option<std::sync::MutexGuard<'static, Option<Pool>>>,
+    held_since: Option<std::time::Instant>,
+}
 
 #[cfg(feature = "diagnostics")]
-impl Drop for PoolHoldSpan {
+impl MeasuredPoolGuard {
+    fn lock(started: Option<std::time::Instant>) -> Self {
+        let guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let held_since = started.map(|start| {
+            census_sample(&pool_census().wait_ns, start.elapsed());
+            std::time::Instant::now()
+        });
+        Self { guard: Some(guard), held_since }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl std::ops::Deref for MeasuredPoolGuard {
+    type Target = Option<Pool>;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("pool guard")
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl std::ops::DerefMut for MeasuredPoolGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("pool guard")
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for MeasuredPoolGuard {
     fn drop(&mut self) {
-        census_sample(&census().hold_ns, self.0.elapsed());
+        let elapsed = self.held_since.take().map(|started| started.elapsed());
+        drop(self.guard.take());
+        if let Some(elapsed) = elapsed {
+            census_sample(&pool_census().hold_ns, elapsed);
+        }
     }
 }
 
@@ -158,7 +194,7 @@ pub(crate) fn line(frames: f64) {
     if !census_enabled() {
         return;
     }
-    let c = census();
+    let c = pool_census();
     let calls = c.calls.swap(0, Relaxed);
     if calls == 0 {
         return;
@@ -228,7 +264,7 @@ impl Pool {
         #[cfg(feature = "diagnostics")]
         if let Some(started) = started {
             use std::sync::atomic::Ordering::Relaxed;
-            let c = census();
+            let c = pool_census();
             if (1..=4).contains(&n) {
                 c.room_calls[(n - 1) as usize].fetch_add(1, Relaxed);
             }
@@ -356,16 +392,14 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
     #[cfg(feature = "diagnostics")]
     let started = census_enabled().then(|| {
         use std::sync::atomic::Ordering::Relaxed;
-        census().calls.fetch_add(1, Relaxed);
+        pool_census().calls.fetch_add(1, Relaxed);
         census_burst();
         std::time::Instant::now()
     });
-    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "diagnostics")]
-    let _hold_span = started.map(|start| {
-        census_sample(&census().wait_ns, start.elapsed());
-        PoolHoldSpan(std::time::Instant::now())
-    });
+    let mut guard = MeasuredPoolGuard::lock(started);
+    #[cfg(not(feature = "diagnostics"))]
+    let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let pool = guard.get_or_insert_with(Pool::default);
     let (block, first) = pool.place(device, n)?;
     let desc = D3D12_RESOURCE_DESC {
@@ -404,8 +438,8 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
     pool.live
         .insert(buffer.as_raw() as usize, (buffer.clone(), block, first, n));
     #[cfg(feature = "diagnostics")]
-    if _hold_span.is_some() {
-        census().placed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if census_enabled() {
+        pool_census().placed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     Some(buffer)
 }
