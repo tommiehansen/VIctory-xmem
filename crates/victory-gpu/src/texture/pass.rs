@@ -94,6 +94,46 @@ pub(crate) fn put_back(riders: Vec<Arc<Rider>>) {
         .splice(0..0, riders);
 }
 
+// Opt-in baseline census. Only the texture-pass thread owns these counters.
+// No timers or counters in the submitting threads; no extra synchronization.
+#[derive(Default)]
+struct RiderCensus {
+    requests: u64,
+    full_requests: u64,
+    polls: u64,
+    wait_ns: u64,
+    max_wait_ns: u64,
+    unsent_on_first_poll: u64,
+    new_lists: u64,
+    reset_lists: u64,
+    peak_flying: usize,
+    lists_with_steps: u64,
+    empty_lists: u64,
+}
+
+impl RiderCensus {
+    fn emit(&self) {
+        tracing::info!(
+            requests = self.requests, full_requests = self.full_requests,
+            polls = self.polls, wait_ns = self.wait_ns,
+            max_wait_ns = self.max_wait_ns,
+            unsent_on_first_poll = self.unsent_on_first_poll,
+            new_lists = self.new_lists, reset_lists = self.reset_lists,
+            peak_flying = self.peak_flying,
+            lists_with_steps = self.lists_with_steps, empty_lists = self.empty_lists,
+            "texture rider census (cumulative baseline)"
+        );
+    }
+
+    fn finish_wait(&mut self, since: Option<std::time::Instant>) {
+        if let Some(since) = since {
+            let ns = since.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.wait_ns = self.wait_ns.saturating_add(ns);
+            self.max_wait_ns = self.max_wait_ns.max(ns);
+        }
+    }
+}
+
 /// An open list for a pass: one that has run, reset; a new one while there
 /// are fewer than [`LISTS`]; else the first to come back. `None` if the host
 /// makes no list.
@@ -101,7 +141,13 @@ fn list(
     host: &crate::host::Host,
     idle: &mut Vec<Arc<Rider>>,
     flying: &mut Vec<Arc<Rider>>,
+    mut census: Option<&mut RiderCensus>,
 ) -> Option<Arc<Rider>> {
+    let mut since = None;
+    if let Some(c) = census.as_deref_mut() {
+        c.requests += 1;
+        c.peak_flying = c.peak_flying.max(flying.len());
+    }
     loop {
         let finished = crate::host::submissions().1;
         let (landed, still): (Vec<_>, Vec<_>) = std::mem::take(flying).into_iter().partition(|r| {
@@ -109,20 +155,35 @@ fn list(
             sent != 0 && sent <= finished
         });
         *flying = still;
+        if let Some(c) = census.as_deref_mut() {
+            c.reset_lists += landed.len() as u64;
+        }
         for rider in landed {
             rider.list.reset();
             rider.sent.store(0, Relaxed);
             idle.push(rider);
         }
         if let Some(rider) = idle.pop() {
+            if let Some(c) = census.as_deref_mut() { c.finish_wait(since); }
             return Some(rider);
         }
         if flying.len() < LISTS {
+            if let Some(c) = census.as_deref_mut() { c.finish_wait(since); }
             let list = host.new_list().ok()?;
+            if let Some(c) = census.as_deref_mut() { c.new_lists += 1; }
             return Some(Arc::new(Rider {
                 list,
                 sent: AtomicU64::new(0),
             }));
+        }
+        if let Some(c) = census.as_deref_mut() {
+            c.polls += 1;
+            if since.is_none() {
+                c.full_requests += 1;
+                c.unsent_on_first_poll += flying.iter()
+                    .filter(|r| r.sent.load(Relaxed) == 0).count() as u64;
+                since = Some(std::time::Instant::now());
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
@@ -130,6 +191,9 @@ fn list(
 
 fn run() {
     let (mut idle, mut flying) = (Vec::new(), Vec::new());
+    let mut census = (std::env::var("VICTORY_RIDER_CENSUS").as_deref() == Ok("1"))
+        .then(RiderCensus::default);
+    let mut last_report = 0u64;
     loop {
         let wanted = {
             let mut wanted = WANTED.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -145,7 +209,7 @@ fn run() {
         let mut passed: Vec<usize> = Vec::new();
         for heap in wanted {
             for _ in 0..AGAIN {
-                let Some(rider) = list(host, &mut idle, &mut flying) else {
+                let Some(rider) = list(host, &mut idle, &mut flying, census.as_mut()) else {
                     break;
                 };
                 let mut pass = |heap: &crate::descriptor::Heap,
@@ -179,9 +243,17 @@ fn run() {
                         .unwrap_or_else(|e| e.into_inner())
                         .push(rider.clone());
                     flying.push(rider);
+                    if let Some(c) = census.as_mut() { c.lists_with_steps += 1; }
                 } else {
+                    if let Some(c) = census.as_mut() { c.empty_lists += 1; }
                     rider.list.reset();
                     idle.push(rider);
+                }
+                if let Some(c) = census.as_ref() {
+                    if c.requests == 1 || c.requests.saturating_sub(last_report) >= 128 {
+                        c.emit();
+                        last_report = c.requests;
+                    }
                 }
                 if !cut {
                     break;
