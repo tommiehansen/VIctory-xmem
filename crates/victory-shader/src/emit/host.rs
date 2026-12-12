@@ -1710,6 +1710,7 @@ impl Host {
                 }
             }
             list.Close().map_err(err)?;
+            let wall_start = std::time::Instant::now();
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
             queue.Signal(&fence, 1).map_err(err)?;
@@ -1719,6 +1720,7 @@ impl Host {
                 }
                 std::thread::yield_now();
             }
+            let wall_ns = wall_start.elapsed().as_secs_f64() * 1e9;
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
                 let mut p = std::ptr::null_mut();
@@ -1746,11 +1748,15 @@ impl Host {
                 let mut ptr = std::ptr::null_mut();
                 readback.Map(0, None, Some(&mut ptr)).map_err(err)?;
                 let stamps = std::slice::from_raw_parts(ptr.cast::<u64>(), 2);
-                let ticks = stamps[1].checked_sub(stamps[0]);
+                let (begin, end) = (stamps[0], stamps[1]);
+                let ticks = end.checked_sub(begin);
                 readback.Unmap(0, None);
                 let ticks = ticks.filter(|&ticks| ticks > 0)
                     .ok_or_else(|| "invalid GPU timestamps".to_string())?;
-                ticks as f64 * 1e9 / *frequency as f64
+                let ns = ticks as f64 * 1e9 / *frequency as f64;
+                println!("RUNNING_LANE_STAMP begin={begin} end={end} hz={frequency} wall_ns={wall_ns} gpu_ns={ns}");
+                if ns > wall_ns { return Err("GPU duration exceeds synchronized wall interval".into()); }
+                ns
             } else {
                 0.0
             };
