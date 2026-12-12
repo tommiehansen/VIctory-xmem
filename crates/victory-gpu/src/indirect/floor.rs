@@ -2786,9 +2786,9 @@ fn rec_depth_immediate_interface_recording_ab_aa() {
     let card = Card::new().expect("native D3D12 adapter required");
     let base: ID3D12GraphicsCommandList = card.lists[0].cast().unwrap();
     let recording = crate::host::rec::Rec::new(base.clone());
-    let buffer = buffer(&card.device, 256, D3D12_HEAP_TYPE_DEFAULT, false);
+    let target_buffer = buffer(&card.device, 256, D3D12_HEAP_TYPE_DEFAULT, false);
     let readback = buffer(&card.device, 256, D3D12_HEAP_TYPE_READBACK, false);
-    let address = unsafe { buffer.GetGPUVirtualAddress() };
+    let address = unsafe { target_buffer.GetGPUVirtualAddress() };
     assert_ne!(address, 0);
     let l1: ID3D12GraphicsCommandList1 = base.cast().expect("depth bounds interface");
     let l2: ID3D12GraphicsCommandList2 = base.cast().expect("immediate interface");
@@ -2805,7 +2805,7 @@ fn rec_depth_immediate_interface_recording_ab_aa() {
             let rec = fresh.as_ref().unwrap_or(&recording);
             if kind == "immediate" {
                 rec.ResourceBarrier(&[crate::host::transition(
-                    &buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+                    &target_buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
                 )]);
             }
             let started = Instant::now();
@@ -2825,11 +2825,11 @@ fn rec_depth_immediate_interface_recording_ab_aa() {
             let elapsed = started.elapsed().as_nanos().max(1) as u64;
             if kind == "immediate" {
                 rec.ResourceBarrier(&[crate::host::transition(
-                    &buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    &target_buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
                 )]);
-                base.CopyBufferRegion(&readback, 0, &buffer, 0, 4);
+                base.CopyBufferRegion(&readback, 0, &target_buffer, 0, 4);
                 rec.ResourceBarrier(&[crate::host::transition(
-                    &buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
+                    &target_buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON,
                 )]);
             }
             base.Close().unwrap();
