@@ -1,22 +1,24 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "c47316b5a63097c78dfa2a7841691941f5759600",
-  "candidate": "c84a290dfc4360cba48daa98dc06cfde2fbed30d",
-  "test_family": "sgm-module6-resident-proof-v1",
+  "candidate": "9dfda7b31db48c318f5153c1d2229cacfe4edda5",
+  "test_family": "sgm-module6-production-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/compression.rs": "c2d74eb92b6140cc212eb8a0e0c7fc9851a03c1e",
+    "crates/victory-gpu/src/compression.rs": "45d3786e08630a05d7445999f4d8f99d1411c052",
     "crates/victory-gpu/src/host/send.rs": "81084d15d86cdfcd0b667fc15e41859806de78ea",
     "crates/victory-gpu/src/host.rs": "a2ae03182374af71c6ab6d03befb6bd0f65037fb",
-    "crates/victory-gpu/src/shadow.rs": "1e79a72ab65c7bf41e2f936ac336b2c3e62ad779",
+    "crates/victory-gpu/src/shadow.rs": "66dae6056a1a27de8d61bfa1be706e0e523061c6",
     "crates/victory-gpu/src/lib.rs": "ad4e37ea63b39fc88cff89599a096ab4712ca56a",
     "crates/victory-gpu/src/waits.rs": "cc79089328cb72a5dde5665fdc4fd67be9a488d7",
     "crates/victory-gpu/src/indirect/batch.rs": "3ff49f38db521a8502dad086f5dfb857469989fb",
-    "crates/victory-gpu/src/hwrt.rs": "3ad043afc8edcb41939c703646d52ffdc642605f",
-    "crates/victory-gpu/src/compression/resident_proof.rs": "e8667d0a0c97113377d7793ac81686ef3dbb5d7b"
+    "crates/victory-gpu/src/hwrt.rs": "ecd1561537c3b880ba71a2a41459ee334e6caf9d",
+    "crates/victory-gpu/src/compression/resident_proof.rs": "e8667d0a0c97113377d7793ac81686ef3dbb5d7b",
+    "crates/victory-gpu/src/compression/resident.rs": "11f1bf6f312df4379fe35da1d822818fa362f334",
+    "crates/victory-gpu/src/compression/resident_policy.rs": "eac624fab65229e66b40c64c2963e068745f3326"
   },
   "inputs": {
-    "job/windows.ps1": "f1b6df9c636ad9f95e6670712de20e6df2a09222"
+    "job/windows.ps1": "b00ceb107d7a5467321ea7ce811985f6ddafe398"
   },
   "diagnostic_only": true,
-  "scope": "Diagnostic-only optimized diag profile. Exact direct reader, actual recorded generation retention and reset retirement, existing card budget reservation, DXGI usage observations. No production performance qualification."
+  "scope": "Production correctness diagnostic only: actual GPU encoder, partial-tail materialization and raw rejection; actual private R32 geometry eligibility/remap. Dev profile, bounded compilation; not optimized timing qualification."
 }
