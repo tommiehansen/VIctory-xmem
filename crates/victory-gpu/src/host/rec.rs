@@ -31,6 +31,7 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     list5: std::sync::OnceLock<Option<ID3D12GraphicsCommandList5>>,
+    list6: std::sync::OnceLock<ID3D12GraphicsCommandList6>,
     precise: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
     /// Something is held: barriers, or an indirect execution.
     any: AtomicBool,
@@ -49,6 +50,7 @@ impl Rec {
         Self {
             list,
             list5: std::sync::OnceLock::new(),
+            list6: std::sync::OnceLock::new(),
             precise: std::sync::OnceLock::new(),
             any: AtomicBool::new(false),
             has_run: AtomicBool::new(false),
@@ -119,6 +121,20 @@ impl Rec {
         unsafe {
             list.RSSetShadingRate(rate, combiners.map(|c| c.as_ptr()));
         }
+    }
+
+    /// Retains the mesh interface for this list's lifetime, across resets.
+    /// Like the previous cast through Deref, settles earlier work even on failure.
+    pub(crate) fn mesh(&self) -> Option<&ID3D12GraphicsCommandList6> {
+        use windows::core::Interface;
+        self.settle();
+        if let Some(list) = self.list6.get() {
+            return Some(list);
+        }
+        // Only cache success; a failed QueryInterface retains the old retry behavior.
+        let list = self.list.cast::<ID3D12GraphicsCommandList6>().ok()?;
+        let _ = self.list6.set(list);
+        self.list6.get()
     }
 
     pub(crate) fn precise(&self) -> Option<&ID3D12GraphicsCommandList7> {
