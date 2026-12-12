@@ -28,6 +28,24 @@ unsafe impl Send for Held {}
 pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+// success/failure counts for depth bounds, immediate write, then mesh.
+#[cfg(feature = "diagnostics")]
+static IFACE_CENSUS: [std::sync::atomic::AtomicU64; 6] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(feature = "diagnostics")]
+fn iface_census_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_REC_INTERFACE_CENSUS").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn note_interface(kind: usize, supported: bool) {
+    if iface_census_enabled() {
+        IFACE_CENSUS[kind * 2 + usize::from(!supported)].fetch_add(1, Relaxed);
+    }
+}
+
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     list1: std::sync::OnceLock<ID3D12GraphicsCommandList1>,
@@ -142,11 +160,17 @@ impl Rec {
     }
 
     pub(crate) fn depth_bounds_interface(&self) -> Option<&ID3D12GraphicsCommandList1> {
-        self.cached_interface(&self.list1)
+        let list = self.cached_interface(&self.list1);
+        #[cfg(feature = "diagnostics")]
+        note_interface(0, list.is_some());
+        list
     }
 
     pub(crate) fn immediate_interface(&self) -> Option<&ID3D12GraphicsCommandList2> {
-        self.cached_interface(&self.list2)
+        let list = self.cached_interface(&self.list2);
+        #[cfg(feature = "diagnostics")]
+        note_interface(1, list.is_some());
+        list
     }
 
     /// Retains the mesh interface for this list's lifetime, across resets.
@@ -154,13 +178,15 @@ impl Rec {
     pub(crate) fn mesh(&self) -> Option<&ID3D12GraphicsCommandList6> {
         use windows::core::Interface;
         self.settle();
-        if let Some(list) = self.list6.get() {
-            return Some(list);
-        }
         // Only cache success; a failed QueryInterface retains the old retry behavior.
-        let list = self.list.cast::<ID3D12GraphicsCommandList6>().ok()?;
-        let _ = self.list6.set(list);
-        self.list6.get()
+        let list = self.list6.get().or_else(|| {
+            let queried = self.list.cast::<ID3D12GraphicsCommandList6>().ok()?;
+            let _ = self.list6.set(queried);
+            self.list6.get()
+        });
+        #[cfg(feature = "diagnostics")]
+        note_interface(2, list.is_some());
+        list
     }
 
     pub(crate) fn precise(&self) -> Option<&ID3D12GraphicsCommandList7> {
@@ -245,5 +271,19 @@ pub(crate) fn line(frames: f64) {
     let [asked, made] = [0, 1].map(|i| STATS[i].swap(0, Relaxed) as f64 / frames);
     if asked > 0.0 {
         tracing::info!("barrier calls per frame: {asked:.0} asked for, {made:.0} made of them");
+    }
+    #[cfg(feature = "diagnostics")]
+    if iface_census_enabled() {
+        let [depth_ok, depth_fail, immediate_ok, immediate_fail, mesh_ok, mesh_fail] =
+            std::array::from_fn(|i| IFACE_CENSUS[i].swap(0, Relaxed));
+        let depth_calls = depth_ok + depth_fail;
+        let immediate_calls = immediate_ok + immediate_fail;
+        let mesh_calls = mesh_ok + mesh_fail;
+        tracing::info!(
+            frames, depth_calls, depth_ok, depth_fail,
+            immediate_calls, immediate_ok, immediate_fail,
+            mesh_calls, mesh_ok, mesh_fail,
+            "REC_INTERFACE_ACTIVATION_CENSUS"
+        );
     }
 }
