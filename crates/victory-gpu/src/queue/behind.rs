@@ -2026,4 +2026,54 @@ mod join_opportunity {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn reset() {
+            TOTALS.with_borrow_mut(|totals| *totals = Totals::default());
+        }
+
+        #[test]
+        fn adjacent_run_only_other_head_is_only_an_upper_bound() {
+            reset();
+            let mut probe = Census { run_only: true, observed: None };
+            probe.taken(true);
+            probe.observe(2, 4);
+            probe.finish();
+            TOTALS.with_borrow(|totals| {
+                assert_eq!(totals.submissions, 1);
+                assert_eq!(totals.runs, 2);
+                assert_eq!(totals.run_only, 1);
+                assert_eq!(totals.heads[4], 1);
+                assert_eq!(totals.possible_cross, 1);
+            });
+        }
+
+        #[test]
+        fn folded_work_and_present_heads_never_count_as_possible_cross() {
+            reset();
+            let mut folded = Census { run_only: true, observed: None };
+            folded.taken(false);
+            folded.observe(2, 4);
+            folded.finish();
+
+            let mut present = Census { run_only: true, observed: None };
+            present.observe(1, 1);
+            present.finish();
+
+            let unobserved = Census { run_only: true, observed: None };
+            unobserved.finish();
+
+            TOTALS.with_borrow(|totals| {
+                assert_eq!(totals.submissions, 2);
+                assert_eq!(totals.runs, 3);
+                assert_eq!(totals.run_only, 1);
+                assert_eq!(totals.heads[1], 1);
+                assert_eq!(totals.heads[4], 1);
+                assert_eq!(totals.possible_cross, 0);
+            });
+        }
+    }
 }
