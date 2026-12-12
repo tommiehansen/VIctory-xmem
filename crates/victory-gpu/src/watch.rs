@@ -1352,6 +1352,8 @@ fn port6_count(what: usize, n: u64) {
 
 /// Renderer port #6's line of the frame lines, per frame.
 pub(crate) fn port_guard_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    alias_protection_census_line();
     let n: Vec<f64> = PORT6
         .iter()
         .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames)
@@ -2673,6 +2675,29 @@ pub(crate) const MANY_VIEWS: usize = 64;
 pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+// separate alias protection costs from the ordinary range protection counters.
+#[cfg(feature = "diagnostics")]
+static ALIAS_PROTECT_CENSUS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+#[cfg(feature = "diagnostics")]
+fn alias_protection_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_PROTECT_CENSUS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn alias_protection_census_line() {
+    if !alias_protection_census_on() {
+        return;
+    }
+    let c = ALIAS_PROTECT_CENSUS.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+    tracing::info!(
+        "alias protection census: calls={} accepted={} failed={} restored={} syscall_ns={} new_protected_observed={} adjacent_observed={} cover_calls={}",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7],
+    );
+}
+
 /// A block may be told clean only where every other view of its page can be
 /// made read-only: [`elsewhere`] leaves out pages shown in more than
 /// `MANY_VIEWS` views, so a block of one of those is never clean.
@@ -2691,6 +2716,12 @@ fn cleanable(block: usize) -> bool {
 /// have now; a view whose block's claim cannot be had is not covered.
 fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) -> bool {
     let mut all = true;
+    #[cfg(feature = "diagnostics")]
+    let census = alias_protection_census_on();
+    #[cfg(feature = "diagnostics")]
+    let mut prior = None::<usize>;
+    #[cfg(feature = "diagnostics")]
+    let mut observed = [0u64; 2];
     // Every caller gets this, not only the one that inserts the bit: a page
     // with more views than `MANY_VIEWS` is not one `elsewhere` walks, so the
     // loop below finds nothing to do and the bit a `protect` path set stays.
@@ -2710,12 +2741,36 @@ fn cover(g: &Guards, from: usize, to: usize, mut claims: Option<&mut Claims>) ->
         g.aliased.insert(block);
         let mut covered = true;
         for other in others {
-            covered &= protect_alias(g, other / BLOCK, claims.as_deref_mut());
+            let other = other / BLOCK;
+            #[cfg(feature = "diagnostics")]
+            let candidate = census && !g.protected.contains(other);
+            let accepted = protect_alias(g, other, claims.as_deref_mut());
+            covered &= accepted;
+            #[cfg(feature = "diagnostics")]
+            if census {
+                // adjacency alone does not establish a shared view or protection.
+                if candidate && accepted {
+                    observed[0] += 1;
+                    if prior.is_some_and(|p| p.checked_add(1) == Some(other)) {
+                        observed[1] += 1;
+                    }
+                    prior = Some(other);
+                } else {
+                    prior = None;
+                }
+            }
         }
         if !covered {
             all = false;
             g.clean.remove(block);
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if census {
+        use std::sync::atomic::Ordering::Relaxed;
+        ALIAS_PROTECT_CENSUS[5].fetch_add(observed[0], Relaxed);
+        ALIAS_PROTECT_CENSUS[6].fetch_add(observed[1], Relaxed);
+        ALIAS_PROTECT_CENSUS[7].fetch_add(1, Relaxed);
     }
     all
 }
@@ -2756,8 +2811,16 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READONLY, &mut old) } != 0;
     #[cfg(feature = "diagnostics")]
     {
+        let ns = started.elapsed().as_nanos() as u64;
         tally(5, 1);
-        tally(8, started.elapsed().as_nanos() as u64);
+        tally(8, ns);
+        if alias_protection_census_on() {
+            use std::sync::atomic::Ordering::Relaxed;
+            ALIAS_PROTECT_CENSUS[0].fetch_add(1, Relaxed);
+            ALIAS_PROTECT_CENSUS[4].fetch_add(ns, Relaxed);
+            let outcome = if !done { 2 } else if matches!(old, PAGE_READWRITE | PAGE_READONLY) { 1 } else { 3 };
+            ALIAS_PROTECT_CENSUS[outcome].fetch_add(1, Relaxed);
+        }
     }
     if done && matches!(old, PAGE_READWRITE | PAGE_READONLY) {
         g.protected.insert(block);
