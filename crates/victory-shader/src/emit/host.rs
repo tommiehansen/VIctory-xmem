@@ -13,6 +13,12 @@ use super::HostShader;
 use super::container::SigElement;
 use crate::dxbc::{Container, FourCC};
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_GPU_TIMESTAMP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static LAST_GPU_TIMESTAMP: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
+}
+
 pub struct Host {
     pub device: ID3D12Device,
 }
@@ -1637,7 +1643,39 @@ impl Host {
                 }
             }
             let [x, y, z] = d.groups;
+            #[cfg(test)]
+            let timestamp = if TEST_GPU_TIMESTAMP.with(|v| v.get()) {
+                LAST_GPU_TIMESTAMP.with(|v| v.set(None));
+                let mut heap = None;
+                dev.CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 2,
+                        NodeMask: 0,
+                    },
+                    &mut heap,
+                ).map_err(err)?;
+                let heap = heap.ok_or("no timestamp query heap")?;
+                let readback = make(
+                    D3D12_HEAP_TYPE_READBACK,
+                    &buffer(16, D3D12_RESOURCE_FLAG_NONE),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
+                let frequency = queue.GetTimestampFrequency().map_err(err)?;
+                Some((heap, readback, frequency))
+            } else {
+                None
+            };
+            #[cfg(test)]
+            if let Some((heap, _, _)) = &timestamp {
+                list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            }
             list.Dispatch(x, y, z);
+            #[cfg(test)]
+            if let Some((heap, readback, _)) = &timestamp {
+                list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback, 0);
+            }
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1666,6 +1704,18 @@ impl Host {
                     return Err(format!("device removed: {}", err(e)));
                 }
                 std::thread::yield_now();
+            }
+            #[cfg(test)]
+            if let Some((_, readback, frequency)) = timestamp {
+                let mut p = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut p)).map_err(err)?;
+                let ticks = std::slice::from_raw_parts(p.cast::<u64>(), 2);
+                let elapsed = ticks[1].checked_sub(ticks[0]).ok_or("reversed GPU timestamps")?;
+                readback.Unmap(0, None);
+                if frequency == 0 || elapsed == 0 {
+                    return Err("invalid GPU timestamp interval".into());
+                }
+                LAST_GPU_TIMESTAMP.with(|v| v.set(Some((elapsed, frequency))));
             }
             let mut out = Vec::new();
             for (_, size, n, rb) in &uavs {
