@@ -2258,8 +2258,8 @@ pub(crate) fn note_same_queue_joint_skipped() {
 
 // these counts describe observations, not proof that earlier GPU work is absent.
 #[cfg(feature = "diagnostics")]
-static JOINT_CENSUS: [std::sync::atomic::AtomicU64; 9] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+static JOINT_CENSUS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 #[cfg(feature = "diagnostics")]
 fn joint_census_on() -> bool {
@@ -2286,6 +2286,7 @@ fn observe_joint_boundary(before: &[&HostList], after: &[&HostList]) {
         true, no_before, no_after, no_before && no_after,
         known_before && b & (compute << 8) == 0, indirect, hwrt, prelude,
         !known_before || !known_after,
+        no_before && no_after && !indirect && !hwrt && !prelude,
     ];
     for (count, flag) in JOINT_CENSUS.iter().zip(flags) {
         if flag {
@@ -2301,8 +2302,8 @@ fn joint_census_line() {
     }
     let counts = JOINT_CENSUS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     tracing::info!(
-        "joint stage census: boundaries={} no_observed_compute_before={} no_observed_compute_after={} both={} no_observed_compute_dirty_before={} indirect={} hwrt={} pending_prelude_hint={} empty_side={}",
-        counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8],
+        "joint stage census: boundaries={} no_observed_compute_before={} no_observed_compute_after={} both={} no_observed_compute_dirty_before={} indirect={} hwrt={} pending_prelude_hint={} empty_side={} both_without_indirect_hwrt_prelude_hint={}",
+        counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8], counts[9],
     );
 }
 
