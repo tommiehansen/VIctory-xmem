@@ -725,6 +725,8 @@ pub(crate) struct Table {
     sized: bool,
     #[cfg(feature = "diagnostics")]
     meshes: u32,
+    #[cfg(feature = "diagnostics")]
+    distribution: Option<Distribution>,
     /// The place of the first clamped record in the scratch buffer.
     base: u32,
     /// The pass's.
@@ -758,6 +760,10 @@ impl Table {
         let mut table = Table::default();
         (table.at, table.base, table.shape) = (at as usize, base, shape);
         table.sources[..sources.len()].copy_from_slice(sources);
+        #[cfg(feature = "diagnostics")]
+        if distribution_enabled() {
+            table.distribution = Some(Distribution::default());
+        }
         table
     }
 
@@ -803,6 +809,10 @@ impl Table {
         }
         self.times.push(1);
         self.known.insert(key, i);
+        #[cfg(feature = "diagnostics")]
+        if let Some(distribution) = &mut self.distribution {
+            distribution.push(i, source, kind, words(kind).expect("validated kind"));
+        }
         // SAFETY: inside the table: fewer than its jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);
@@ -1329,6 +1339,115 @@ fn mapped(device: &ID3D12Device, size: u64) -> windows::core::Result<(ID3D12Reso
 }
 
 #[cfg(feature = "diagnostics")]
+fn distribution_enabled() -> bool {
+    static ON: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var_os("VICTORY_CLAMP_DISTRIBUTION").is_some_and(|v| v == "1")
+    });
+    *ON
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Default)]
+struct RecordMask {
+    sources: u8,
+    kinds: u16,
+    widths: u8,
+}
+
+#[cfg(feature = "diagnostics")]
+impl RecordMask {
+    fn merge(self, other: Self) -> Self {
+        Self {
+            sources: self.sources | other.sources,
+            kinds: self.kinds | other.kinds,
+            widths: self.widths | other.widths,
+        }
+    }
+
+    fn single(self) -> [bool; 4] {
+        let src = self.sources.count_ones() == 1;
+        let kind = self.kinds.count_ones() == 1;
+        let width = self.widths.count_ones() == 1;
+        [src, kind, width, src && kind && width]
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct Distribution {
+    // one mask per possible wave32, in published record order
+    waves: [RecordMask; (WIDE_JOBS / 32) as usize],
+}
+
+#[cfg(feature = "diagnostics")]
+impl Distribution {
+    fn push(&mut self, job: u32, source: u32, kind: u32, width: u32) {
+        let mask = &mut self.waves[(job / 32) as usize];
+        *mask = mask.merge(RecordMask {
+            sources: 1u8 << source,
+            kinds: 1u16 << kind,
+            widths: 1u8 << width,
+        });
+    }
+
+    fn counts(&self, jobs: usize) -> [u64; 12] {
+        let mut out = [0; 12];
+        out[0] = 1;
+        if jobs == 0 { return out; }
+        out[1] = 1;
+        let waves = &self.waves[..jobs.div_ceil(32)];
+        let table = waves.iter().copied().fold(RecordMask::default(), RecordMask::merge);
+        for (i, single) in table.single().into_iter().enumerate() {
+            out[2 + i] = u64::from(single);
+        }
+        out[6] = jobs as u64;
+        out[7] = if table.single()[3] { jobs as u64 } else { 0 };
+        out[8] = waves.len() as u64;
+        out[9] = waves.iter().filter(|w| w.single()[3]).count() as u64;
+        out[10] = waves.len().div_ceil(2) as u64;
+        out[11] = waves.chunks(2).filter(|w| {
+            w.iter().copied().fold(RecordMask::default(), RecordMask::merge).single()[3]
+        }).count() as u64;
+        out
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static DISTRIBUTION: [std::sync::atomic::AtomicU64; 12] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 12];
+
+#[cfg(all(test, feature = "diagnostics"))]
+#[test]
+fn distribution_tracks_published_jobs_and_wave_boundaries() {
+    let shape = Shape::ALL[4];
+    let mut memory = vec![0u32; table_bytes(shape.jobs) as usize / 4];
+    let mut table = unsafe { Table::new(memory.as_mut_ptr().cast(), 0, &[1, 2, 3, 4], shape) };
+    table.distribution = Some(Distribution::default());
+    let counts = |t: &Table| t.distribution.as_ref().unwrap().counts(t.times.len());
+    assert_eq!(counts(&table), [1,0,0,0,0,0,0,0,0,0,0,0]);
+    for i in 0..32 {
+        assert!(table.place(1, i * 32, 2).is_ok());
+    }
+    assert_eq!(counts(&table), [1,1,1,1,1,1,32,32,1,1,1,1]);
+    // reuse existing job: no change in lane distribution
+    assert!(table.place(1, 0, 2).is_ok());
+    assert_eq!(counts(&table)[6], 32);
+    // rejected records do not alter the summary
+    assert_eq!(table.place(2, 0, 3), Err(Refused::Record));
+    assert_eq!(counts(&table)[6], 32);
+    // mixed source, same kind and width, in a different wave32
+    assert!(table.place(2, 0, 2).is_ok());
+    assert_eq!(counts(&table), [1,1,0,1,1,0,33,0,2,2,1,0]);
+    // different legal kind, same width, in the same wave32
+    assert!(table.place(2, 32, 10).is_ok());
+    assert_eq!(counts(&table), [1,1,0,0,1,0,34,0,2,1,1,0]);
+    // a saturated duplicate creates a new physical job
+    for _ in 2..=TIMES { assert!(table.place(1, 0, 2).is_ok()); }
+    assert_eq!(counts(&table)[6], 35);
+    table.distribution = None;
+}
+
+#[cfg(feature = "diagnostics")]
 static WORK: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
@@ -1343,6 +1462,12 @@ impl Table {
 #[cfg(feature = "diagnostics")]
 impl Drop for Table {
     fn drop(&mut self) {
+        if let Some(distribution) = &self.distribution {
+            use std::sync::atomic::Ordering::Relaxed;
+            for (counter, value) in DISTRIBUTION.iter().zip(distribution.counts(self.times.len())) {
+                counter.fetch_add(value, Relaxed);
+            }
+        }
         if self.sized {
             use std::sync::atomic::Ordering::Relaxed;
             WORK[0].fetch_add(1, Relaxed);
@@ -1354,6 +1479,15 @@ impl Drop for Table {
 
 #[cfg(feature = "diagnostics")]
 pub(crate) fn line(frames: f64) {
+    if distribution_enabled() {
+        let [tables, nonempty, source, kind, width, joint, jobs, joint_jobs, waves32, joint32, waves64, joint64] =
+            DISTRIBUTION.each_ref().map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed));
+        if tables != 0 {
+            tracing::info!(
+                "clamp distribution: tables={tables} nonempty={nonempty} single_source={source} single_kind={kind} single_width={width} homogeneous={joint} jobs={jobs} homogeneous_jobs={joint_jobs} wave32={waves32} homogeneous32={joint32} wave64={waves64} homogeneous64={joint64}"
+            );
+        }
+    }
     let [batches, groups, meshes] = WORK
         .each_ref()
         .map(|c| c.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
