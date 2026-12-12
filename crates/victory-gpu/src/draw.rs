@@ -6555,11 +6555,11 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
-        self.window = None;
         if self.masked_out() {
             crate::query::drawn(list, true);
             return;
         }
+        self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
@@ -6787,11 +6787,11 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
-        self.window = None;
         if self.masked_out() {
             crate::query::drawn(list, true);
             return;
         }
+        self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         let ready = self.prepare(list, false);
@@ -6907,11 +6907,11 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
-        self.window = None;
         if self.masked_out() {
             crate::query::drawn(list, true);
             return;
         }
+        self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
