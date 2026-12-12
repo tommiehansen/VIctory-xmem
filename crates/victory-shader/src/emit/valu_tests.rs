@@ -3635,9 +3635,10 @@ fn packed_i16_native_timing() {
     };
     let xor = |dst: u32, a: u32, b: u32| 0x1d << 25 | dst << 17 | b << 9 | (256 + a);
     let groups = 512u32;
-    let repeats = 64u32;
+    let repeats = 512u32;
     for (name, ops) in [
         ("mad", vec![0;64]), ("mul",vec![1;64]),
+        ("mad_u",vec![9;64]),
         ("sub",vec![3;64]), ("shift",vec![4,5,6].repeat(21)),
         ("mixed",vec![0,1,2,3,4,5,6,7,8,9,10,11,12,13].repeat(4)),
         ("control",vec![]),
@@ -3672,7 +3673,7 @@ fn packed_i16_native_timing() {
             lower::TEST_PACKED_I16.set(old);
             shader
         }).collect();
-        assert_eq!(shaders[0].dxil == shaders[1].dxil, ops.is_empty(), "activation {name}");
+        assert_eq!(shaders[0].dxil == shaders[1].dxil, !ops.iter().any(|&op| matches!(op,0|1|9)), "activation {name}");
         let pipes: Vec<_> = shaders.iter().map(|shader| host.compute_pipeline(shader).expect("packed timing PSO")).collect();
         let run = |arm: usize, count: u32| {
             let shader = &shaders[arm];
@@ -3704,5 +3705,5 @@ fn packed_i16_native_timing() {
             println!("PACKED_TIMING_BLOCK name={name} block={block} order={order:?} ticks={ticks:?} repeats={repeats} groups={groups} exact=1");
         }
     }
-    println!("PACKED_TIMING_COMPLETE cells=6 blocks=48");
+    println!("PACKED_TIMING_COMPLETE cells=7 blocks=56");
 }

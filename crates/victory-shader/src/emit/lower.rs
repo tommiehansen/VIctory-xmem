@@ -16466,38 +16466,17 @@ impl<'a> Lower<'a> {
                 }
                 self.s
                     .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-            } else if cfg!(test) && packed_i16_probe_enabled() {
+            } else if packed_i16_probe_enabled() && matches!(op, "mul_lo_u16" | "mad_i16" | "mad_u16") {
                 self.s.flags |= flags::NATIVE_LOW_PRECISION;
                 let i16t = self.s.m.int(16);
-                let xs: Vec<_> = xs.into_iter().map(|x| self.s.m.cast(c, Cast::Trunc, x, i16t)).collect();
-                let r = match op {
-                    "add_u16" | "add_i16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
-                    "sub_u16" | "sub_i16" => self.s.m.bin(c, Bin::Sub, xs[0], xs[1]),
-                    "mul_lo_u16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
-                    "mad_u16" | "mad_i16" => {
-                        let m = self.s.m.bin(c, Bin::Mul, xs[0], xs[1]);
-                        self.s.m.bin(c, Bin::Add, m, xs[2])
-                    }
-                    "lshlrev_b16" | "lshrrev_b16" | "ashrrev_i16" => {
-                        let k15 = self.s.m.int_const(i16t, 15);
-                        let sh = self.s.m.bin(c, Bin::And, xs[0], k15);
-                        let kind = match op {
-                            "lshlrev_b16" => Bin::Shl,
-                            "lshrrev_b16" => Bin::LShr,
-                            _ => Bin::AShr,
-                        };
-                        self.s.m.bin(c, kind, xs[1], sh)
-                    }
-                    _ => {
-                        let p = match op {
-                            "max_u16" => pred::IUGT,
-                            "min_u16" => pred::IULT,
-                            "max_i16" => pred::SGT,
-                            _ => pred::SLT,
-                        };
-                        let cmp = self.s.m.cmp(c, p, xs[0], xs[1]);
-                        self.s.m.select(c, cmp, xs[0], xs[1])
-                    }
+                let a = self.s.m.cast(c, Cast::Trunc, xs[0], i16t);
+                let b = self.s.m.cast(c, Cast::Trunc, xs[1], i16t);
+                let m = self.s.m.bin(c, Bin::Mul, a, b);
+                let r = if op == "mul_lo_u16" {
+                    m
+                } else {
+                    let addend = self.s.m.cast(c, Cast::Trunc, xs[2], i16t);
+                    self.s.m.bin(c, Bin::Add, m, addend)
                 };
                 self.s.m.cast(c, Cast::ZExt, r, i32t)
             } else {
