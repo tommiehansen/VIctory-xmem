@@ -24191,12 +24191,12 @@ mod tests {
             let st = structure::structure(&p).unwrap();
             let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
             let io = io::raise(&p, &native).unwrap();
-            let old = super::TEST_HOST_WAVE.replace(Some(host));
+            let old = super::THREAD_MAX_WAVE.replace(Some(host));
             super::SPLIT_LDS_CENSUS.with(|v| *v.borrow_mut() = Some(Vec::new()));
             let r = lower(&Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
                 inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 });
             let rows = super::SPLIT_LDS_CENSUS.with(|v| v.borrow_mut().take().unwrap());
-            super::TEST_HOST_WAVE.set(old);
+            super::THREAD_MAX_WAVE.set(old);
             let eligible = rows.iter().filter(|(_, ok)| *ok).count();
             if let Some(want) = expected {
                 assert!(r.is_ok(), "{name}: {:?}", r.err());
