@@ -2125,3 +2125,184 @@ mod join_opportunity {
         }
     }
 }
+
+#[cfg(test)]
+mod dev40_host_queue_fixture {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+    use crate::object::{S_OK, slot};
+
+    const BYTES: usize = 64 * 1024;
+
+    struct Owned(This);
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            slot::<extern "system" fn(This) -> u32>(self.0, 0x10)(self.0);
+        }
+    }
+
+    fn fence() -> Owned {
+        let mut f = std::ptr::null();
+        assert_eq!(crate::fence::create(std::ptr::null(), 0, 0,
+            &crate::fence::FENCE_IIDS[0], &mut f), S_OK);
+        Owned(f)
+    }
+
+    fn queue(kind: u32) -> Owned {
+        let mut q = std::ptr::null();
+        assert_eq!(super::super::create(std::ptr::null(), &super::super::QueueDesc {
+            kind, priority: 0, flags: 0, nodes: 0,
+        }, &super::super::QUEUE_IIDS[0], &mut q), S_OK);
+        Owned(q)
+    }
+
+    struct Payload {
+        upload: ID3D12Resource,
+        card: ID3D12Resource,
+        readback: ID3D12Resource,
+        expected: u8,
+    }
+
+    impl Payload {
+        fn new(host: &crate::host::Host, expected: u8) -> Self {
+            let (upload, mapped) = host.upload_buffer(BYTES as u64).expect("upload");
+            let readback = host.read_back_buffer(BYTES as u64).expect("readback");
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: BYTES as u64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut card: Option<ID3D12Resource> = None;
+            // SAFETY: private upload and destination stay live through GPU completion.
+            unsafe {
+                std::ptr::write_bytes(mapped, expected, BYTES);
+                host.device.CreateCommittedResource(
+                    &heap, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST, None, &mut card,
+                ).expect("card buffer");
+            }
+            Self { upload, card: card.unwrap(), readback, expected }
+        }
+
+        fn record_write(&self, list: &crate::host::HostList) {
+            unsafe {
+                list.list.CopyBufferRegion(&self.card, 0, &self.upload, 0, BYTES as u64);
+                list.list.ResourceBarrier(&[crate::host::transition(
+                    &self.card, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+            }
+        }
+
+        fn record_read(&self, list: &crate::host::HostList) {
+            unsafe {
+                list.list.CopyBufferRegion(&self.readback, 0, &self.card, 0, BYTES as u64);
+            }
+        }
+
+        fn verify(&self) {
+            unsafe {
+                let mut mapped = std::ptr::null_mut();
+                self.readback.Map(0, None, Some(&mut mapped)).expect("readback map");
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), BYTES);
+                assert!(bytes.iter().all(|&b| b == self.expected), "incorrect GPU readback");
+                self.readback.Unmap(0, None);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "exclusive real Lane/Host GPU fixture; run separately for join off/on"]
+    fn dev40_host_queue_ping_pong() {
+        let host = crate::host::host().expect("D3D12 host required");
+        let lane = lane();
+        for queues in [1usize, 2, 4] {
+            let handles: Vec<_> = (0..queues).map(|i| queue(if i % 2 == 0 { 0 } else { 2 })).collect();
+            for runs in [2usize, 9, 27] {
+                for dependent in [false, true] {
+                    assert!(lane.lock().items.is_empty());
+                    assert!(lane.lock().running.is_empty());
+                    assert_eq!(QUEUED.load(Relaxed), 0);
+                    let chain = fence();
+                    let payloads: Vec<_> = (0..runs).map(|i| Payload::new(host, (i + 1) as u8)).collect();
+                    let mut entries = Vec::new();
+                    for i in 0..runs {
+                        let queue_index = i % queues;
+                        let q = handles[queue_index].0 as usize;
+                        if dependent && i > 0 {
+                            entries.push((q, Job::Wait(crate::fence::FenceRef::new(chain.0), i as u64)));
+                        }
+                        let list = host.new_list().expect("host list");
+                        list.for_title(if queue_index % 2 == 0 { 0 } else { 2 });
+                        if dependent && i > 0 { payloads[i - 1].record_read(&list); }
+                        payloads[i].record_write(&list);
+                        if !dependent || i + 1 == runs { payloads[i].record_read(&list); }
+                        list.close();
+                        entries.push((q, Job::Run(q, vec![crate::list::Detached::for_queue_test(list)], vec![0])));
+                        if dependent {
+                            entries.push((q, Job::Signal(crate::fence::FenceRef::new(chain.0), (i + 1) as u64)));
+                        }
+                    }
+                    // One completion event per queue, behind its last GPU work.
+                    let done: Vec<_> = (0..queues).map(|_| fence()).collect();
+                    let events: Vec<_> = done.iter().map(|f| {
+                        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+                        assert!(!event.is_null());
+                        let register = slot::<extern "system" fn(This, u64, *mut std::ffi::c_void) -> crate::object::HRESULT>(f.0, 0x48);
+                        assert_eq!(register(f.0, 1, event), S_OK);
+                        event
+                    }).collect();
+                    for (handle, f) in handles.iter().zip(&done) {
+                        entries.push((handle.0 as usize, Job::Signal(crate::fence::FenceRef::new(f.0), 1)));
+                    }
+                    let joins_before = STATS[JOINED].load(Relaxed);
+                    let host_before = crate::host::submissions().0;
+                    let mark = Job::mark_now();
+                    let start = std::time::Instant::now();
+                    {
+                        let mut state = lane.lock();
+                        QUEUED.fetch_add(runs as u64, Relaxed);
+                        for (q, job) in entries {
+                            let mark = if job.runs() { mark } else { 0 };
+                            Lane::<Job>::put(&mut state, q, job, mark);
+                        }
+                        state.asked += 1;
+                    }
+                    lane.work.notify_one();
+                    for event in events {
+                        let result = unsafe { WaitForSingleObject(event, 10_000) };
+                        unsafe { CloseHandle(event); }
+                        assert_eq!(result, WAIT_OBJECT_0, "queue completion timed out");
+                    }
+                    lane.drain();
+                    crate::host::settle_for_fence();
+                    let elapsed = start.elapsed().as_nanos();
+                    if dependent { assert_eq!(crate::fence::completed(chain.0), runs as u64); }
+                    for p in &payloads { p.verify(); }
+                    assert_eq!(QUEUED.load(Relaxed), 0);
+                    let state = lane.lock();
+                    assert_eq!((state.runs, state.presents, state.items.len(), state.running.len()), (0, 0, 0, 0));
+                    drop(state);
+                    let joins = STATS[JOINED].load(Relaxed).saturating_sub(joins_before);
+                    let submits = crate::host::submissions().0.saturating_sub(host_before);
+                    println!("DEV40_HOST_QUEUE queues={queues} runs={runs} dependent={} cross={} switches={} ns={elapsed} joins={joins} host_submits={submits} exact_bytes={}",
+                        usize::from(dependent), usize::from(cross_queue_join()),
+                        if queues > 1 { runs - 1 } else { 0 }, runs * BYTES);
+                }
+            }
+        }
+    }
+}
