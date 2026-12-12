@@ -1755,6 +1755,11 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
 
+#[cfg(test)]
+thread_local! {
+    static SPLIT_LDS_CENSUS: std::cell::RefCell<Option<Vec<(String, bool)>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
 /// group barrier) at its start and before its exit. `None` if barriers cannot keep the
@@ -8973,6 +8978,23 @@ impl<'a> Lower<'a> {
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
+            #[cfg(test)]
+            SPLIT_LDS_CENSUS.with(|rows| {
+                if let Some(rows) = rows.borrow_mut().as_mut() {
+                    let plain = |j: usize| {
+                        let p = &self.x.p.blocks[b].insts[j];
+                        p.name() == "ds_read_b32"
+                            && matches!(p.fields, Fields::Ds { gds: false, .. })
+                            && self.x.st.guards[b][j].is_none()
+                            && !self.rq.dead_sites.contains_key(&(b, j))
+                            && !self.rq.attr_loads.contains_key(&(b, j))
+                    };
+                    let full = matches!(&self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() % 64 == 0);
+                    let eligible = self.all_lane_block(b) && full && self.partial_active.is_none()
+                        && i > 0 && plain(i) && plain(i - 1);
+                    rows.push((name.to_owned(), eligible));
+                }
+            });
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             let mode = self.s.m.i32(MEETING_MODE);
@@ -24133,6 +24155,58 @@ mod tests {
             synth.user_data[0].root,
             RootType::Other(super::super::shader::USER_QUAD_MASK)
         );
+    }
+
+    // Count actual barrier emission at the existing split-LDS path, without changing lowering.
+    #[test]
+    fn split_lds_adjacent_read_census() {
+        const READ: [u32; 2] = [0xD8D8_0000, 0x0300_0001];
+        const READ_ALIAS: [u32; 2] = [0xD8D8_0000, 0x0400_0001];
+        const READ_DISJOINT: [u32; 2] = [0xD8D8_0004, 0x0500_0001];
+        const WRITE: [u32; 2] = [0xD834_0000, 0x0000_0201];
+        const ATOMIC: [u32; 2] = [0xD880_0000, 0x0600_0201];
+        let cases = [
+            ("adjacent_alias", [READ, READ_ALIAS, READ_DISJOINT].concat(), true, 64, 32, Some((4,2))),
+            ("write_between", [READ, WRITE, READ_ALIAS].concat(), true, 64, 32, Some((4,0))),
+            ("atomic_between", [READ, ATOMIC, READ_ALIAS].concat(), true, 64, 32, Some((4,0))),
+            ("nop_between", [READ.as_slice(), &[0xBF80_0000], READ_ALIAS.as_slice()].concat(), true, 64, 32, None),
+            ("read_before_write", [READ, READ_ALIAS, WRITE].concat(), true, 64, 32, Some((4,1))),
+            ("native64", [READ, READ_ALIAS].concat(), true, 64, 64, Some((0,0))),
+            ("native32", [READ, READ_ALIAS].concat(), false, 64, 32, Some((0,0))),
+            ("partial", [READ, READ_ALIAS].concat(), true, 48, 32, None),
+            ("multiwave", [READ, READ_ALIAS].concat(), true, 128, 32, None),
+        ];
+        for (name, body, wave64, threads, host, expected) in cases {
+            let mut words = vec![0x7E02_0284, 0x7E04_0287];
+            words.extend(WRITE);
+            words.extend(body);
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs, wave64, vgprs: 8,
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                layout: Vec::new(), used: Vec::new(),
+                io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15, threads: [threads,1,1] }),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let old = super::TEST_HOST_WAVE.replace(Some(host));
+            super::SPLIT_LDS_CENSUS.with(|v| *v.borrow_mut() = Some(Vec::new()));
+            let r = lower(&Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+                inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 });
+            let rows = super::SPLIT_LDS_CENSUS.with(|v| v.borrow_mut().take().unwrap());
+            super::TEST_HOST_WAVE.set(old);
+            let eligible = rows.iter().filter(|(_, ok)| *ok).count();
+            if let Some(want) = expected {
+                assert!(r.is_ok(), "{name}: {:?}", r.err());
+                assert_eq!((rows.len(), eligible), want, "{name}: {rows:?}");
+            }
+            if name == "partial" { assert_eq!(eligible, 0); }
+            println!("SPLIT_LDS_CENSUS case={name} lowered={} wave={:?} barriers={} eligible={} rows={rows:?}",
+                r.is_ok(), r.as_ref().ok().and_then(|l| l.wave_size), rows.len(), eligible);
+        }
+        println!("SPLIT_LDS_CENSUS_PASS cases=9");
     }
 
     #[test]
