@@ -14,6 +14,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Reject redundant exact Windows compilation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/windows-compiler-cache.py exact-reuse
       - name: Check shared Windows dependency cache
         id: compiler_cache
         continue-on-error: true
@@ -25,7 +29,7 @@ jobs:
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          name: ${{ steps.compiler_cache.outputs.name }}
+          name: ${{ steps.compiler_cache.outputs.restore_name }}
           path: ${{ steps.compiler_cache.outputs.restore_path }}
           run-id: ${{ steps.compiler_cache.outputs.run_id }}
           github-token: ${{ github.token }}
@@ -40,6 +44,19 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $env:CI_ARTIFACT_DIR = Join-Path $PWD 'windows-output/payload'
           New-Item -ItemType Directory -Force $env:CI_ARTIFACT_DIR | Out-Null
+          if (Test-Path job/windows-shared-target) {
+            if ((Get-Content job/windows-shared-target -Raw).Trim() -ne 'v1') { throw 'Invalid shared target request' }
+            $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'ci-shared-target'
+          }
+          if (Test-Path job/windows-fast-correctness) {
+            $request = Get-Content job/windows-build.json -Raw | ConvertFrom-Json
+            if ((Get-Content job/windows-fast-correctness -Raw).Trim() -ne 'v1' -or $request.diagnostic_only -ne $true -or $request.profile -ne 'diag-fast-correctness-v1') { throw 'Fast correctness requires explicit diagnostic-only build identity' }
+            $env:CARGO_PROFILE_DIAG_LTO = 'false'
+            $env:CARGO_PROFILE_DIAG_CODEGEN_UNITS = '32'
+            $env:CARGO_PROFILE_DIAG_OPT_LEVEL = '1'
+            $env:CARGO_PROFILE_DIAG_DEBUG = '0'
+            Write-Host 'WINDOWS_FAST_CORRECTNESS_PROFILE v1 opt-level=1 codegen-units=32 lto=false debug=0'
+          }
           & ./job/windows.ps1
           if (-not $?) { throw 'Windows exporter failed' }
       - name: Record compiler cache hits
