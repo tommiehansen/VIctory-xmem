@@ -20,7 +20,7 @@ test "$(git -C "$dir" hash-object crates/victory-gpu/src/lib.rs)" = ad4e37ea63b3
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/waits.rs)" = cc79089328cb72a5dde5665fdc4fd67be9a488d7
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/indirect/batch.rs)" = 3ff49f38db521a8502dad086f5dfb857469989fb
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/hwrt.rs)" = ecd1561537c3b880ba71a2a41459ee334e6caf9d
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression/resident_proof.rs)" = e8667d0a0c97113377d7793ac81686ef3dbb5d7b
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression/resident_proof.rs)" = 008deeca7dda600477c3d3e9f7d1d14c1db96e44
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression/resident.rs)" = 11f1bf6f312df4379fe35da1d822818fa362f334
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression/resident_policy.rs)" = eac624fab65229e66b40c64c2963e068745f3326
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/compression/resident.rs crates/victory-gpu/src/compression/resident_proof.rs crates/victory-gpu/src/compression.rs crates/victory-gpu/src/host/send.rs crates/victory-gpu/src/host.rs crates/victory-gpu/src/shadow.rs crates/victory-gpu/src/lib.rs crates/victory-gpu/src/waits.rs crates/victory-gpu/src/indirect/batch.rs crates/victory-gpu/src/hwrt.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
