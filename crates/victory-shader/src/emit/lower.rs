@@ -21656,6 +21656,18 @@ mod tests {
     // decoded whole-wave reduction with two independently live result words
     #[test]
     fn f64_wave_pair_census() {
+        #[cfg(windows)]
+        let backend = std::env::var("VICTORY_F64_PAIR_BACKEND").ok();
+        #[cfg(windows)]
+        let _one = backend.as_ref().map(|_| crate::emit::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner()));
+        #[cfg(windows)]
+        let host = backend.as_ref().map(|mode| {
+            assert!(mode == "radv" || mode == "warp");
+            let host = crate::emit::host::Host::new(mode == "warp").expect("requested backend");
+            if mode == "radv" { assert!(host.translation_caps().is_some_and(|(_, amd)| amd)); }
+            println!("F64_PAIR_ADAPTER mode={mode} name={:?}", host.adapter_name());
+            host
+        });
         let constants = RootParam { sgprs: 4, ..root(RootType::Constants, 0, 0) };
         let buffer = UsedResource {
             kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0,
@@ -21698,6 +21710,8 @@ mod tests {
                 }
                 words.push(S_ENDPGM);
                 let mut baseline = None;
+                #[cfg(windows)]
+                let mut shaders = Vec::new();
                 for enabled in [false, true] {
                     super::set_thread_max_wave(Some(host_wave));
                     println!("F64_PAIR_CASE console64={console64} host={host_wave} live={live} enabled={enabled}");
@@ -21726,10 +21740,94 @@ mod tests {
                         let path = std::path::PathBuf::from(dir).join(format!("f64-{console64}-{host_wave}-{live}-{enabled}.dxil"));
                         std::fs::write(path, &lowered.dxil).expect("write census DXIL");
                     }
+                    #[cfg(windows)]
+                    if host.is_some() {
+                        shaders.push(crate::emit::HostShader {
+                            stage: HwStage::Cs, dxil: lowered.dxil, user_data: lowered.user_data,
+                            samplers: lowered.samplers, static_samplers: Vec::new(),
+                            root_cbvs: lowered.root_cbvs, root_srvs: lowered.root_srvs,
+                            root_uavs: lowered.root_uavs, root_indexed_views: Default::default(),
+                            half_views: lowered.half_views,
+                        });
+                    }
+                }
+                #[cfg(windows)]
+                if let Some(host) = &host {
+                    f64_pair_execute(host, &shaders, console64, host_wave, live, backend.as_deref() == Some("radv"));
                 }
             }
         }
         println!("F64_PAIR_CENSUS_COMPLETE cases=18");
+        #[cfg(windows)]
+        if let Some(mode) = backend { println!("F64_PAIR_NATIVE_COMPLETE backend={mode} shapes=9"); }
+    }
+
+    #[cfg(windows)]
+    fn f64_pair_execute(host: &crate::emit::host::Host, shaders: &[crate::emit::HostShader],
+        console64: bool, host_wave: u32, live: u32, timed: bool) {
+        use crate::emit::host::{Dispatch, Root, View};
+        use crate::emit::shader::SLOT_STRIDES;
+        use crate::emit::validator::Validator;
+        assert_eq!(shaders.len(), 2);
+        // validator is mandatory for WARP; native RADV accepts the same emitted DXIL.
+        if !timed {
+            let mut validator = Validator::load(Validator::default_path().as_deref()).expect("DXIL validator");
+            for shader in shaders { validator.validate(&mut shader.dxil.clone()).expect("DXIL validation"); }
+        }
+        let pipes: Vec<_> = shaders.iter().map(|s| host.compute_pipeline(s).expect("f64 pipeline")).collect();
+        let lanes = if console64 { 64u32 } else { 32u32 };
+        let initial: Vec<u32> = (0..lanes * 2).map(|i| 0xd15c_0000 ^ i).collect();
+        // normal finite inputs with exact binary sums and nonzero low/high words.
+        let inputs = [1.0 + 2f64.powi(-40), -3.25 - 2f64.powi(-37), 0.125, 0.0];
+        let run = |arm: usize, input: f64, repeats: u32| {
+            let shader = &shaders[arm];
+            let bits = input.to_bits();
+            let constants = [bits as u32, (bits >> 32) as u32, 0, 0];
+            let mut ud = vec![0; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root, u.slot) {
+                    (RootType::Constants, 0) => constants[u.dword as usize],
+                    (RootType::Table, 1) => 0,
+                    other => panic!("unexpected f64 binding {other:?}"),
+                };
+            }
+            assert!(shader.root_cbvs.is_empty() && shader.root_uavs.is_empty());
+            let mut roots = vec![(0, Root::Constants(ud))];
+            for (i, &slot) in shader.root_srvs.iter().enumerate() {
+                assert_eq!(slot, SLOT_STRIDES);
+                roots.push((i as u32 + 1, Root::View { srv: true, data: vec![4, 0, 0, 0] }));
+            }
+            let (root, pso) = &pipes[arm];
+            let (out, measurement) = host.dispatch_profile(root, pso, &Dispatch {
+                roots, views: &[View::RawUavData(&initial)], samplers: &[], groups: [1, 1, 1],
+            }, repeats).expect("f64 dispatch");
+            let sum = (input * f64::from(lanes)).to_bits();
+            let expected: Vec<u32> = initial.iter().enumerate().map(|(i, &old)| {
+                let half = i % 2;
+                if live & (1 << half) == 0 { old } else { (sum >> (32 * half)) as u32 }
+            }).collect();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0], expected, "f64 console64={console64} host={host_wave} live={live} arm={arm} input={bits:016x}");
+            measurement
+        };
+        for input in inputs {
+            for arm in [0, 1] {
+                assert!(run(arm, input, 0).is_none());
+                println!("F64_PAIR_NATIVE_EXACT console64={console64} host={host_wave} live={live} arm={arm} input={:016x}", input.to_bits());
+            }
+        }
+        if timed {
+            for block in 0..8 {
+                let order = match block % 4 {
+                    0 => [0, 1, 1, 0, 0, 0],
+                    1 => [1, 0, 0, 1, 0, 0],
+                    2 => [0, 0, 0, 1, 1, 0],
+                    _ => [0, 0, 1, 0, 0, 1],
+                };
+                let ticks: Vec<_> = order.into_iter().map(|arm| run(arm, inputs[block % inputs.len()], 128).expect("timestamp")).collect();
+                println!("F64_PAIR_NATIVE_BLOCK console64={console64} host={host_wave} live={live} block={block} order={order:?} ticks={ticks:?} repeats=128 exact=1");
+            }
+        }
     }
 
     #[test]
