@@ -4664,7 +4664,7 @@ bool product_over(uint a, uint b, uint limit) {
             ("mesh-48", 48, 2), ("draw-48", 48, 3),
         ] {
             let jobs: Vec<Job> = (0..count).map(|i| {
-                let kind = match mix { 0 => 2, 1 => [2,2,2,3,0][i%5], 2 => 3, _ => 0 };
+                let kind = match mix { 0 => 2, 1 => [2,2,2,10,0][i%5], 2 => 10, _ => 0 };
                 let k = i as u32;
                 let words = match kind {
                     2 => match i%7 {
@@ -4673,7 +4673,7 @@ bool product_over(uint a, uint b, uint limit) {
                         4 => [127,2,1,0,0], 5 => [2,1,3,0,0],
                         _ => [32,4,1,0,0],
                     },
-                    3 => [1+k%64,1,1,0,0],
+                    10 => [1+k%64,1,1,0,0],
                     _ => [4+k%32,1,7,9,0],
                 };
                 (kind, words, 1+k%3)
