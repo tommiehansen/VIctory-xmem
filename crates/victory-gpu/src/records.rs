@@ -1670,11 +1670,15 @@ fn existing_heap_copy(start: u64, count: u32) -> Option<usize> {
 /// full `RESYNC_HEAP_COPY` after a newly mirrored `um` chunk). Runs on the
 /// submission critical path before waking the submitting lane.
 pub(crate) fn round_dirty() {
+    #[cfg(feature = "diagnostics")]
+    let mut census = heap_round_census::begin();
     let c = canon();
     c.host.invalidate_reused(crate::frame::current());
     let mut all = 0u64;
     crate::descriptor::title_view_heaps(|heap| {
         let (start, count) = (heap.start, heap.count());
+        #[cfg(feature = "diagnostics")]
+        let began = census.as_ref().map(|_| std::time::Instant::now());
         let taken = crate::port_descriptors::take(start);
         let cells: &[AtomicU32] = &heap.named;
         let copy = taken
@@ -1682,7 +1686,8 @@ pub(crate) fn round_dirty() {
             .then(|| heap_copy(c, start, count, cells))
             .flatten();
         let mut runs = taken.unwrap_or_default();
-        if copy.is_some() && count != 0 && RESYNC_HEAP_COPY.swap(false, AcqRel) {
+        let resync = copy.is_some() && count != 0 && RESYNC_HEAP_COPY.swap(false, AcqRel);
+        if resync {
             runs.clear();
             runs.push((0, count));
         }
@@ -1690,14 +1695,28 @@ pub(crate) fn round_dirty() {
             .iter()
             .fold(0u32, |acc, &(_, n)| acc.saturating_add(n));
         let target = (total / 6).clamp(512, 4096);
+        #[cfg(feature = "diagnostics")]
+        let prepared = census.as_ref().map(|_| std::time::Instant::now());
         all += process_runs(c, start, count, cells, copy, &runs, target, target);
+        #[cfg(feature = "diagnostics")]
+        let processed = census.as_ref().map(|_| std::time::Instant::now());
         if victory_shader::emit::records_tsharp()
             && TSHARP_ANY_DIRTY.load(Acquire)
             && let Some(at) = copy.or_else(|| existing_heap_copy(start, count))
         {
             propagate_dirty_tsharps(at, count, cells);
         }
+        #[cfg(feature = "diagnostics")]
+        if let (Some(census), Some(began), Some(prepared), Some(processed)) =
+            (census.as_mut(), began, prepared, processed)
+        {
+            census.heap(total, runs.len(), copy, resync, began, prepared, processed);
+        }
     });
+    #[cfg(feature = "diagnostics")]
+    if let Some(census) = census {
+        census.finish();
+    }
     if all != 0 {
         STATS[TOLD].fetch_add(all, Relaxed);
     }
@@ -3538,5 +3557,126 @@ mod tests {
             );
         }
         reset_tsharp_hints(OVERFLOW_CSLOT);
+    }
+}
+
+
+#[cfg(feature = "diagnostics")]
+mod heap_round_census {
+    use std::cell::{Cell, RefCell};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    #[derive(Clone, Copy, Default)]
+    struct Totals {
+        rounds: u64,
+        multi_dirty: u64,
+        multi_no_copy: u64,
+        copy_reuse: u64,
+        resync: u64,
+        dirty_heaps: u64,
+        no_copy_heaps: u64,
+        slots: u64,
+        max_slots: u64,
+        runs: u64,
+        prep_ns: u64,
+        process_ns: u64,
+        propagation_ns: u64,
+        total_ns: u64,
+    }
+
+    thread_local! {
+        static SEQUENCE: Cell<u64> = const { Cell::new(0) };
+        static TOTALS: RefCell<Totals> = RefCell::new(Totals::default());
+    }
+
+    pub(super) struct Census {
+        started: Instant,
+        dirty: u64,
+        no_copy: u64,
+        last_copy: Option<usize>,
+        reuse: u64,
+        resync: u64,
+        slots: u64,
+        max_slots: u64,
+        runs: u64,
+        prep_ns: u64,
+        process_ns: u64,
+        propagation_ns: u64,
+    }
+
+    pub(super) fn begin() -> Option<Census> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_HEAP_ROUND_CENSUS").as_deref() == Ok("1")) {
+            return None;
+        }
+        let n = SEQUENCE.with(|s| {
+            let n = s.get().wrapping_add(1);
+            s.set(n);
+            n
+        });
+        (n & 31 == 1).then(|| Census {
+            started: Instant::now(), dirty: 0, no_copy: 0, last_copy: None,
+            reuse: 0, resync: 0, slots: 0, max_slots: 0, runs: 0,
+            prep_ns: 0, process_ns: 0, propagation_ns: 0,
+        })
+    }
+
+    fn ns(d: std::time::Duration) -> u64 {
+        d.as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    impl Census {
+        pub(super) fn heap(&mut self, slots: u32, runs: usize, copy: Option<usize>,
+            resync: bool, began: Instant, prepared: Instant, processed: Instant) {
+            self.prep_ns = self.prep_ns.saturating_add(ns(prepared.duration_since(began)));
+            self.process_ns = self.process_ns.saturating_add(ns(processed.duration_since(prepared)));
+            self.propagation_ns = self.propagation_ns.saturating_add(ns(processed.elapsed()));
+            self.resync += u64::from(resync);
+            if let Some(at) = copy {
+                self.reuse += u64::from(self.last_copy == Some(at));
+                self.last_copy = Some(at);
+            }
+            if slots != 0 {
+                self.dirty += 1;
+                self.no_copy += u64::from(copy.is_none());
+                self.slots += u64::from(slots);
+                self.max_slots = self.max_slots.max(u64::from(slots));
+                self.runs += runs as u64;
+            }
+        }
+
+        pub(super) fn finish(self) {
+            let report = TOTALS.with_borrow_mut(|t| {
+                t.rounds += 1;
+                t.multi_dirty += u64::from(self.dirty >= 2);
+                t.multi_no_copy += u64::from(self.no_copy >= 2);
+                t.copy_reuse += self.reuse;
+                t.resync += self.resync;
+                t.dirty_heaps += self.dirty;
+                t.no_copy_heaps += self.no_copy;
+                t.slots += self.slots;
+                t.max_slots = t.max_slots.max(self.max_slots);
+                t.runs += self.runs;
+                t.prep_ns = t.prep_ns.saturating_add(self.prep_ns);
+                t.process_ns = t.process_ns.saturating_add(self.process_ns);
+                t.propagation_ns = t.propagation_ns.saturating_add(self.propagation_ns);
+                t.total_ns = t.total_ns.saturating_add(ns(self.started.elapsed()));
+                (t.rounds == 1 || t.rounds % 128 == 0).then_some(*t)
+            });
+            if let Some(t) = report {
+                tracing::info!(
+                    thread = ?std::thread::current().id(),
+                    sampled_rounds = t.rounds, multi_dirty = t.multi_dirty,
+                    multi_no_copy = t.multi_no_copy, copy_reuse = t.copy_reuse,
+                    resync = t.resync, dirty_heaps = t.dirty_heaps,
+                    no_copy_heaps = t.no_copy_heaps, slots = t.slots,
+                    max_slots = t.max_slots, runs = t.runs, prep_ns = t.prep_ns,
+                    process_ns = t.process_ns, propagation_ns = t.propagation_ns,
+                    total_ns = t.total_ns,
+                    "descriptor heap round census (per-thread cumulative baseline)"
+                );
+            }
+        }
     }
 }
