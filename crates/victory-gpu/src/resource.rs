@@ -8995,4 +8995,176 @@ mod placed_single_flight_tests {
         assert!(!map.contains_key(&other));
         println!("PLACED_ADMISSION unrelated=1 unwind=1");
     }
+
+    // Exact upstream body; the sole addition is the same creation counter
+    // used by the candidate fixture.
+    fn texture_at_baseline(address: u64, desc: &[u32; 14]) -> Option<Placed> {
+        // Words 1 and 13 of the description are the filler of its layout
+        // (after the dimension, and at the end): the title leaves there what
+        // its stack held, and two views of one texture that differed only in
+        // them each got a resource and a host copy of their own, on a card
+        // that fills at world entry. They are not part of what a texture is.
+        let mut key = *desc;
+        key[1] = 0;
+        key[13] = 0;
+        let desc = &key;
+        let shard = placed_shard(address);
+        {
+            let map = crate::texture::action_memory::read_timed(shard, 0);
+            if let Some(&r) = map.get(&(address, *desc)) {
+                return Some(Placed::retain(r as This));
+            }
+        }
+        // SAFETY: 56 bytes in the description's layout.
+        let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        if d.dimension == BUFFER || address == 0 {
+            return None;
+        }
+        let mut out = std::ptr::null();
+        let backing = Backing::Viewed(address as *mut u8);
+        PLACED_TEST_BEFORE_CREATE.with(|n| n.set(n.get() + 1));
+        let made = hand_out_at(d, backing, std::ptr::null(), &RESOURCE_IIDS[0], &mut out);
+        if made != S_OK {
+            return None;
+        }
+        resource(out)
+            .host
+            .placed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (placed, duplicate, length) = {
+            let mut map = crate::texture::action_memory::write_timed(shard, 0);
+            if let Some(&existing) = map.get(&(address, *desc)) {
+                (Placed::retain(existing as This), true, 0)
+            } else {
+                map.insert((address, *desc), out as usize);
+                let total = PLACED_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                (Placed::retain(out), false, total)
+            }
+        };
+        if duplicate {
+            object::release_boxed::<Resource>(out);
+            return Some(placed);
+        }
+        crate::texture::placed_in_host_written(address, desc);
+        placed_inside_target(address, out);
+        trim_placed_later(length);
+        Some(placed)
+    }
+
+    fn paired_trial(candidate: bool, shape: usize, seed: usize) -> (u64, usize) {
+        use std::sync::Barrier;
+        use std::time::Instant;
+        const THREADS: usize = 4;
+        const KEYS: usize = 64;
+        const STRIDE: usize = 65536;
+        let size = THREADS * KEYS * STRIDE;
+        let memory = unsafe {
+            VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        };
+        assert!(!memory.is_null());
+        let start = memory as u64;
+        // Title-filled textures only: baseline duplicate creation must not
+        // change target registration or invalidate the performance comparison.
+        let key = [3u32, 0, 0, 0, 16, 0, 16, (1 << 16) | 1, 28, 1, 0, 0, 0, 0];
+        let index = |worker: usize, i: usize| match shape {
+            0 | 3 => i,
+            1 => worker * KEYS + i,
+            2 => if i % 2 == 0 { i } else { worker * KEYS + i },
+            _ => unreachable!(),
+        };
+        let expected = (0..THREADS).flat_map(|w| (0..KEYS).map(move |i| index(w,i)))
+            .collect::<std::collections::BTreeSet<_>>();
+        let count_before = PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+        if shape == 3 {
+            for &i in &expected {
+                drop(texture_at(start + (i * STRIDE) as u64, &key).unwrap());
+            }
+        }
+        let gate = std::sync::Arc::new(Barrier::new(THREADS));
+        let results = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS).map(|w| {
+                let gate = gate.clone();
+                scope.spawn(move || {
+                    let mut desc = key;
+                    desc[1] = (w + 1) as u32;
+                    desc[13] = (seed + w + 1) as u32;
+                    PLACED_TEST_BEFORE_CREATE.with(|n| n.set(0));
+                    let mut leases = Vec::with_capacity(KEYS);
+                    gate.wait();
+                    let began = Instant::now();
+                    for j in 0..KEYS {
+                        let i = (j + seed * 17) % KEYS;
+                        let at = start + (index(w,i) * STRIDE) as u64;
+                        let lease = if candidate { texture_at(at, &desc) }
+                            else { texture_at_baseline(at, &desc) };
+                        leases.push((at, lease.expect("valid placed texture")));
+                    }
+                    let finished = Instant::now();
+                    let creates = PLACED_TEST_BEFORE_CREATE.with(|n| n.get());
+                    (began, finished, leases, creates)
+                })
+            }).collect();
+            workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+        });
+        let began = results.iter().map(|r| r.0).min().unwrap();
+        let finished = results.iter().map(|r| r.1).max().unwrap();
+        let elapsed = finished.duration_since(began).as_nanos().max(1) as u64;
+        let creates: usize = results.iter().map(|r| r.3).sum();
+        let mut identities = std::collections::BTreeMap::new();
+        for (_, _, leases, _) in &results {
+            for (at, lease) in leases {
+                let ptr = lease.this() as usize;
+                assert_eq!(resource(lease.this()).data() as u64, *at);
+                assert!(fills(&resource(lease.this()).desc));
+                assert_eq!(placed_shard(*at).read().unwrap().get(&(*at,key)).copied(), Some(ptr));
+                assert_eq!(TARGETS_AT.lock().unwrap().get(at), None);
+                if let Some(previous) = identities.insert(*at, ptr) {
+                    assert_eq!(previous, ptr);
+                }
+            }
+        }
+        assert_eq!(identities.len(), expected.len());
+        assert_eq!(PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed), count_before + expected.len());
+        if shape == 3 { assert_eq!(creates, 0); }
+        else if candidate || shape == 1 { assert_eq!(creates, expected.len()); }
+        else { assert!((expected.len()..=THREADS*KEYS).contains(&creates)); }
+        drop(results);
+        for (at, pointer) in identities {
+            let removed = placed_shard(at).write().unwrap().remove(&(at,key)).unwrap();
+            assert_eq!(removed, pointer);
+            PLACED_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            drop(Placed(removed));
+        }
+        assert_eq!(PLACED_COUNT.load(std::sync::atomic::Ordering::Relaxed), count_before);
+        assert!(PLACED_MAKING.lock().unwrap().is_empty());
+        assert_ne!(unsafe { VirtualFree(memory, 0, MEM_RELEASE) }, 0);
+        (elapsed, creates)
+    }
+
+    #[test]
+    #[ignore = "exclusive real placed resource CPU creation AB/AA screen"]
+    fn placed_single_flight_actual_ab_aa() {
+        for shape in 0..4 {
+            for seed in 0..2 {
+                let sample = |candidate| {
+                    let mut trials = [(0u64,0usize); 5];
+                    for trial in &mut trials { *trial = paired_trial(candidate, shape, seed); }
+                    trials.sort_unstable_by_key(|r| r.0);
+                    (trials[2].0, trials.iter().map(|r| r.1).sum::<usize>())
+                };
+                sample(false);
+                sample(true);
+                for block in 0..13 {
+                    let aa = block >= 10;
+                    let order = if block % 2 == 0 { [false,true,true,false] }
+                        else { [true,false,false,true] };
+                    for (leg, arm) in order.into_iter().enumerate() {
+                        let (ns, creates) = sample(arm && !aa);
+                        println!("PLACED_PAIR shape={shape} seed={seed} block={block} family={} leg={leg} candidate={arm} ns={ns} creates={creates} exact=1 calls=1280",
+                            if aa { "aa" } else { "ab" });
+                    }
+                }
+            }
+        }
+    }
 }
