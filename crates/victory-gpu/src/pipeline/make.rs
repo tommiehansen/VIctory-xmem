@@ -510,6 +510,8 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    #[cfg(feature = "diagnostics")]
+    let probe = readiness_census::before(p);
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
@@ -530,6 +532,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         wait(p, crate::frame::current());
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(probe) = probe {
+        let made = p.made.get();
+        probe.finish(made);
+        return made.and_then(Option::as_ref);
     }
     p.made.get()?.as_ref()
 }
@@ -1407,5 +1415,156 @@ mod tests {
             4,
             Duration::from_secs(60)
         ));
+    }
+}
+
+
+#[cfg(feature = "diagnostics")]
+pub(crate) mod readiness_census {
+    use super::{HostPipeline, Pending};
+    use std::cell::{Cell, RefCell};
+    use std::sync::{Arc, OnceLock};
+    use std::time::Instant;
+
+    #[derive(Clone, Copy, Default)]
+    struct Active {
+        kind: usize,
+        last: usize,
+        last_outcome: u8,
+        calls: u64,
+        ready: u64,
+        pending: u64,
+        refused: u64,
+        repeat_ready: u64,
+        repeat_pending: u64,
+        resolved_between: u64,
+        pending_ns: u64,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct Totals {
+        operations: u64,
+        multi: u64,
+        calls: u64,
+        ready: u64,
+        pending: u64,
+        refused: u64,
+        repeat_ready: u64,
+        repeat_pending: u64,
+        resolved_between: u64,
+        pending_ns: u64,
+    }
+
+    thread_local! {
+        static ACTIVE: Cell<Option<Active>> = const { Cell::new(None) };
+        static TOTALS: RefCell<[Totals; 5]> = RefCell::new([Totals::default(); 5]);
+    }
+
+    fn state(made: Option<&Option<HostPipeline>>) -> u8 {
+        match made {
+            None => 0,
+            Some(Some(_)) => 1,
+            Some(None) => 2,
+        }
+    }
+
+    pub(crate) struct Scope {
+        enabled: bool,
+        previous: Option<Active>,
+    }
+
+    pub(crate) fn scope(kind: usize) -> Scope {
+        static ON: OnceLock<bool> = OnceLock::new();
+        let enabled = *ON.get_or_init(|| {
+            std::env::var("VICTORY_PSO_READINESS_CENSUS").as_deref() == Ok("1")
+        });
+        let previous = if enabled {
+            ACTIVE.replace(Some(Active { kind, ..Default::default() }))
+        } else {
+            None
+        };
+        Scope { enabled, previous }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            if !self.enabled {
+                return;
+            }
+            let Some(a) = ACTIVE.replace(self.previous) else { return; };
+            let report = TOTALS.with_borrow_mut(|totals| {
+                let t = &mut totals[a.kind];
+                t.operations += 1;
+                t.multi += u64::from(a.calls > 1);
+                t.calls += a.calls;
+                t.ready += a.ready;
+                t.pending += a.pending;
+                t.refused += a.refused;
+                t.repeat_ready += a.repeat_ready;
+                t.repeat_pending += a.repeat_pending;
+                t.resolved_between += a.resolved_between;
+                t.pending_ns += a.pending_ns;
+                (t.operations == 1 || t.operations % 1024 == 0).then_some(*t)
+            });
+            if let Some(t) = report {
+                tracing::info!(
+                    kind = a.kind,
+                    thread = ?std::thread::current().id(),
+                    operations = t.operations,
+                    multi = t.multi,
+                    calls = t.calls,
+                    ready = t.ready,
+                    pending = t.pending,
+                    refused = t.refused,
+                    repeat_ready = t.repeat_ready,
+                    repeat_pending = t.repeat_pending,
+                    resolved_between = t.resolved_between,
+                    pending_ns = t.pending_ns,
+                    "PSO readiness census (per-thread cumulative baseline)"
+                );
+            }
+        }
+    }
+
+    pub(super) struct Probe {
+        identity: usize,
+        entry: u8,
+        began: Option<Instant>,
+    }
+
+    pub(super) fn before(p: &Arc<Pending>) -> Option<Probe> {
+        ACTIVE.get()?;
+        let entry = state(p.made.get());
+        Some(Probe {
+            identity: Arc::as_ptr(p) as usize,
+            entry,
+            began: (entry == 0).then(Instant::now),
+        })
+    }
+
+    impl Probe {
+        pub(super) fn finish(self, made: Option<&Option<HostPipeline>>) {
+            let outcome = state(made);
+            let ns = self.began.map_or(0, |t| {
+                t.elapsed().as_nanos().min(u64::MAX as u128) as u64
+            });
+            if let Some(mut a) = ACTIVE.get() {
+                a.calls += 1;
+                match self.entry {
+                    0 => a.pending += 1,
+                    1 => a.ready += 1,
+                    _ => a.refused += 1,
+                }
+                if a.calls > 1 && a.last == self.identity {
+                    a.repeat_ready += u64::from(a.last_outcome == 1 && self.entry == 1);
+                    a.repeat_pending += u64::from(self.entry == 0);
+                    a.resolved_between += u64::from(a.last_outcome == 0 && self.entry == 1);
+                }
+                a.last = self.identity;
+                a.last_outcome = outcome;
+                a.pending_ns = a.pending_ns.saturating_add(ns);
+                ACTIVE.set(Some(a));
+            }
+        }
     }
 }

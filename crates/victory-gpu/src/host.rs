@@ -6637,21 +6637,34 @@ impl HostList {
         copy: std::sync::Arc<crate::resource::HostTexture>,
         wanted: u32,
     ) -> Option<u32> {
-        let wanted = legal_for(copy.flags(), wanted);
+        let flags = copy.flags();
+        let wanted = legal_for(flags, wanted);
+        #[cfg(feature = "diagnostics")]
+        let census = texture_state_census::begin(flags, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        #[cfg(feature = "diagnostics")]
+        let acquired = census.as_ref().and_then(|sample| sample.acquired());
+        let result = match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
+                #[cfg(feature = "diagnostics")]
+                let _ = census.as_ref().map(|sample| sample.first());
                 v.insert((wanted, wanted, copy));
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                #[cfg(feature = "diagnostics")]
+                let _ = census.as_ref().map(|sample| sample.occupied(before == wanted));
                 if before != wanted {
                     self.changed_something();
                 }
                 (before != wanted).then_some(before)
             }
-        }
+        };
+        drop(states);
+        #[cfg(feature = "diagnostics")]
+        if let Some(sample) = census { sample.finish(acquired); }
+        result
     }
 
     /// The host texture of title texture `resource` and the state this
@@ -12301,6 +12314,106 @@ fn long_frame() {
                 texture_mb = crate::two(d[5] as f64 / 1e6),
                 "long frame"
             );
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "diagnostics"))]
+mod texture_state_census {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    static CALLS: AtomicU64 = AtomicU64::new(0);
+    static ELIGIBLE: AtomicU64 = AtomicU64::new(0);
+    static FIRST: AtomicU64 = AtomicU64::new(0);
+    static SAME: AtomicU64 = AtomicU64::new(0);
+    static CHANGED: AtomicU64 = AtomicU64::new(0);
+    static ELIGIBLE_SAME: AtomicU64 = AtomicU64::new(0);
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static LOCK_NS: AtomicU64 = AtomicU64::new(0);
+    static TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    static ELIGIBLE_SAME_SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static ELIGIBLE_SAME_TOTAL_NS: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static SEQUENCE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) struct Sample {
+        eligible: bool,
+        same: std::cell::Cell<bool>,
+        started: Option<Instant>,
+        report: bool,
+    }
+
+    pub(super) fn begin(flags: u32, wanted: u32) -> Option<Sample> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_TEXTURE_STATE_CENSUS").as_deref() == Ok("1")) {
+            return None;
+        }
+        // Flag-based upper bound only: alias, placed and ownership exclusions
+        // still need caller-side evidence before any fast-path admission.
+        let eligible = flags & 0xf == 0 && wanted == 0xc0;
+        if eligible { ELIGIBLE.fetch_add(1, Relaxed); }
+        let sequence = SEQUENCE.with(|sequence| {
+            let next = sequence.get().wrapping_add(1);
+            sequence.set(next);
+            next
+        });
+        let call = CALLS.fetch_add(1, Relaxed) + 1;
+        Some(Sample {
+            eligible,
+            same: std::cell::Cell::new(false),
+            started: (sequence & 127 == 1).then(Instant::now),
+            report: call % 65536 == 0,
+        })
+    }
+
+    impl Sample {
+        pub(super) fn acquired(&self) -> Option<Instant> {
+            self.started.as_ref().map(|_| Instant::now())
+        }
+
+        pub(super) fn first(&self) {
+            FIRST.fetch_add(1, Relaxed);
+        }
+
+        pub(super) fn occupied(&self, same: bool) {
+            self.same.set(same);
+            if same {
+                SAME.fetch_add(1, Relaxed);
+                if self.eligible { ELIGIBLE_SAME.fetch_add(1, Relaxed); }
+            } else {
+                CHANGED.fetch_add(1, Relaxed);
+            }
+        }
+
+        pub(super) fn finish(self, acquired: Option<Instant>) {
+            if let (Some(started), Some(acquired)) = (self.started, acquired) {
+                let elapsed = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                let locked = acquired.duration_since(started).as_nanos().min(u64::MAX as u128) as u64;
+                SAMPLES.fetch_add(1, Relaxed);
+                LOCK_NS.fetch_add(locked, Relaxed);
+                TOTAL_NS.fetch_add(elapsed, Relaxed);
+                if self.eligible && self.same.get() {
+                    ELIGIBLE_SAME_SAMPLES.fetch_add(1, Relaxed);
+                    ELIGIBLE_SAME_TOTAL_NS.fetch_add(elapsed, Relaxed);
+                }
+            }
+            if self.report {
+                // Approximate cumulative snapshot across recording threads;
+                // do not interpret this as an atomic frame-boundary snapshot.
+                tracing::info!(
+                    calls = CALLS.load(Relaxed), first = FIRST.load(Relaxed),
+                    same = SAME.load(Relaxed), changed = CHANGED.load(Relaxed),
+                    flags_srv_upper_bound = ELIGIBLE.load(Relaxed),
+                    flags_srv_same_upper_bound = ELIGIBLE_SAME.load(Relaxed),
+                    samples = SAMPLES.load(Relaxed), lock_ns = LOCK_NS.load(Relaxed),
+                    total_ns = TOTAL_NS.load(Relaxed),
+                    eligible_same_samples = ELIGIBLE_SAME_SAMPLES.load(Relaxed),
+                    eligible_same_total_ns = ELIGIBLE_SAME_TOTAL_NS.load(Relaxed),
+                    "texture read-state census (cumulative baseline)"
+                );
+            }
         }
     }
 }

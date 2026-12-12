@@ -5764,6 +5764,8 @@ impl State {
     }
 
     fn dispatch_now(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        #[cfg(feature = "diagnostics")]
+        let _readiness_census = crate::pipeline::readiness_scope(3);
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -6555,6 +6557,8 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        #[cfg(feature = "diagnostics")]
+        let _readiness_census = crate::pipeline::readiness_scope(2);
         self.window = None;
         if self.masked_out() {
             crate::query::drawn(list, true);
@@ -6787,6 +6791,8 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        #[cfg(feature = "diagnostics")]
+        let _readiness_census = crate::pipeline::readiness_scope(0);
         self.window = None;
         if self.masked_out() {
             crate::query::drawn(list, true);
@@ -6907,6 +6913,8 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        #[cfg(feature = "diagnostics")]
+        let _readiness_census = crate::pipeline::readiness_scope(1);
         self.window = None;
         if self.masked_out() {
             crate::query::drawn(list, true);
@@ -7242,6 +7250,8 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let _readiness_census = crate::pipeline::readiness_scope(4);
         const DISPATCH: u32 = 2;
         let ran = self.execute_indirect_inner(list, (kind, stride, max), arguments, count);
         if kind != DISPATCH {
