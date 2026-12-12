@@ -2284,7 +2284,7 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
     #[test]
     #[ignore = "requires WARP and SDK dxc"]
     fn b9_nonuniform_sample_mask_selector_exact() {
-        b9_nonuniform_draws(&[4, 2, 8], 1);
+        b9_nonuniform_draws(&[4, 2, 8], 1, false);
     }
 
     #[cfg(feature = "diagnostics")]
@@ -2295,16 +2295,23 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
         assert_eq!(std::env::var("VICTORY_PSO_READINESS_CENSUS").as_deref(), Ok("1"));
         let before = snapshot(0);
         // 4 static masks * 14 partial patterns * 32 actual draws per list.
-        b9_nonuniform_draws(&[4], 32);
+        b9_nonuniform_draws(&[4], 32, false);
         let after = snapshot(0);
         let d: [u64; 10] = std::array::from_fn(|i| after[i] - before[i]);
         assert_eq!(d[0], 4 * 14 * 32, "actual draw scopes");
-        assert!(d[2] >= d[0], "readiness calls reached");
+        assert_eq!(d[2], d[0], "one admission per warm masked draw");
+        assert_eq!(d[6], 0, "no repeated ready admissions");
         println!("DEV66_DRAW_CENSUS operations={} multi={} calls={} ready={} pending={} refused={} repeat_ready={} repeat_pending={} resolved_between={} pending_ns={}",
             d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]);
     }
 
-    fn b9_nonuniform_draws(sample_counts: &[u32], draw_count: u32) {
+    #[test]
+    #[ignore = "requires D3D12 and exact DXIL fixtures"]
+    fn dev66_ready_only_paired() {
+        b9_nonuniform_draws(&[4], 256, true);
+    }
+
+    fn b9_nonuniform_draws(sample_counts: &[u32], draw_count: u32, benchmark: bool) {
         let host = host().expect("WARP host");
         let device = &host.device;
         let dxc = dxc().expect("SDK dxc");
@@ -2399,14 +2406,16 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
         let color = make_texture(sample_desc, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
         let resolved = make_texture(one, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_RESOLVE_DEST);
         let readback = host.read_back_buffer(1024).expect("readback");
-        let render = |fields: [u32; 4]| {
-            assert!(fields.iter().any(|&f| f & static_mask == 0));
+        let render = |fields: [u32; 4], baseline: bool, draws: u32| -> u64 {
+            let full = fields.iter().all(|&f| f == all);
+            assert!(full || fields.iter().any(|&f| f & static_mask == 0));
             assert!(fields.iter().any(|&f| f & static_mask != 0));
             super::super::b9_prewarm_sample_coverage(this);
             let mask = fields.into_iter().enumerate().fold(0u64, |m,(i,f)| m | (u64::from(f) << (16*i)));
             let p = crate::draw::b9_select_static_mask_for_test(this, mask, ordinary);
-            assert!(!std::ptr::eq(p, ordinary));
+            assert_eq!(std::ptr::eq(p, ordinary), full);
             assert_eq!(p.sample_mask & all, static_mask);
+            if !full {
             let (_param, dwords) = p.stages[1].user_data.expect("coverage root");
             assert_eq!(dwords, 4); // root constants are padded to four dwords
             let words = &p.stages[1].translated().host.user_data;
@@ -2415,23 +2424,33 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
                 assert_eq!(word.root, victory_shader::RootType::Other(victory_shader::emit::USER_PIXEL_SAMPLES));
                 assert_eq!((word.index, word.dword), (i as u32, i as u32));
             }
+            }
             let list = host.new_list().unwrap();
             let mut state = crate::draw::State::default();
             state.set_pipeline(this);
-            state.set_quad_mask(mask);
+            if !full { state.set_quad_mask(mask); }
             state.set_topology(&list, 4);
             let rtv = host.rtv(Some(&color), None);
             let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: 4.0, Height: 4.0, MinDepth: 0.0, MaxDepth: 1.0 };
             let rect = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 4, bottom: 4 };
+            let elapsed;
             unsafe {
                 list.list.ClearRenderTargetView(rtv, &[0.0; 4], None);
                 list.list.OMSetRenderTargets(1, Some(&rtv), false, None);
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
                 // The actual draw path selects the variant and binds its root constants.
-                for _ in 0..draw_count {
-                    state.draw(&list, 3, 1, 0, 0);
+                let began = std::time::Instant::now();
+                if baseline {
+                    for _ in 0..draws {
+                        state.dev66_draw_baseline(&list, 3, 1, 0, 0);
+                    }
+                } else {
+                    for _ in 0..draws {
+                        state.draw(&list, 3, 1, 0, 0);
+                    }
                 }
+                elapsed = began.elapsed().as_nanos() as u64;
                 let moved = crate::host::transition;
                 list.list.ResourceBarrier(&[moved(&color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
                 list.list.ResolveSubresource(&resolved, 0, &color, 0, DXGI_FORMAT_R32_FLOAT);
@@ -2474,9 +2493,27 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
             println!("B9_DIRECT_REPLAY_EXACT samples={samples} sample={sample} replay={replay} fields={fields:?}");
             }
             list.reset();
+            elapsed
         };
-        for bits in 1..15u32 {
-            render(std::array::from_fn(|i| if bits & (1<<i) != 0 { all } else { all & !static_mask }));
+        if benchmark {
+            for draws in [draw_count, 1500] {
+                for bits in [5u32, 10, 15] {
+                    let fields = std::array::from_fn(|i| if bits & (1<<i) != 0 { all } else { all & !static_mask });
+                    for baseline in [true, false] { render(fields, baseline, draws); }
+                    for block in 0..6 {
+                        let arms = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+                        for (leg, arm) in arms.into_iter().enumerate() {
+                            let actual = if block >= 4 { 0 } else { arm };
+                            let ns = render(fields, actual == 0, draws);
+                            println!("DEV66_PAIR sample={sample} bits={bits} draws={draws} block={block} leg={leg} arm={arm} ns={ns}");
+                        }
+                    }
+                }
+            }
+        } else {
+            for bits in 1..15u32 {
+                render(std::array::from_fn(|i| if bits & (1<<i) != 0 { all } else { all & !static_mask }), false, draw_count);
+            }
         }
         });
         }

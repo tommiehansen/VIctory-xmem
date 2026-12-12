@@ -6580,7 +6580,7 @@ impl State {
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         #[cfg(feature = "diagnostics")]
         let _readiness_census = crate::pipeline::readiness_scope(2);
-        let mut readiness = DrawReadiness::<true>::default();
+        let mut readiness = DrawReadiness::<false>::default();
         self.window = None;
         if self.masked_out(&mut readiness) {
             crate::query::drawn(list, true);
@@ -6954,7 +6954,7 @@ impl State {
     ) {
         #[cfg(feature = "diagnostics")]
         let _readiness_census = crate::pipeline::readiness_scope(1);
-        let mut readiness = DrawReadiness::<true>::default();
+        let mut readiness = DrawReadiness::<false>::default();
         self.window = None;
         if self.masked_out(&mut readiness) {
             crate::query::drawn(list, true);
