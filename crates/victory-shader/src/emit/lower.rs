@@ -8921,7 +8921,29 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, sd, qd, r)
     }
 
-    // ---- instructions ----
+    /// A meeting after a plain read is redundant until an LDS write or other
+    /// operation intervenes. Keep the first meeting and restrict this to a
+    /// complete single console wave split into two host waves.
+    fn split_lds_read_continuation(&self, b: usize, i: usize) -> bool {
+        if i == 0
+            || super::shader_opt() & super::bitcode::opt::LDS_READ_RUN == 0
+            || self.partial_active.is_some()
+            || !self.all_lane_block(b)
+            || !matches!(&self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
+        {
+            return false;
+        }
+        let plain = |j: usize| {
+            let inst = &self.x.p.blocks[b].insts[j];
+            inst.name() == "ds_read_b32"
+                && matches!(inst.fields, Fields::Ds { gds: false, .. })
+                && self.x.st.guards[b][j].is_none()
+                && !self.rq.dead_sites.contains_key(&(b, j))
+                && !self.rq.attr_loads.contains_key(&(b, j))
+        };
+        plain(i) && plain(i - 1)
+    }
+
     // ---- instructions ----
 
     fn inst(&mut self, b: usize, i: usize) -> Result<(), Stop> {
@@ -8972,6 +8994,7 @@ impl<'a> Lower<'a> {
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
+            && !self.split_lds_read_continuation(b, i)
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten

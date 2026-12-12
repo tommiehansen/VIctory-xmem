@@ -84,10 +84,12 @@ pub(crate) const DOM_LOADS: u32 = 128;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
 pub(crate) const FIXED: u32 = 256;
+/// Lowering: skip redundant split-wave LDS meetings within plain read runs.
+pub(crate) const LDS_READ_RUN: u32 = 512;
 /// The passes over the module.
 pub(crate) const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | DOM_LOADS | FIXED;
 /// Every pass.
-pub(crate) const ALL: u32 = MODULE | FIRST | WIDE;
+pub(crate) const ALL: u32 = MODULE | FIRST | WIDE | LDS_READ_RUN;
 /// The established passes. WIDE, DOM_LOADS and FIXED are enabled by default.
 pub(crate) const DEFAULT: u32 = ALL;
 
