@@ -1450,7 +1450,7 @@ mod pair_census {
         }
 
         #[cfg(test)]
-        fn filtered_extras(&self, asked: Asked, ran: u32, dirty: u32) -> Option<(u32, u32)> {
+        fn filtered_extras(&self, asked: Asked, ran: u8, dirty: u8) -> Option<(u32, u32)> {
             self.extras(asked)?;
             let after = asked.after_stages();
             Some((
