@@ -1415,3 +1415,21 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+#[test]
+fn copy_clear_census_distinguishes_execution_and_visibility() {
+    for ran in [0, COPIES, CLEARS, COPIES | CLEARS] {
+        for dirty in [0, COPIES, CLEARS, COPIES | CLEARS] {
+            for other in [false, true] {
+                let read = copy_clear_flags(Asked(COPY_BEFORE), ran, dirty, other);
+                let write = copy_clear_flags(Asked(COPY_BEFORE | COPY_BEFORE_WRITE), ran, dirty, other);
+                let mixed = copy_clear_flags(Asked(COPY_BEFORE | CLEAR_UAV_BEFORE), ran, dirty, other);
+                assert_eq!(read[7], !other && ran & COPIES == 0);
+                assert_eq!(write[7], !other && dirty & COPIES == 0);
+                assert_eq!(write[8], ran & COPIES != 0 && dirty & COPIES == 0);
+                assert_eq!(mixed[7], read[7] && (ran | dirty) & CLEARS == 0);
+            }
+        }
+    }
+}
