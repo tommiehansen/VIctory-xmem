@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$source = '78b433ba08f35c0b7421ce7e0197918b84043fd8'
+$source = '511919dfacc8ce465dea5efaa732cec6ac8df2cc'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-packed-i16'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -13,8 +13,8 @@ if ((git -C $root rev-parse HEAD).Trim() -ne $source) { throw 'source mismatch' 
 $expected = @{
 	'crates/victory-shader/src/emit/host.rs' = 'a2dcb24895b2d1da6b51675907d6cc93d2239ccc'
 	'crates/victory-shader/src/emit/shader.rs' = 'b35e40652fd1c8e001eaa5ffc0630e85d030fbcd'
-	'crates/victory-shader/src/emit/valu_tests.rs' = 'f3e5c0b86ec3844a3c8b227dfc240bee14502025'
-	'crates/victory-shader/src/emit/lower.rs' = '33fed51c300c1118cb7d916e5e4dce4774af5ada'
+	'crates/victory-shader/src/emit/valu_tests.rs' = 'c09e4e0b239c1113ff64c49d7a05069e5832a54f'
+	'crates/victory-shader/src/emit/lower.rs' = '723adef9ccffbe1af4bcccebc1facc36771dfb27'
 }
 foreach ($p in $expected.Keys) {
 	if ((git -C $root rev-parse "HEAD:$p").Trim() -ne $expected[$p]) { throw "source blob mismatch: $p" }
@@ -37,5 +37,5 @@ try {
 	if ((Get-Content (Join-Path $out 'test-list.txt') -Raw) -notmatch 'emit::valu_tests::packed_i16_native_timing: test') { throw 'missing test' }
 	'warp_status=not_run; physical timing export only' | Set-Content -Encoding ascii (Join-Path $out 'warp-status.txt')
 } finally { Pop-Location }
-@("source=$source","fixture_blob=$($expected['crates/victory-shader/src/emit/valu_tests.rs'])","lower_blob=$($expected['crates/victory-shader/src/emit/lower.rs'])","family=packed-i16-narrow-timing-v2","profile=release") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
+@("source=$source","fixture_blob=$($expected['crates/victory-shader/src/emit/valu_tests.rs'])","lower_blob=$($expected['crates/victory-shader/src/emit/lower.rs'])","family=packed-i16-final-timing-v3","profile=release") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
 (Get-FileHash (Join-Path $out 'victory-shader.exe') -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding ascii (Join-Path $out 'binary-sha256.txt')
