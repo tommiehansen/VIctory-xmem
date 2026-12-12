@@ -2524,6 +2524,14 @@ mod waiting_census {
     }
 
     #[cfg(test)]
+    pub(super) fn test_counts() -> [[u64; 8]; 2] {
+        TOTALS.with_borrow(|totals| totals.map(|t| [
+            t.calls, t.duplicates, t.over_64, t.made, t.removed,
+            t.handles, t.samples, t.locked_ns,
+        ]))
+    }
+
+    #[cfg(test)]
     mod tests {
         use super::*;
 
@@ -2584,6 +2592,98 @@ mod waiting_census {
                 assert_eq!(t.samples, 1);
                 assert_eq!(t.duplicates, 0);
             });
+        }
+    }
+}
+
+#[cfg(all(test, windows, feature = "diagnostics"))]
+mod dev68_waiting_descriptor_fixture {
+    use super::*;
+    use std::time::Instant;
+
+    struct Texture(This);
+
+    impl Texture {
+        fn new() -> Self {
+            // UAV textures do not use the eager title-filled path after 64 slots.
+            let r = crate::resource::test_texture_2d(16, 16, 28, 4);
+            assert!(crate::resource::host_waits(r));
+            assert!(!crate::resource::title_fills(r));
+            Self(r)
+        }
+    }
+
+    impl Drop for Texture {
+        fn drop(&mut self) {
+            crate::resource::release_test_resource(self.0);
+        }
+    }
+
+    #[test]
+    #[ignore = "exclusive real descriptor mirror and texture creation fixture"]
+    fn dev68_waiting_descriptor_activation() {
+        assert_eq!(std::env::var("VICTORY_WAITING_DESCRIPTOR_CENSUS").as_deref(), Ok("1"));
+        crate::host::host().expect("D3D12 host");
+        let heap = canon_heap(4096).expect("canonical heap");
+        heap.host().expect("host heap");
+        let null = std::ptr::null();
+        for slots in [16usize, 64, 256, 1024] {
+            for repeats in [1usize, 4] {
+                assert!(WAITING.lock().unwrap().is_empty());
+                let textures: Vec<_> = (0..4).map(|_| Texture::new()).collect();
+                let stale = Texture::new();
+                let handles: Vec<_> = (0..slots * textures.len())
+                    .map(|i| heap.handle(i as u32).unwrap()).collect();
+                let before = waiting_census::test_counts();
+                let started = Instant::now();
+                for _ in 0..repeats {
+                    for (i, &handle) in handles.iter().enumerate() {
+                        create_srv(null, textures[i % textures.len()].0, null, handle);
+                    }
+                }
+                let register_ns = started.elapsed().as_nanos();
+                {
+                    let waiting = WAITING.lock().unwrap();
+                    for (i, texture) in textures.iter().enumerate() {
+                        let expected: Vec<_> = handles.iter().skip(i).step_by(textures.len()).copied().collect();
+                        let entry = waiting.get(&(texture.0 as usize)).expect("actual wait_for activation");
+                        assert_eq!(entry.handles, expected);
+                        assert_eq!(entry.index.is_some(), slots > 64);
+                    }
+                }
+                // A slot rewritten before a texture is materialized must not be remade for its old texture.
+                let overwritten = handles[0];
+                create_srv(null, stale.0, null, overwritten);
+                for texture in &textures {
+                    crate::resource::host_copy(texture.0).expect("materialize");
+                    assert!(!crate::resource::host_waits(texture.0));
+                }
+                let started = Instant::now();
+                make_waiting();
+                let drain_ns = started.elapsed().as_nanos();
+                {
+                    let waiting = WAITING.lock().unwrap();
+                    for texture in &textures { assert!(!waiting.contains_key(&(texture.0 as usize))); }
+                    assert_eq!(waiting.get(&(stale.0 as usize)).unwrap().handles, [overwritten]);
+                }
+                assert_eq!(view(overwritten), Some(View::Shader(stale.0 as usize, None)));
+                for (i, &handle) in handles.iter().enumerate().skip(1) {
+                    assert_eq!(view(handle), Some(View::Shader(textures[i % textures.len()].0 as usize, None)));
+                }
+                let after = waiting_census::test_counts();
+                let announced: [u64; 8] = std::array::from_fn(|i| after[0][i].saturating_sub(before[0][i]));
+                let drained: [u64; 8] = std::array::from_fn(|i| after[1][i].saturating_sub(before[1][i]));
+                assert!(announced[0] >= handles.len() as u64);
+                assert!(drained[4] >= textures.len() as u64);
+                assert_eq!(drained[5], handles.len() as u64);
+                println!("DEV68_ACTIVATION slots={slots} repeats={repeats} resources=4 handles={} calls={} duplicates={} over_64={} drain_calls={} drain_handles={} register_ns={register_ns} drain_ns={drain_ns} sampled_lock_ns={} exact=1",
+                    handles.len(), announced[0], announced[1], announced[2], drained[0], drained[5], announced[7]);
+                // Finish the replacement, then clear the descriptors before the resources die.
+                crate::resource::host_copy(stale.0).expect("materialize replacement");
+                make_waiting();
+                for handle in handles { create_srv(null, null, null, handle); }
+                assert!(WAITING.lock().unwrap().is_empty());
+            }
         }
     }
 }
