@@ -21665,7 +21665,17 @@ mod tests {
             assert!(mode == "radv" || mode == "warp");
             let host = crate::emit::host::Host::new(mode == "warp").expect("requested backend");
             if mode == "radv" { assert!(host.translation_caps().is_some_and(|(_, amd)| amd)); }
-            println!("F64_PAIR_ADAPTER mode={mode} name={:?}", host.adapter_name());
+            use windows::Win32::Graphics::Direct3D12::*;
+            let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            let doubles = unsafe { host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS, (&raw mut caps).cast(), std::mem::size_of_val(&caps) as u32,
+            ) }.map(|_| caps.DoublePrecisionFloatShaderOps.as_bool());
+            let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            let wave_query = unsafe { host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut waves).cast(), std::mem::size_of_val(&waves) as u32,
+            ) };
+            println!("F64_PAIR_ADAPTER mode={mode} name={:?} doubles={doubles:?} wave_query={wave_query:?} min={} max={}",
+                host.adapter_name(), waves.WaveLaneCountMin, waves.WaveLaneCountMax);
             host
         });
         let constants = RootParam { sgprs: 4, ..root(RootType::Constants, 0, 0) };
@@ -21774,7 +21784,14 @@ mod tests {
             let mut validator = Validator::load(Validator::default_path().as_deref()).expect("DXIL validator");
             for shader in shaders { validator.validate(&mut shader.dxil.clone()).expect("DXIL validation"); }
         }
-        let pipes: Vec<_> = shaders.iter().map(|s| host.compute_pipeline(s).expect("f64 pipeline")).collect();
+        use windows::Win32::Graphics::Direct3D12::D3D12_SHADER_VISIBILITY_ALL;
+        let pipes: Vec<_> = shaders.iter().enumerate().map(|(arm, s)| {
+            println!("F64_PAIR_ABI console64={console64} host={host_wave} live={live} arm={arm} ud={} cbvs={:?} srvs={:?} uavs={:?}",
+                s.user_data_dwords(), s.root_cbvs, s.root_srvs, s.root_uavs);
+            let root = host.root_signature_for(&[(s, D3D12_SHADER_VISIBILITY_ALL)]).expect("f64 root signature");
+            let pso = host.compute_pipeline_with(&root, &s.dxil).expect("f64 compute PSO");
+            (root, pso)
+        }).collect();
         let lanes = if console64 { 64u32 } else { 32u32 };
         let initial: Vec<u32> = (0..lanes * 2).map(|i| 0xd15c_0000 ^ i).collect();
         // normal finite inputs with exact binary sums and nonzero low/high words.
