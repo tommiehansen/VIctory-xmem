@@ -575,8 +575,10 @@ fn f16_binade_rne_gpu_timestamp_benchmark() {
     let gain = (reference_median as f64 - candidate_median as f64)
         / reference_median as f64 * 100.0;
 
+    let reference_samples = reference_ns.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    let candidate_samples = candidate_ns.iter().map(u64::to_string).collect::<Vec<_>>().join(",");
     println!(
-        "F16_RNE_GPU_TIMING reference_ns={reference_median} candidate_ns={candidate_median} gain_pct={gain:.3} baseline_aa_pct={aa_delta:.3} rounds={ROUNDS} threads={THREADS} groups={GROUPS} pairs={PAIRS} reference_samples={reference_ns:?} candidate_samples={candidate_ns:?}"
+        "F16_RNE_GPU_TIMING reference_ns={reference_median} candidate_ns={candidate_median} gain_pct={gain:.3} baseline_aa_pct={aa_delta:.3} rounds={ROUNDS} threads={THREADS} groups={GROUPS} pairs={PAIRS} reference_samples={reference_samples} candidate_samples={candidate_samples}"
     );
     assert!(aa_delta <= 3.0, "baseline A/A variation too high: {aa_delta:.3}%");
     assert!(gain >= 10.0, "FP16 RNE candidate missed 10% GPU-time gate: {gain:.3}%");
