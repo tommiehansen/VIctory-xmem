@@ -2716,13 +2716,18 @@ mod dev68_waiting_descriptor_fixture {
         crate::host::host().expect("D3D12 host");
         let heap = canon_heap(4096).expect("canonical heap");
         heap.host().expect("host heap");
+        // WARP checks both arms for every shape; full paired timing runs on the physical GPU.
+        let quick = std::env::var("VICTORY_DEV68_WARP_QUICK").as_deref() == Ok("1");
+        let (seeds, blocks) = if quick { (1, 1) } else { (2, 6) };
         for slots in [16usize, 64, 256, 1024] {
             for repeats in [1usize, 4] {
-                for seed in 0..2 {
+                for seed in 0..seeds {
                     // alternate ABBA/BAAB; AA uses baseline on every leg.
-                    let _ = trial(heap, slots, repeats, seed, true);
-                    let _ = trial(heap, slots, repeats, seed, false);
-                    for block in 0..6 {
+                    if !quick {
+                        let _ = trial(heap, slots, repeats, seed, true);
+                        let _ = trial(heap, slots, repeats, seed, false);
+                    }
+                    for block in 0..blocks {
                         let aa = block >= 4;
                         let arms = if block % 2 == 0 { [false, true, true, false] }
                             else { [true, false, false, true] };
