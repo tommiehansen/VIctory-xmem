@@ -1,0 +1,13 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "source_repository": "tommiehansen/VIctory-xmem",
+  "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
+  "candidate": "775a9eb3bcb7faa2b4ca66ecd9ccfa4262fca267",
+  "profile": "release",
+  "inputs": {
+    "job/windows.ps1": "1798f9e8d747a8104e10f87a4f25e9cb50e5b59a"
+  },
+  "agent": "Dev #2",
+  "test_family": "f16-rne-timestamp-v1",
+  "scope": "Physical RX 9060 XT paired GPU timestamp timing for reference vs binade RNE after GPU warmup. Correctness test plus repeated dependent conversion chains, 12 ABBA/BAAB pairs, median GPU ns and baseline A/A stability; require >=10% speedup and <=3% A/A variation; capture RADV ACO shader output."
+}
