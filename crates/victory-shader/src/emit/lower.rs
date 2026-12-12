@@ -2290,7 +2290,17 @@ fn f16_nearest_on() -> bool {
 thread_local! {
     /// A test's choice for [`f16_nearest_on`], for its thread only.
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// Selects the binade RNE path in place of the host conversion, for one test thread.
+    pub(super) static TEST_F16_BINade: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
+
+#[cfg(test)]
+fn f16_binade_on() -> bool {
+    TEST_F16_BINade.with(|v| v.get()).unwrap_or(false)
+}
+
+const F16_RNE_STEP: u32 = 1024u32.wrapping_sub(1 << 23);
+const F16_RNE_K: u32 = (13 << 23) + (113 << 10);
 
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start,
@@ -6578,7 +6588,53 @@ impl<'a> Lower<'a> {
     /// one counts as 2^16, the bound IEEE rounds by, so 65520 and up become infinity.
     /// (`f` is an f32 result of two halves here; rounding it again to 16 bits gives the
     /// rounding of the exact result, 24 bits being more than twice 11 and two.)
+    /// Round an f32 to binary16 RNE with one flagless fadd and integer packing.
+    ///
+    /// The exact power-of-two offset puts the value in a binade whose f32 ULP is
+    /// the target half ULP. The add therefore performs the rounding, ties to even.
+    /// Keep it flagless: fast-math or reassociation would change midpoint results.
     fn f16_nearest(&mut self, f: V) -> V {
+        let c = self.cur;
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let i32t = self.s.t.i32;
+        let x = self.as_int(f);
+        let mask = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, mask);
+        let top = k(self, 0x477F_F000);
+        let a = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, top]);
+        let k23 = k(self, 23);
+        let n = self.s.m.bin(c, Bin::LShr, a, k23);
+        let low = k(self, 113);
+        let n = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 39, &[n, low]);
+        let cb = self.s.m.bin(c, Bin::Shl, n, k23);
+        let k13 = k(self, 13 << 23);
+        let cb = self.s.m.bin(c, Bin::Add, cb, k13);
+        let (af, cf) = (self.as_float(a), self.as_float(cb));
+        let sum = self.s.m.bin(c, Bin::Add, af, cf);
+        let sum = self.as_int(sum);
+        let step = k(self, F16_RNE_STEP);
+        let h = self.s.m.bin(c, Bin::Mul, n, step);
+        let h = self.s.m.bin(c, Bin::Add, h, sum);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let k13 = k(self, 13);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let quiet = k(self, 0x200);
+        let payload = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let nan_bias = k(self, F16_RNE_K.wrapping_sub(0x38000));
+        let nan = self.s.m.bin(c, Bin::Add, payload, nan_bias);
+        let h = self.s.m.select(c, is_nan, nan, h);
+        let k16 = k(self, 16);
+        let sign_bits = self.s.m.bin(c, Bin::LShr, x, k16);
+        let sign_mask = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, sign_bits, sign_mask);
+        let sign_bias = k(self, F16_RNE_K.wrapping_neg());
+        let sign = self.s.m.bin(c, Bin::Add, sign, sign_bias);
+        self.s.m.bin(c, Bin::Add, h, sign)
+    }
+
+    #[cfg(test)]
+    fn f16_nearest_reference(&mut self, f: V) -> V {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let lo = self.f16_toward_zero(f);
@@ -16080,11 +16136,16 @@ impl<'a> Lower<'a> {
             // (NVIDIA's does), one step of the last place lower where the two differ.
             // shortcut: the host's conversion ([`f16_nearest_on`]: the console's
             // costs a dozen instructions per result).
-            let h = if f16_nearest_on() {
+            #[cfg(test)]
+            let h = if f16_binade_on() {
                 l.f16_nearest(f)
+            } else if f16_nearest_on() {
+                l.f16_nearest_reference(f)
             } else {
                 l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
             };
+            #[cfg(not(test))]
+            let h = l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
