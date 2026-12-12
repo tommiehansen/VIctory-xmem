@@ -7528,6 +7528,20 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let mine = self.boolean(when, c)?;
+        #[cfg(test)]
+        if std::env::var_os("VICTORY_TEST_NATIVE_QUAD_VOTE").is_some() {
+            let t = self.s.m.bool(true);
+            let says = if any { mine } else { self.s.m.bin(c, Bin::Xor, mine, t) };
+            let helper = self.helper_lane();
+            let live = self.s.m.bin(c, Bin::Xor, helper, t);
+            let says = self.s.m.bin(c, Bin::And, says, live);
+            let kind = self.s.m.i8(0);
+            self.s.native_quad_vote = true;
+            self.s.flags |= flags::WAVE_OPS;
+            let some = self.s.op(c, "quadVote.i1", Attr::NoUnwind, self.s.t.i1, 222, &[says, kind]);
+            eprintln!("QUAD_VOTE_NATIVE any={any}");
+            return Ok(if any { some } else { self.s.m.bin(c, Bin::Xor, some, t) });
+        }
         let i32t = self.s.t.i32;
         let mut says = self.s.m.cast(c, Cast::ZExt, mine, i32t);
         if !any {

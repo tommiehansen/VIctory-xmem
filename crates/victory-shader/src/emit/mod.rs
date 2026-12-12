@@ -2627,6 +2627,9 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{label}: draw: {e}"));
             drawn.push((label, texels));
         }
+        if std::env::var_os("VICTORY_TEST_QUAD_DIAGNOSTIC").is_some() {
+            assert!(drawn.iter().any(|(label, _)| *label == "hardware"), "physical pixel draw required");
+        }
         drawn
     }
 
