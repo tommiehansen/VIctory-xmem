@@ -2301,6 +2301,8 @@ fn f16_nearest_on() -> bool {
 thread_local! {
     /// A test's choice for [`f16_nearest_on`], for its thread only.
     pub(super) static TEST_F16_NEAREST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_SHORT_BUFFER_PROBE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_SHORT_BUFFER_EVENTS: std::cell::RefCell<Vec<(bool, u8, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -19626,11 +19628,15 @@ impl<'a> Lower<'a> {
             // Production remains unchanged until actual shader activation and timing qualify it.
             #[cfg(test)]
             let nonstraddling = if bits == 16 {
-                let mode = crate::envs::var_os("VICTORY_SHORT_BUFFER_PROBE");
-                if mode.is_some() {
+                let mode = TEST_SHORT_BUFFER_PROBE.get().or_else(|| {
+                    crate::envs::var_os("VICTORY_SHORT_BUFFER_PROBE").map(|v| v == "candidate")
+                });
+                if let Some(enabled) = mode {
                     let residues = self.s.m.byte_residues(byte);
-                    eprintln!("SHORT_BUFFER_PROBE store={store} residues={residues:04b}");
-                    mode.is_some_and(|v| v == "candidate") && residues & 8 == 0
+                    let active = enabled && residues & 8 == 0;
+                    TEST_SHORT_BUFFER_EVENTS.with_borrow_mut(|events| events.push((store, residues, active)));
+                    eprintln!("SHORT_BUFFER_PROBE store={store} residues={residues:04b} active={active}");
+                    active
                 } else { false }
             } else { false };
             #[cfg(not(test))]
@@ -21275,6 +21281,68 @@ mod tests {
     use crate::{io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
+
+    #[test]
+    fn short_buffer_guest_activation_cpu() {
+        use super::{TEST_SHORT_BUFFER_PROBE, TEST_SHORT_BUFFER_EVENTS};
+
+        // Same raw UAV table as the ordinary compute fixtures. Test a real MUBUF
+        // ushort load and short store, with the original dynamic-address fallback.
+        for wave64 in [false, true] {
+            for (shift, offset) in [(2u32,0u32),(2,1),(2,2),(2,3),(0,0)] {
+                let words = [
+                    0xBE85_0380, // s_mov_b32 s5, 0
+                    0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
+                    0x3404_0082, // v_lshlrev_b32 v2, 2, v0: result address
+                    0x3406_0080 | shift, // v_lshlrev_b32 v3, shift, v0
+                    0xE000_1000 | (0x0a << 18) | offset, 0x8002_0103, // buffer_load_ushort v1, v3
+                    0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
+                    0xE000_1000 | (0x1a << 18) | offset, 0x8002_0103, // buffer_store_short v1, v3
+                    0xE070_1400, 0x8002_0102, // buffer_store_dword v1, v2 offset:1024
+                    S_ENDPGM,
+                ];
+                let native = NativeProgram {
+                    stage: HwStage::Cs, wave64, vgprs: 8,
+                    layout: vec![RootParam {
+                        root: RootType::Table, table_offset_dwords: 0, sgprs: 1,
+                        base_register: 0, user_data: 4, slot: 1,
+                    }],
+                    used: vec![UsedResource {
+                        kind: ResourceType::Uav, root: RootType::Table,
+                        table_offset_dwords: 0, lower_bound: 0, stride: 0,
+                        dwords: 4, user_data: 4, slot: 1,
+                    }],
+                    io: StageIo::Cs(ComputeIo {
+                        rsrc2: 5 << 1, threads: [if wave64 {64} else {32},1,1],
+                    }),
+                    code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+                };
+                let p = ir::build(&native.code, wave64, native.vgprs).unwrap();
+                let st = structure::structure(&p).unwrap();
+                let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+                let io = io::raise(&p, &native).unwrap();
+                let arms = [false,true].map(|enabled| {
+                    TEST_SHORT_BUFFER_EVENTS.with_borrow_mut(|events| events.clear());
+                    let was = TEST_SHORT_BUFFER_PROBE.replace(Some(enabled));
+                    let result = lower(&Parts {
+                        native: &native, p: &p, st: &st, res: &res, io: &io,
+                        inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+                    });
+                    TEST_SHORT_BUFFER_PROBE.set(was);
+                    let events = TEST_SHORT_BUFFER_EVENTS.with_borrow_mut(std::mem::take);
+                    (result.unwrap().dxil, events)
+                });
+                let want = if shift == 2 { 1u8 << offset } else { 15 };
+                let expected = want & 8 == 0;
+                for (idx, (_, events)) in arms.iter().enumerate() {
+                    assert_eq!(events.as_slice(), &[(false,want,idx==1 && expected),(true,want,idx==1 && expected)]);
+                }
+                assert_eq!(arms[0].0 != arms[1].0, expected);
+                println!("SHORT_BUFFER_ACTIVATION wave64={wave64} shift={shift} offset={offset} mask={want:04b} active={expected}");
+            }
+        }
+        println!("SHORT_BUFFER_ACTIVATION_COMPLETE cases=10");
+    }
 
     #[test]
     fn guest_load_clusters_share_a_handle_only_for_proven_ranges() {
