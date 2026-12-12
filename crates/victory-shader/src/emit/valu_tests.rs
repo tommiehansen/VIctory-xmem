@@ -3422,3 +3422,88 @@ fn packed_i16_native_baseline_census() {
     }
     println!("PACKED_I16_CENSUS_COMPLETE cases=28");
 }
+
+#[test]
+fn packed_i16_native_candidate_census() {
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("physical GPU");
+    println!("PACKED_I16_DEVICE {:?}", host.adapter_name());
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+    unsafe { host.device.CheckFeatureSupport(
+        D3D12_FEATURE_D3D12_OPTIONS4, (&raw mut caps).cast(), std::mem::size_of_val(&caps) as u32,
+    ) }.expect("native i16 capabilities");
+    assert!(caps.Native16BitShaderOpsSupported.as_bool(), "native i16 unsupported");
+    let xor = |dst: u32, a: u32, b: u32| 0x1d << 25 | dst << 17 | b << 9 | (256 + a);
+    let inputs = [0x8001_ffffu32, 0xfff0_0013, 0x7fff_8000, 0];
+    let apply = |op: u32, a: u16, b: u16, c: u16| -> u16 {
+        match op {
+            0 | 9 => a.wrapping_mul(b).wrapping_add(c),
+            1 => a.wrapping_mul(b),
+            2 | 10 => a.wrapping_add(b),
+            3 | 11 => a.wrapping_sub(b),
+            4 => b.wrapping_shl(u32::from(a & 15)),
+            5 => b >> (a & 15),
+            6 => ((b as i16) >> (a & 15)) as u16,
+            7 => (a as i16).max(b as i16) as u16,
+            8 => (a as i16).min(b as i16) as u16,
+            12 => a.max(b),
+            13 => a.min(b),
+            _ => unreachable!(),
+        }
+    };
+    for op in 0..14u32 {
+        for depth in [1u32, 8] {
+            let mut body = vec![
+                0x340E_0082, // v7 = lane * 4
+                0x340C_0090, // v6 = lane << 16
+                xor(6,0,6), xor(1,1,6), xor(2,2,6), xor(3,3,6),
+            ];
+            for i in 0..depth {
+                let a = if i == 0 {257} else {260};
+                // identity halves: low selects low; high selects high.
+                body.extend([0xcc00_4004 | op << 16, 0x1800_0000 | a | (258 << 9) | (259 << 18)]);
+            }
+            for arm in [false, true] {
+            println!("PACKED_I16_BEGIN op={op} depth={depth} arm={arm}");
+            let previous = lower::TEST_PACKED_I16.replace(arm);
+            let shader = build_packed_census_cs(&body);
+            lower::TEST_PACKED_I16.set(previous);
+
+            assert!(shader.root_cbvs.is_empty() && shader.root_uavs.is_empty());
+            let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+            for u in &shader.user_data {
+                ud[u.index as usize] = match (u.root,u.slot) {
+                    (RootType::Constants,0) => inputs[u.dword as usize],
+                    (RootType::Table,1) => 0,
+                    other => panic!("unexpected packed binding {other:?}"),
+                };
+            }
+            let mut roots = vec![(0,Root::Constants(ud))];
+            for (i,&slot) in shader.root_srvs.iter().enumerate() {
+                assert_eq!(slot, super::shader::SLOT_STRIDES);
+                roots.push((i as u32+1,Root::View{srv:true,data:vec![0;16]}));
+            }
+            let (root,pso) = host.compute_pipeline(&shader).expect("packed pipeline");
+            let got = host.dispatch(&root,&pso,&Dispatch {
+                roots, views:&[View::RawUav(32)], samplers:&[], groups:[1,1,1],
+            }).expect("packed dispatch");
+            let want: Vec<u32> = (0..32u32).map(|lane| {
+                let mix = lane | lane << 16;
+                let b = inputs[1] ^ mix;
+                let c = inputs[2] ^ mix;
+                let mut a = inputs[0] ^ mix;
+                for _ in 0..depth {
+                    let lo = apply(op,a as u16,b as u16,c as u16);
+                    let hi = apply(op,(a >> 16) as u16,(b >> 16) as u16,(c >> 16) as u16);
+                    a = u32::from(lo) | u32::from(hi) << 16;
+                }
+                a
+            }).collect();
+            assert_eq!(got[0],want,"op={op} depth={depth}");
+            println!("PACKED_I16_PASS op={op} depth={depth} arm={arm} lanes=32");
+            }
+        }
+    }
+    println!("PACKED_I16_CENSUS_COMPLETE cases=56");
+}

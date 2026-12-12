@@ -437,6 +437,7 @@ pub(crate) mod flags {
     pub(crate) const ROVS: u64 = 1 << 18;
     pub(crate) const WAVE_OPS: u64 = 1 << 19;
     pub(crate) const BARYCENTRICS: u64 = 1 << 22;
+    pub(crate) const NATIVE_LOW_PRECISION: u64 = 1 << 23;
     pub(crate) const INT64: u64 = 1 << 20;
     /// DXR 1.1 inline ray tracing (`RayQuery`), `ShaderFlags` bit 25 (`SFI0` `0x10_0000`).
     pub(crate) const RAYTRACING_TIER_1_1: u64 = 1 << 25;
@@ -1598,6 +1599,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::NATIVE_LOW_PRECISION != 0 {
+            features |= 0x4_0000;
         }
         if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
             features |= 0x10_0000;
