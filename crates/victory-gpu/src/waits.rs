@@ -1449,6 +1449,16 @@ mod pair_census {
             }
         }
 
+        #[cfg(test)]
+        fn filtered_extras(&self, asked: Asked, ran: u32, dirty: u32) -> Option<(u32, u32)> {
+            self.extras(asked)?;
+            let after = asked.after_stages();
+            Some((
+                (edges(asked.war() & ran, after) & !self.war).count_ones(),
+                (edges(asked.writes() & dirty, after) & !self.memory).count_ones(),
+            ))
+        }
+
         fn extras(&self, asked: Asked) -> Option<(u32, u32, u32)> {
             if self.excluded || self.scopes == 0 {
                 return None;
@@ -1510,7 +1520,13 @@ mod pair_census {
             assert_eq!(p.extras(Asked(wa | wb)), Some((1, 1, 1)));
             p.add(BUFFER, b, wb);
             assert_eq!(p.extras(Asked(wa | wb)), Some((1, 1, 1)));
+            let both = Asked(wa | wb);
+            assert_eq!(p.filtered_extras(both, 0, 0), Some((0, 0)));
+            assert_eq!(p.filtered_extras(both, SHADERS, 0), Some((1, 0)));
+            assert_eq!(p.filtered_extras(both, 0, SHADERS), Some((0, 1)));
+            assert_eq!(p.filtered_extras(both, SHADERS, SHADERS), Some((1, 1)));
             p.add(GLOBAL, b, waited(GLOBAL, b));
+            assert_eq!(p.filtered_extras(both, SHADERS, SHADERS), None);
             assert_eq!(p.extras(Asked(wa | wb)), None);
         }
 
