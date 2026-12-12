@@ -2522,4 +2522,68 @@ mod waiting_census {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn sampled(drain: bool) -> Sample {
+            Sample {
+                drain,
+                started: Some(Instant::now()),
+                waited: 0,
+                locked_ns: 0,
+                slots: 0,
+                duplicate: false,
+                resources: 0,
+                made: 0,
+                removed: 0,
+            }
+        }
+
+        #[test]
+        fn repeated_many_slot_announcements_are_counted() {
+            TOTALS.with_borrow_mut(|totals| *totals = [Totals::default(); 2]);
+            let mut slots = super::super::WaitingSlots::default();
+            for handle in 0..66 {
+                slots.insert(handle);
+            }
+            slots.insert(4);
+            assert_eq!(slots.handles.len(), 66);
+            assert_eq!(slots.index.as_ref().map(|index| index.len()), Some(66));
+
+            let mut sample = sampled(false);
+            let acquired = Instant::now();
+            sample.announced(slots.handles.len(), true, 1, Some(acquired), acquired);
+            sample.finish(0);
+            TOTALS.with_borrow(|totals| {
+                let t = totals[0];
+                assert_eq!(t.calls, 1);
+                assert_eq!(t.duplicates, 1);
+                assert_eq!(t.over_64, 1);
+                assert_eq!(t.slots_max, 66);
+                assert_eq!(t.resources_max, 1);
+                assert_eq!(t.samples, 1);
+            });
+        }
+
+        #[test]
+        fn drain_counts_resources_and_handles_without_pooling_them() {
+            TOTALS.with_borrow_mut(|totals| *totals = [Totals::default(); 2]);
+            let mut sample = sampled(true);
+            let acquired = Instant::now();
+            sample.drained(3, 2, 5, Some(acquired), acquired);
+            sample.finish(130);
+            TOTALS.with_borrow(|totals| {
+                let t = totals[1];
+                assert_eq!(t.calls, 1);
+                assert_eq!(t.made, 3);
+                assert_eq!(t.removed, 2);
+                assert_eq!(t.resources_max, 5);
+                assert_eq!(t.handles, 130);
+                assert_eq!(t.samples, 1);
+                assert_eq!(t.duplicates, 0);
+            });
+        }
+    }
 }
