@@ -24,6 +24,27 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+// Only a successful base PSO is stable for the current recording operation.
+// Never cache a pending/refused result or a quad/coverage variant.
+#[derive(Default)]
+struct DrawReadiness<const REUSE: bool> {
+    ready: Option<(usize, &'static HostPipeline)>,
+}
+
+impl<const REUSE: bool> DrawReadiness<REUSE> {
+    #[inline]
+    fn get(&mut self, this: This) -> Option<&'static HostPipeline> {
+        if REUSE && let Some((key, p)) = self.ready && key == this as usize {
+            return Some(p);
+        }
+        let p = crate::pipeline::host_pipeline(this);
+        if REUSE {
+            self.ready = p.map(|p| (this as usize, p));
+        }
+        p
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 mod tiled;
 
@@ -1875,11 +1896,11 @@ impl State {
     /// True when the active quad sample mask disables every sample of all four
     /// pixels in the 2x2 quad and the first stage writes no UAVs/buffers, so
     /// the draw produces neither pixels nor side effects.
-    fn masked_out(&mut self) -> bool {
+    fn masked_out<const REUSE: bool>(&mut self, readiness: &mut DrawReadiness<REUSE>) -> bool {
         if self.quad_mask.is_none() {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = readiness.get(self.pipeline as This) else {
             return false;
         };
         if !matches!(self.quad_class(p), Quad::Pixels(0)) {
@@ -2467,17 +2488,17 @@ impl State {
 
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
-        self.prepare_for(list, indexed, false)
+    fn prepare<const REUSE: bool>(&mut self, list: &HostList, indexed: bool, readiness: &mut DrawReadiness<REUSE>) -> bool {
+        self.prepare_for(list, indexed, false, readiness)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches. A
     /// depth plane the draw uses before the pass that gives it its twin's
     /// contents is given them first, and the draw prepared again.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
-        let done = self.prepare_for_once(list, indexed, mesh);
+    fn prepare_for<const REUSE: bool>(&mut self, list: &HostList, indexed: bool, mesh: bool, readiness: &mut DrawReadiness<REUSE>) -> bool {
+        let done = self.prepare_for_once(list, indexed, mesh, readiness);
         if done && self.planes_due(list) {
-            return self.prepare_for_once(list, indexed, mesh);
+            return self.prepare_for_once(list, indexed, mesh, readiness);
         }
         done
     }
@@ -2574,7 +2595,7 @@ impl State {
         });
     }
 
-    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for_once<const REUSE: bool>(&mut self, list: &HostList, indexed: bool, mesh: bool, readiness: &mut DrawReadiness<REUSE>) -> bool {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
@@ -2584,7 +2605,7 @@ impl State {
         {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = readiness.get(self.pipeline as This) else {
             self.probe(if indexed { "indexed" } else { "draw" });
             return false;
         };
@@ -6559,14 +6580,15 @@ impl State {
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
         #[cfg(feature = "diagnostics")]
         let _readiness_census = crate::pipeline::readiness_scope(2);
+        let mut readiness = DrawReadiness::<true>::default();
         self.window = None;
-        if self.masked_out() {
+        if self.masked_out(&mut readiness) {
             crate::query::drawn(list, true);
             return;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
+        let ran = self.prepare_for(list, false, true, &mut readiness)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -6574,7 +6596,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             self.follow(list, false, "before");
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    if let Some(p) = readiness.get(self.pipeline as This) {
                         list.ran_indirect(
                             p.pso.as_raw() as usize,
                             &p.name,
@@ -6594,13 +6616,13 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     crate::host::rtstamps::draw(list.list.key());
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    if let Some(p) = readiness.get(self.pipeline as This) {
                         self.tiled(list, p, false, false, None);
                     }
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
-                    self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(list, readiness.get(self.pipeline as This));
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
@@ -6791,23 +6813,40 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        self.draw_with_readiness::<true>(list, vertices, instances, first, first_instance);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dev66_draw_baseline(&mut self, list: &HostList, vertices: u32, instances: u32, first: u32, first_instance: u32) {
+        self.draw_with_readiness::<false>(list, vertices, instances, first, first_instance);
+    }
+
+    fn draw_with_readiness<const REUSE: bool>(
+        &mut self,
+        list: &HostList,
+        vertices: u32,
+        instances: u32,
+        first: u32,
+        first_instance: u32,
+    ) {
+        let mut readiness = DrawReadiness::<REUSE>::default();
         #[cfg(feature = "diagnostics")]
         let _readiness_census = crate::pipeline::readiness_scope(0);
         self.window = None;
-        if self.masked_out() {
+        if self.masked_out(&mut readiness) {
             crate::query::drawn(list, true);
             return;
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let ready = self.prepare(list, false);
+        let ready = self.prepare(list, false, &mut readiness);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
+        let rects = self.topology == RECTANGLES && !self.completes_rects(&mut readiness);
         if rects {
             self.vertex_set = None;
         }
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        let ran = ready && (!rects || self.rectangles(list, vertices, first, &mut readiness));
         if ran {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -6825,7 +6864,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::host::rtstamps::draw(list.list.key());
             #[cfg(feature = "diagnostics")]
-            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+            if let Some(p) = readiness.get(self.pipeline as This) {
                 self.tiled(list, p, false, false, None);
             }
             unsafe {
@@ -6834,7 +6873,7 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             drop(_sample);
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, readiness.get(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         crate::query::drawn(list, ran);
@@ -6847,14 +6886,14 @@ impl State {
 
     /// Whether the bound pipeline completes rectangles itself, in the
     /// geometry stage rectangle pipelines get (`HostPipeline::rects`).
-    fn completes_rects(&self) -> bool {
-        crate::pipeline::host_pipeline(self.pipeline as This).is_some_and(|p| p.rects)
+    fn completes_rects<const REUSE: bool>(&self, readiness: &mut DrawReadiness<REUSE>) -> bool {
+        readiness.get(self.pipeline as This).is_some_and(|p| p.rects)
     }
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+    fn rectangles<const REUSE: bool>(&self, list: &HostList, count: u32, first: u32, readiness: &mut DrawReadiness<REUSE>) -> bool {
+        let Some(p) = readiness.get(self.pipeline as This) else {
             return false;
         };
         let rects = u64::from(count / 3);
@@ -6915,8 +6954,9 @@ impl State {
     ) {
         #[cfg(feature = "diagnostics")]
         let _readiness_census = crate::pipeline::readiness_scope(1);
+        let mut readiness = DrawReadiness::<true>::default();
         self.window = None;
-        if self.masked_out() {
+        if self.masked_out(&mut readiness) {
             crate::query::drawn(list, true);
             return;
         }
@@ -6924,11 +6964,11 @@ impl State {
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
         // alone (nothing expands them on the CPU).
-        let lost = self.topology == RECTANGLES && !self.completes_rects();
+        let lost = self.topology == RECTANGLES && !self.completes_rects(&mut readiness);
         if lost {
             once!("indexed rectangles not drawn");
         }
-        let ran = !lost && self.prepare(list, true);
+        let ran = !lost && self.prepare(list, true, &mut readiness);
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -6940,7 +6980,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::host::rtstamps::draw(list.list.key());
             #[cfg(feature = "diagnostics")]
-            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+            if let Some(p) = readiness.get(self.pipeline as This) {
                 self.tiled(list, p, false, true, None);
             }
             unsafe {
@@ -6950,7 +6990,7 @@ impl State {
             list.mark_indexed();
             #[cfg(feature = "diagnostics")]
             drop(_sample);
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, readiness.get(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         crate::query::drawn(list, ran);
@@ -7284,7 +7324,8 @@ impl State {
         const INDEXED: u32 = 1;
         const DISPATCH: u32 = 2;
         const MESH: u32 = 10;
-        if kind != DISPATCH && self.masked_out() {
+        let mut readiness = DrawReadiness::<false>::default();
+        if kind != DISPATCH && self.masked_out(&mut readiness) {
             return true;
         }
         #[cfg(feature = "diagnostics")]
@@ -7564,8 +7605,8 @@ impl State {
             // What is held back runs before this binding.
             list.list.settle();
             let ran = match kind {
-                DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-                MESH => self.prepare_for(list, false, true),
+                DRAW | INDEXED => self.prepare(list, kind == INDEXED, &mut readiness),
+                MESH => self.prepare_for(list, false, true, &mut readiness),
                 DISPATCH => {
                     self.bind(list, p, true)
                         && (!self.planes_due(list) || self.bind(list, p, true))
