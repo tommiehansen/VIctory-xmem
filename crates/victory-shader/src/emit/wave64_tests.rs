@@ -2192,3 +2192,91 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+
+// observable empty-mask readlane versus the explicitly wave-wide reference
+#[test]
+#[ignore = "native same-wave empty-mask readlane oracle"]
+fn running_lane_empty_mask_oracle() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let warp = std::env::var("VICTORY_RUNNING_LANE_BACKEND").as_deref() == Ok("warp");
+    let host = Host::new(warp).expect("native backend");
+    if !warp {
+        assert!(host.translation_caps().is_some_and(|(_, amd)| amd));
+    }
+    println!("RUNNING_LANE_ADAPTER warp={warp} name={:?}", host.adapter_name());
+
+    // Wave32, full Wave64, and low-dword-only FF1 in a high-only Wave64 region.
+    for (wave64, ff64, high_only) in [(false, false, false), (true, true, false), (true, false, true)] {
+        let lanes = if wave64 { 64u32 } else { 32u32 };
+        let mut body = vec![
+            0x8000_0000 | (if ff64 { 0x0F } else { 0x0E }) << 23 | 16 << 16 | EXEC << 8 | (if ff64 { 2 } else { 1 }),
+            sop1(if ff64 { 0x14 } else { 0x13 }, 14, 16),
+        ];
+        body.extend(vop3(0x360, 15, v(6), 14)); // s15 = readlane(v6, s14)
+        body.push(vop1(0x01, 7, 15)); // observed in every active lane
+        let mut words = vec![
+            vop2(0x25, 6, k(1), 0), // v6 = lane + 1
+            vop1(0x01, 7, k(0)),
+            vopc(if high_only { 0xC3 } else { 0xC4 }, 0, 0),
+            sop1(if wave64 { 0x24 } else { 0x3C }, 12, VCC),
+            sopp(0x08, body.len() as i16),
+        ];
+        words.extend(body);
+        words.push(sop1(if wave64 { 0x04 } else { 0x03 }, EXEC, 12));
+        words.extend(stores([7, 6, 0, 0]));
+        let native = native_of(&words, wave64, lanes);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("IR");
+        assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
+        assert_eq!(instructions(&p, "v_readlane_b32").len(), 1);
+        let st = structure::structure(&p).expect("structure");
+        let wide: HashSet<_> = lower::lane_op_splits(&p, &st).expect("reference branches").into_iter().collect();
+        assert_eq!(wide.len(), 1);
+        let reference = lowered_on(&native, &p, &wide, lanes).expect("wide reference");
+        let narrow = lowered_on(&native, &p, &HashSet::new(), lanes);
+        let reference_pipe = host.compute_pipeline(&reference).expect("reference PSO");
+        let narrow_pipe = narrow.as_ref().ok().and_then(|shader| host.compute_pipeline(shader).ok());
+        if let Err(e) = &narrow {
+            println!("RUNNING_LANE_NARROW_REFUSED wave64={wave64} ff64={ff64} high_only={high_only} error={e}");
+        }
+
+        let threshold = if high_only { 32 } else { 13 };
+        let exec = if high_only { u64::MAX << 32 } else { (1u64 << threshold) - 1 };
+        let inputs = [
+            [threshold, 0, 0, 0], // mask empty, result observed
+            [threshold, u32::MAX, u32::MAX, u32::MAX],
+            [threshold, 1 << 5, 1 << 5, 0],
+            [threshold, 1 << 31, 1 << 31, 1 << 3],
+        ];
+        for (case, input) in inputs.into_iter().enumerate() {
+            let mask = if ff64 { u64::from(input[2]) | (u64::from(input[3]) << 32) } else { u64::from(input[1]) };
+            let effective = mask & exec;
+            let source = if effective == 0 { lanes - 1 } else { effective.trailing_zeros() };
+            let expected: Vec<u32> = (0..lanes).flat_map(|lane| [
+                if exec & (1u64 << lane) != 0 { source + 1 } else { 0 },
+                lane + 1, lane, lane,
+            ]).collect();
+            let dispatch = |shader: &HostShader, pipe: &(_, _)| {
+                let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                for u in &shader.user_data {
+                    if let (RootType::Constants, 0, d @ 0..=3) = (u.root, u.slot, u.dword) {
+                        ud[u.index as usize] = input[d as usize];
+                    }
+                }
+                let mut out = host.dispatch(&pipe.0, &pipe.1, &Dispatch {
+                    roots: vec![(0, Root::Constants(ud))], views: &[View::RawUav(lanes * 4)],
+                    samplers: &[], groups: [1, 1, 1],
+                }).expect("readlane dispatch");
+                out.swap_remove(0)
+            };
+            let got = dispatch(&reference, &reference_pipe);
+            same_as_console(&got, &expected);
+            let narrow_exact = match (&narrow, &narrow_pipe) {
+                (Ok(shader), Some(pipe)) => Some(dispatch(shader, pipe) == expected),
+                _ => None,
+            };
+            println!("RUNNING_LANE_MASK_CASE wave64={wave64} ff64={ff64} high_only={high_only} case={case} effective={effective:016x} reference_exact=1 narrow_exact={narrow_exact:?}");
+        }
+    }
+    println!("RUNNING_LANE_MASK_COMPLETE cases=12");
+}
