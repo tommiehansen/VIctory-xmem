@@ -817,6 +817,13 @@ impl Host {
         d: &Draw,
         sample_count: u32,
     ) -> Result<Vec<[f32; 4]>, String> {
+        self.draw_profile(root, pso, d, sample_count, 0).map(|x| x.0)
+    }
+
+    pub(crate) fn draw_profile(
+        &self, root: &ID3D12RootSignature, pso: &ID3D12PipelineState,
+        d: &Draw, sample_count: u32, repeats: u32,
+    ) -> Result<(Vec<[f32; 4]>, Option<(u64, u64, u64, u128)>), String> {
         let dev = &self.device;
         let (w, h) = d.size;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
@@ -1066,12 +1073,35 @@ impl Host {
                     }]),
                 );
             }
-            if d.mesh_groups > 0 {
-                let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
-                list6.DispatchMesh(d.mesh_groups, 1, 1);
+            let draw_once = || -> Result<(), String> {
+                if d.mesh_groups > 0 {
+                    let list6: ID3D12GraphicsCommandList6 = list.cast().map_err(err)?;
+                    list6.DispatchMesh(d.mesh_groups, 1, 1);
+                } else {
+                    list.DrawInstanced(3, 1, 0, 0);
+                }
+                Ok(())
+            };
+            let timing = if repeats != 0 {
+                let mut query: Option<ID3D12QueryHeap> = None;
+                dev.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                    Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
+                }, &mut query).map_err(err)?;
+                let query = query.ok_or("no timestamp heap")?;
+                let read = make(D3D12_HEAP_TYPE_READBACK, &buf_desc(16),
+                    D3D12_RESOURCE_STATE_COPY_DEST, None)?;
+                let frequency = queue.GetTimestampFrequency().map_err(err)?;
+                list.ClearRenderTargetView(rtv, &[0.0; 4], None);
+                draw_once()?;
+                list.EndQuery(&query, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                for _ in 0..repeats { draw_once()?; }
+                list.EndQuery(&query, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(&query, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &read, 0);
+                Some((query, read, frequency))
             } else {
-                list.DrawInstanced(3, 1, 0, 0);
-            }
+                draw_once()?;
+                None
+            };
             let copy_source = if let Some(resolved) = &resolved {
                 list.ResourceBarrier(&[transition(
                     &target,
@@ -1125,6 +1155,7 @@ impl Host {
             };
             list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
             list.Close().map_err(err)?;
+            let started = std::time::Instant::now();
             queue.ExecuteCommandLists(&[Some(list.cast().map_err(err)?)]);
             let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(err)?;
             queue.Signal(&fence, 1).map_err(err)?;
@@ -1140,6 +1171,19 @@ impl Host {
             if let Err(e) = dev.GetDeviceRemovedReason() {
                 return Err(format!("device removed: {}", err(e)));
             }
+            let wall = started.elapsed().as_nanos();
+            let measured = if let Some((_query, read, frequency)) = timing {
+                let mut p = std::ptr::null_mut();
+                read.Map(0, None, Some(&mut p)).map_err(err)?;
+                let ticks = std::slice::from_raw_parts(p.cast::<u64>(), 2);
+                let (begin, end) = (ticks[0], ticks[1]);
+                read.Unmap(0, None);
+                if frequency == 0 || end <= begin
+                    || u128::from(end-begin)*1_000_000_000 > wall*u128::from(frequency) {
+                    return Err(format!("invalid timestamp interval {begin} {end} {frequency} wall={wall}"));
+                }
+                Some((begin,end,frequency,wall))
+            } else { None };
             let mut p = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut p)).map_err(err)?;
             let mut out = Vec::with_capacity((w * h) as usize);
@@ -1152,7 +1196,7 @@ impl Host {
             }
             readback.Unmap(0, None);
             drop(keep);
-            Ok(out)
+            Ok((out, measured))
         }
     }
 }

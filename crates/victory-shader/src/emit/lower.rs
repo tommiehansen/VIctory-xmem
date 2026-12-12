@@ -36,6 +36,11 @@ mod halves;
 
 type Why = &'static str;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_QUAD_VOTE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
     let alignment = 1u32 << bits.min(16);
     let at = residue.wrapping_add_signed(offset) & (alignment - 1);
@@ -7529,7 +7534,7 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let mine = self.boolean(when, c)?;
         #[cfg(test)]
-        if std::env::var_os("VICTORY_TEST_NATIVE_QUAD_VOTE").is_some() {
+        if TEST_QUAD_VOTE.with(|v| v.get()).unwrap_or_else(|| std::env::var_os("VICTORY_TEST_NATIVE_QUAD_VOTE").is_some()) {
             let t = self.s.m.bool(true);
             let says = if any { mine } else { self.s.m.bin(c, Bin::Xor, mine, t) };
             let helper = self.helper_lane();

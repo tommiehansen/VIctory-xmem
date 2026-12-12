@@ -2562,11 +2562,7 @@ mod tests {
     /// What pixel program `words` (position x and y in v2 and v3) draws on a
     /// target of `size` x `size` that one triangle covers, per host device.
     #[cfg(windows)]
-    fn pixels_drawn(words: &[u32], size: u32) -> Vec<(&'static str, Vec<[f32; 4]>)> {
-        use super::host::{Draw, Host, Root};
-        use windows::Win32::Graphics::Direct3D12::{
-            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
-        };
+    fn quad_probe_pixel(words: &[u32]) -> HostShader {
         let mut native = emit_native(words, 1 << 1 | 1 << 8 | 1 << 9);
         native.vgprs = 16;
         let system = |name: &str, kind, interp, cols, usage| SigElement {
@@ -2594,6 +2590,16 @@ mod tests {
             let mut v = super::validator::Validator::load(Some(&path)).unwrap();
             v.validate(&mut ps.dxil.clone()).unwrap();
         }
+        ps
+    }
+
+    #[cfg(windows)]
+    fn pixels_drawn(words: &[u32], size: u32) -> Vec<(&'static str, Vec<[f32; 4]>)> {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let ps = quad_probe_pixel(words);
         let ms = triangle_mesh(TRIANGLE).unwrap();
         let _one = super::valu_tests::ONE_AT_A_TIME
             .lock()
@@ -3002,6 +3008,94 @@ mod tests {
                 wrong[0]
             );
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn quad_vote_paired_timing() {
+        use super::host::{Draw, Host, Root};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let words = [
+            0xBE92_037E, // s_mov_b32 s18, exec_lo (the live mask)
+            0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+            0xBE96_037E, // s_mov_b32 s22, exec_lo
+            0x7E10_0F02, // v_cvt_u32_f32 v8, v2
+            0x7E12_0F03, // v_cvt_u32_f32 v9, v3
+            0x3614_1081, // v_and_b32 v10, 1, v8
+            0x3616_1281, // v_and_b32 v11, 1, v9
+            0xD746_000A,
+            0x0429_030B, // v_lshl_add_u32 v10, v11, 1, v10 (the place in the quad)
+            0xD548_000B,
+            0x020D_0308, // v_bfe_u32 v11, v8, 1, 3 (how many the quad loses)
+            0x7DA2_170A, // v_cmpx_lt_u32 exec_lo, v10, v11
+            0x8A12_7E12, // s_andn2_b32 s18, s18, exec_lo
+            0xBF84_0014, // s_cbranch_scc0 kill
+            0xBE94_0912, // s_wqm_b32 s20, s18
+            0x877E_1416, // s_and_b32 exec_lo, s22, s20
+            0x060E_0502, // v_add_f32 v7, v2, v2
+            0x7E18_0280, // v_mov_b32 v12, 0
+            0xBE98_037E, // s_mov_b32 s24, exec_lo
+            // loop: v7 = 2x + max(y, 1)
+            0x060E_0EF2, // v_add_f32 v7, 1.0, v7
+            0x4A18_1881, // v_add_nc_u32 v12, 1, v12
+            0x7DA2_130C, // v_cmpx_lt_u32 exec_lo, v12, v9
+            0xBF89_FFFC, // s_cbranch_execnz loop
+            0xBEFE_0318, // s_mov_b32 exec_lo, s24
+            0xD8D4_80B1,
+            0x0400_0007, // ds_swizzle_b32 v4, v7 (lanes 1 0 3 2)
+            0xD8D4_804E,
+            0x0500_0007, // ds_swizzle_b32 v5, v7 (lanes 2 3 0 1)
+            0x0808_0F04, // v_sub_f32 v4, v4, v7
+            0x080A_0F05, // v_sub_f32 v5, v5, v7
+            0xBEFE_0312, // s_mov_b32 exec_lo, s18
+            0xF800_180F,
+            0x0302_0504, // exp mrt0 v4, v5, v2, v3 done vm
+            0xBF81_0000, // s_endpgm
+            // kill:
+            0xBEFE_0312, // s_mov_b32 exec_lo, s18
+            0xF800_1890,
+            0x0000_0000, // exp null off, off, off, off done vm
+            0xBF81_0000, // s_endpgm
+        ];
+
+        TEST_KILL_CONTINUE.set(Some(false));
+        let shaders: Vec<_> = [false, true].into_iter().map(|on| {
+            lower::TEST_QUAD_VOTE.with(|v| v.set(Some(on)));
+            quad_probe_pixel(&words)
+        }).collect();
+        lower::TEST_QUAD_VOTE.with(|v| v.set(None));
+        TEST_KILL_CONTINUE.set(None);
+        assert_ne!(shaders[0].dxil, shaders[1].dxil, "native vote must activate");
+        let host = Host::new(false).expect("physical GPU required");
+        let ms = triangle_mesh(TRIANGLE).unwrap();
+        let root = host.root_signature_for(&[
+            (&ms, D3D12_SHADER_VISIBILITY_MESH),
+            (&shaders[0], D3D12_SHADER_VISIBILITY_PIXEL),
+        ]).unwrap();
+        let pipes: Vec<_> = shaders.iter().map(|ps| host.mesh_pipeline_with(&root, &ms.dxil, &ps.dxil).unwrap()).collect();
+        for size in [256u32, 512, 1024] {
+            let frame = Draw {
+                roots: vec![(0, Root::Constants(vec![0])), (1, Root::Constants(vec![0]))],
+                textures: &[], samplers: &[], vertices: &[], stride: 0,
+                size: (size, size), mesh_groups: 1,
+            };
+            let repeats = 32u32;
+            let (expected, _) = host.draw_profile(&root, &pipes[0], &frame, 1, 1).unwrap();
+            assert!(expected.iter().any(|v| *v != [0.0; 4]), "nonempty render required");
+            for block in 0..8 {
+                let order = if block%2 == 0 { [0,1,1,0,0,0] } else { [1,0,0,1,0,0] };
+                let ticks: Vec<_> = order.iter().map(|&arm| {
+                    let (pixels, time) = host.draw_profile(&root, &pipes[arm], &frame, 1, repeats).unwrap();
+                    assert_eq!(pixels, expected, "size={size}, arm={arm}");
+                    time.unwrap()
+                }).collect();
+                println!("QUAD_TIMING size={size} block={block} order={order:?} ticks={ticks:?} repeats={repeats} exact=1");
+            }
+        }
+        println!("QUAD_TIMING_COMPLETE cells=3 blocks=24");
     }
 
     /// Triangle (0, 1, 2), each corner's 9-bit index in its 10-bit field.
