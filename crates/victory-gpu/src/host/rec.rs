@@ -28,10 +28,10 @@ unsafe impl Send for Held {}
 pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-// success/failure counts for depth bounds, immediate write, then mesh.
+// per capability (depth, immediate, mesh): cached, queried, failed.
 #[cfg(feature = "diagnostics")]
-static IFACE_CENSUS: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+static IFACE_CENSUS: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
 #[cfg(feature = "diagnostics")]
 fn iface_census_enabled() -> bool {
@@ -40,9 +40,9 @@ fn iface_census_enabled() -> bool {
 }
 
 #[cfg(feature = "diagnostics")]
-fn note_interface(kind: usize, supported: bool) {
+fn note_interface(kind: usize, outcome: usize) {
     if iface_census_enabled() {
-        IFACE_CENSUS[kind * 2 + usize::from(!supported)].fetch_add(1, Relaxed);
+        IFACE_CENSUS[kind * 3 + outcome].fetch_add(1, Relaxed);
     }
 }
 
@@ -145,48 +145,47 @@ impl Rec {
         }
     }
 
-    // preserve the settling semantics of the original casts, including failure.
+    // retain only supported interfaces; failed casts retry as before.
+    // every access settles pending work, including cache hits and failures.
     fn cached_interface<'a, T: windows::core::Interface>(
-        &'a self, cache: &'a std::sync::OnceLock<T>,
+        &'a self,
+        cache: &'a std::sync::OnceLock<T>,
+        kind: usize,
     ) -> Option<&'a T> {
         use windows::core::Interface;
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = kind;
         self.settle();
         if let Some(list) = cache.get() {
+            #[cfg(feature = "diagnostics")]
+            note_interface(kind, 0);
             return Some(list);
         }
-        let list = self.list.cast::<T>().ok()?;
+        let list = match self.list.cast::<T>() {
+            Ok(list) => list,
+            Err(_) => {
+                #[cfg(feature = "diagnostics")]
+                note_interface(kind, 2);
+                return None;
+            }
+        };
         let _ = cache.set(list);
+        #[cfg(feature = "diagnostics")]
+        note_interface(kind, 1);
         cache.get()
     }
 
     pub(crate) fn depth_bounds_interface(&self) -> Option<&ID3D12GraphicsCommandList1> {
-        let list = self.cached_interface(&self.list1);
-        #[cfg(feature = "diagnostics")]
-        note_interface(0, list.is_some());
-        list
+        self.cached_interface(&self.list1, 0)
     }
 
     pub(crate) fn immediate_interface(&self) -> Option<&ID3D12GraphicsCommandList2> {
-        let list = self.cached_interface(&self.list2);
-        #[cfg(feature = "diagnostics")]
-        note_interface(1, list.is_some());
-        list
+        self.cached_interface(&self.list2, 1)
     }
 
-    /// Retains the mesh interface for this list's lifetime, across resets.
-    /// Like the previous cast through Deref, settles earlier work even on failure.
+    /// Retains the mesh interface across resets, after settling held work.
     pub(crate) fn mesh(&self) -> Option<&ID3D12GraphicsCommandList6> {
-        use windows::core::Interface;
-        self.settle();
-        // Only cache success; a failed QueryInterface retains the old retry behavior.
-        let list = self.list6.get().or_else(|| {
-            let queried = self.list.cast::<ID3D12GraphicsCommandList6>().ok()?;
-            let _ = self.list6.set(queried);
-            self.list6.get()
-        });
-        #[cfg(feature = "diagnostics")]
-        note_interface(2, list.is_some());
-        list
+        self.cached_interface(&self.list6, 2)
     }
 
     pub(crate) fn precise(&self) -> Option<&ID3D12GraphicsCommandList7> {
@@ -274,15 +273,18 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(feature = "diagnostics")]
     if iface_census_enabled() {
-        let [depth_ok, depth_fail, immediate_ok, immediate_fail, mesh_ok, mesh_fail] =
+        let [depth_cached, depth_queried, depth_failed,
+            immediate_cached, immediate_queried, immediate_failed,
+            mesh_cached, mesh_queried, mesh_failed] =
             std::array::from_fn(|i| IFACE_CENSUS[i].swap(0, Relaxed));
-        let depth_calls = depth_ok + depth_fail;
-        let immediate_calls = immediate_ok + immediate_fail;
-        let mesh_calls = mesh_ok + mesh_fail;
+        let depth_calls = depth_cached + depth_queried + depth_failed;
+        let immediate_calls = immediate_cached + immediate_queried + immediate_failed;
+        let mesh_calls = mesh_cached + mesh_queried + mesh_failed;
         tracing::info!(
-            frames, depth_calls, depth_ok, depth_fail,
-            immediate_calls, immediate_ok, immediate_fail,
-            mesh_calls, mesh_ok, mesh_fail,
+            frames,
+            depth_calls, depth_cached, depth_queried, depth_failed,
+            immediate_calls, immediate_cached, immediate_queried, immediate_failed,
+            mesh_calls, mesh_cached, mesh_queried, mesh_failed,
             "REC_INTERFACE_ACTIVATION_CENSUS"
         );
     }
