@@ -56,6 +56,135 @@ struct Pool {
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
+// opt-in real workload census; no overhead in builds without diagnostics.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct PoolCensus {
+    calls: std::sync::atomic::AtomicU64,
+    placed: std::sync::atomic::AtomicU64,
+    room_calls: [std::sync::atomic::AtomicU64; 4],
+    max_blocks: std::sync::atomic::AtomicU64,
+    room_ns: [std::sync::atomic::AtomicU64; 32],
+    wait_ns: [std::sync::atomic::AtomicU64; 32],
+    hold_ns: [std::sync::atomic::AtomicU64; 32],
+    peak_16ms: std::sync::atomic::AtomicU64,
+    burst_window: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(feature = "diagnostics")]
+static CENSUS: std::sync::OnceLock<PoolCensus> = std::sync::OnceLock::new();
+
+#[cfg(feature = "diagnostics")]
+fn census_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_CARD_POOL_CENSUS").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn census() -> &'static PoolCensus {
+    CENSUS.get_or_init(PoolCensus::default)
+}
+
+#[cfg(feature = "diagnostics")]
+fn census_sample(histogram: &[std::sync::atomic::AtomicU64; 32], elapsed: std::time::Duration) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX).max(1);
+    let bucket = ns.ilog2().min(31) as usize;
+    histogram[bucket].fetch_add(1, Relaxed);
+}
+
+#[cfg(feature = "diagnostics")]
+fn census_burst() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    const COUNT_BITS: u32 = 20;
+    const COUNT_MASK: u64 = (1 << COUNT_BITS) - 1;
+    let epoch = (START.get_or_init(std::time::Instant::now).elapsed().as_millis() / 16)
+        .min(u128::from(u64::MAX >> COUNT_BITS)) as u64;
+    let c = census();
+    let mut previous = c.burst_window.load(Relaxed);
+    loop {
+        let old_epoch = previous >> COUNT_BITS;
+        if epoch < old_epoch {
+            break;
+        }
+        let count = if epoch == old_epoch {
+            (previous & COUNT_MASK).saturating_add(1).min(COUNT_MASK)
+        } else {
+            1
+        };
+        let next = (epoch << COUNT_BITS) | count;
+        match c.burst_window.compare_exchange_weak(previous, next, Relaxed, Relaxed) {
+            Ok(_) => {
+                c.peak_16ms.fetch_max(count, Relaxed);
+                break;
+            }
+            Err(actual) => previous = actual,
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+struct PoolHoldSpan(std::time::Instant);
+
+#[cfg(feature = "diagnostics")]
+impl Drop for PoolHoldSpan {
+    fn drop(&mut self) {
+        census_sample(&census().hold_ns, self.0.elapsed());
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn percentile_upper_ns(histogram: &[u64; 32], percentile: u64) -> u64 {
+    let count: u64 = histogram.iter().sum();
+    if count == 0 {
+        return 0;
+    }
+    let threshold = count.saturating_mul(percentile).div_ceil(100);
+    let mut seen = 0;
+    for (bucket, samples) in histogram.iter().enumerate() {
+        seen += samples;
+        if seen >= threshold {
+            return 1u64 << (bucket + 1);
+        }
+    }
+    1u64 << 32
+}
+
+/// Sampled each frame-rate interval; 16 ms peak catches short allocation bursts.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !census_enabled() {
+        return;
+    }
+    let c = census();
+    let calls = c.calls.swap(0, Relaxed);
+    if calls == 0 {
+        return;
+    }
+    let placed = c.placed.swap(0, Relaxed);
+    let room_calls = std::array::from_fn::<_, 4, _>(|i| c.room_calls[i].swap(0, Relaxed));
+    let max_blocks = c.max_blocks.swap(0, Relaxed);
+    let room = std::array::from_fn::<_, 32, _>(|i| c.room_ns[i].swap(0, Relaxed));
+    let wait = std::array::from_fn::<_, 32, _>(|i| c.wait_ns[i].swap(0, Relaxed));
+    let hold = std::array::from_fn::<_, 32, _>(|i| c.hold_ns[i].swap(0, Relaxed));
+    let peak_16ms = c.peak_16ms.swap(0, Relaxed);
+    tracing::info!(
+        frames, calls, placed, peak_16ms, max_blocks,
+        room_n1 = room_calls[0], room_n2 = room_calls[1],
+        room_n3 = room_calls[2], room_n4 = room_calls[3],
+        room_p95_upper_ns = percentile_upper_ns(&room, 95),
+        room_p99_upper_ns = percentile_upper_ns(&room, 99),
+        lock_wait_p95_upper_ns = percentile_upper_ns(&wait, 95),
+        lock_wait_p99_upper_ns = percentile_upper_ns(&wait, 99),
+        lock_hold_p95_upper_ns = percentile_upper_ns(&hold, 95),
+        lock_hold_p99_upper_ns = percentile_upper_ns(&hold, 99),
+        "CARD_POOL_ROOM_ACTIVATION_CENSUS"
+    );
+}
+
+
 /// Whether small buffers are placed here (`VICTORY_CARD_POOL=0`: no).
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -85,7 +214,9 @@ impl Pool {
     /// A block and its first slot of `n` free ones in a row, preferring the
     /// fullest block that fits so sparse blocks empty out and can be freed.
     fn room(&self, n: u32) -> Option<(usize, u32)> {
-        self.blocks
+        #[cfg(feature = "diagnostics")]
+        let started = census_enabled().then(std::time::Instant::now);
+        let found = self.blocks
             .iter()
             .enumerate()
             .filter_map(|(b, block)| {
@@ -93,7 +224,18 @@ impl Pool {
                 Some((block.used.count_ones(), b, first))
             })
             .max_by_key(|&(used, _, _)| used)
-            .map(|(_, b, first)| (b, first))
+            .map(|(_, b, first)| (b, first));
+        #[cfg(feature = "diagnostics")]
+        if let Some(started) = started {
+            use std::sync::atomic::Ordering::Relaxed;
+            let c = census();
+            if (1..=4).contains(&n) {
+                c.room_calls[(n - 1) as usize].fetch_add(1, Relaxed);
+            }
+            c.max_blocks.fetch_max(self.blocks.len() as u64, Relaxed);
+            census_sample(&c.room_ns, started.elapsed());
+        }
+        found
     }
 
     /// Drops empty blocks beyond `keep_empty` and remaps `live` block indices.
@@ -211,7 +353,19 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
         return None;
     }
     let n = size.div_ceil(SLOT) as u32;
+    #[cfg(feature = "diagnostics")]
+    let started = census_enabled().then(|| {
+        use std::sync::atomic::Ordering::Relaxed;
+        census().calls.fetch_add(1, Relaxed);
+        census_burst();
+        std::time::Instant::now()
+    });
     let mut guard = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    let _hold_span = started.map(|start| {
+        census_sample(&census().wait_ns, start.elapsed());
+        PoolHoldSpan(std::time::Instant::now())
+    });
     let pool = guard.get_or_insert_with(Pool::default);
     let (block, first) = pool.place(device, n)?;
     let desc = D3D12_RESOURCE_DESC {
@@ -249,6 +403,10 @@ pub(crate) fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource>
     pool.blocks[block].used |= mask(first, n);
     pool.live
         .insert(buffer.as_raw() as usize, (buffer.clone(), block, first, n));
+    #[cfg(feature = "diagnostics")]
+    if _hold_span.is_some() {
+        census().placed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     Some(buffer)
 }
 

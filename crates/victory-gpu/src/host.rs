@@ -9226,6 +9226,8 @@ impl Meter {
             card_clock_line(frames, ms, lengths);
             crate::framegen::direct_line(frames * ms / 1000.0);
             rec::line(frames);
+            #[cfg(feature = "diagnostics")]
+            crate::card_pool::line(frames);
             crate::indirect::merge::line(frames);
             crate::indirect::batch::kept_line(frames);
             #[cfg(feature = "diagnostics")]
