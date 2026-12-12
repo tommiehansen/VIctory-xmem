@@ -1316,6 +1316,8 @@ pub mod known;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) use make::readiness_census::scope as readiness_scope;
 #[cfg(windows)]
 mod prepared;
 #[cfg(windows)]
