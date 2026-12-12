@@ -450,6 +450,123 @@ fn f16_binade_rne_matches_reference_on_physical_hardware() {
     }
 }
 
+/// Measures paired GPU time for a dependent chain of binary16 nearest-even conversions.
+#[test]
+fn f16_binade_rne_gpu_timestamp_benchmark() {
+    use super::host::{LAST_GPU_TIMESTAMP, TEST_GPU_TIMESTAMP};
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    const ROUNDS: usize = 32;
+    const GROUPS: u32 = 4;
+    const THREADS: u32 = 1024;
+    const PAIRS: usize = 12;
+    let constants = [0x3F9E_0652, 0x4013_E000, 0x4063_3333, 0x40A0_0000];
+
+    let make_shader = |candidate: bool| {
+        let mut body = Vec::with_capacity(ROUNDS * 12 + 1);
+        for _ in 0..ROUNDS {
+            for (dst, src) in [(0, 1), (5, 2), (6, 3), (7, 4)] {
+                body.push(vop1(0x00A, dst, vgpr(src))); // f32 -> f16
+                body.push(vop1(0x00B, src, vgpr(dst))); // f16 -> f32
+                body.push(vop2(0x003, src, 131, src)); // add 0.5 to keep each round live
+            }
+        }
+        body.push(vop1(0x00A, 0, vgpr(1)));
+        if candidate {
+            lower::TEST_F16_BINade.with(|v| v.set(Some(true)));
+        } else {
+            lower::TEST_F16_NEAREST.with(|v| v.set(Some(true)));
+        }
+        let shader = build_cs(&body, THREADS, 0);
+        lower::TEST_F16_BINade.with(|v| v.set(None));
+        lower::TEST_F16_NEAREST.with(|v| v.set(None));
+        shader
+    };
+
+    let reference = make_shader(false);
+    let candidate = make_shader(true);
+    let host = Host::new(false).expect("physical D3D12 hardware adapter required");
+    let (reference_root, reference_pso) = host
+        .compute_pipeline(&reference)
+        .expect("reference pipeline");
+    let (candidate_root, candidate_pso) = host
+        .compute_pipeline(&candidate)
+        .expect("candidate pipeline");
+    let views = [View::RawUav(1)];
+    let dispatch = |root: &windows::Win32::Graphics::Direct3D12::ID3D12RootSignature| Dispatch {
+        roots: vec![(0, Root::Constants(constants.to_vec()))],
+        views: &views,
+        samplers: &[],
+        groups: [GROUPS, 1, 1],
+    };
+
+    let reference_dispatch = dispatch(&reference_root);
+    let candidate_dispatch = dispatch(&candidate_root);
+    let warmup = |root, pso, d: &Dispatch| {
+        let out = host.dispatch(root, pso, d).expect("GPU warmup dispatch");
+        out[0][0]
+    };
+    let reference_warmup = warmup(&reference_root, &reference_pso, &reference_dispatch);
+    let candidate_warmup = warmup(&candidate_root, &candidate_pso, &candidate_dispatch);
+    assert_eq!(reference_warmup, candidate_warmup, "warmup output mismatch");
+
+    let timed = |root, pso, d: &Dispatch| -> (u32, u64) {
+        LAST_GPU_TIMESTAMP.with(|v| v.set(None));
+        TEST_GPU_TIMESTAMP.with(|v| v.set(true));
+        let result = host.dispatch(root, pso, d);
+        TEST_GPU_TIMESTAMP.with(|v| v.set(false));
+        let output = result.expect("timed GPU dispatch")[0][0];
+        let (ticks, frequency) = LAST_GPU_TIMESTAMP
+            .with(|v| v.get())
+            .expect("missing D3D12 timestamp result");
+        assert!(ticks > 0 && frequency > 0, "invalid GPU timestamp");
+        let ns = ((u128::from(ticks) * 1_000_000_000) / u128::from(frequency)) as u64;
+        (output, ns)
+    };
+
+    let mut reference_ns = Vec::with_capacity(PAIRS * 2);
+    let mut candidate_ns = Vec::with_capacity(PAIRS * 2);
+    for pair in 0..PAIRS {
+        let order = if pair % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+        for variant in order {
+            let (output, ns) = if variant == 0 {
+                timed(&reference_root, &reference_pso, &reference_dispatch)
+            } else {
+                timed(&candidate_root, &candidate_pso, &candidate_dispatch)
+            };
+            assert_eq!(output, reference_warmup, "paired output mismatch");
+            if variant == 0 {
+                reference_ns.push(ns);
+            } else {
+                candidate_ns.push(ns);
+            }
+        }
+    }
+
+    let median = |values: &[u64]| -> u64 {
+        let mut sorted = values.to_vec();
+        sorted.sort_unstable();
+        (sorted[sorted.len() / 2 - 1] / 2) + (sorted[sorted.len() / 2] / 2)
+            + ((sorted[sorted.len() / 2 - 1] % 2 + sorted[sorted.len() / 2] % 2) / 2)
+    };
+    let reference_median = median(&reference_ns);
+    let candidate_median = median(&candidate_ns);
+    let baseline_first = median(&reference_ns[..PAIRS]);
+    let baseline_second = median(&reference_ns[PAIRS..]);
+    let aa_delta = baseline_first.abs_diff(baseline_second) as f64
+        / ((baseline_first + baseline_second) as f64 * 0.5)
+        * 100.0;
+    let gain = (reference_median as f64 - candidate_median as f64)
+        / reference_median as f64 * 100.0;
+
+    println!(
+        "F16_RNE_GPU_TIMING reference_ns={reference_median} candidate_ns={candidate_median} gain_pct={gain:.3} baseline_aa_pct={aa_delta:.3} rounds={ROUNDS} threads={THREADS} groups={GROUPS} pairs={PAIRS} reference_samples={reference_ns:?} candidate_samples={candidate_ns:?}"
+    );
+    assert!(aa_delta <= 3.0, "baseline A/A variation too high: {aa_delta:.3}%");
+    assert!(gain >= 10.0, "FP16 RNE candidate missed 10% GPU-time gate: {gain:.3}%");
+}
+
+
 
 /// MTBUF `op vdata, off, s[srsrc:srsrc+3], 0 format:format` (at byte 0).
 const fn mtbuf(op: u8, vdata: u8, srsrc: u8, format: u8) -> [u32; 2] {
