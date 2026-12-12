@@ -5,14 +5,14 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/ci-shared-target}")"
-pin=d6f864c5ccf30ef8a71f93559089b438788ed105
+pin=0eb84f516a47d732dcb919086327c01adae3c4cc
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-lossless-compression-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression.rs)" = d08bceccbae00bcff4b75c23b369684fa522b98e
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression.rs)" = 16db23e2d5730f866fba964e89adb88ccb722c18
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = 4064d9128cd74444e958c1c86f531f95d14b6a00
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/compression.rs crates/victory-gpu/src/host/send.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 
