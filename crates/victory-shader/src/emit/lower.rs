@@ -3389,7 +3389,11 @@ impl<'a> Lower<'a> {
 
     /// An instruction inside a whole-wave section: the values that leave
     /// the section are made from what the simulation found them to be.
-    fn section_inst(
+    fn section_inst(&mut self, b: usize, i: usize, start: usize) {
+        self.section_inst_paired(b, i, start, &mut None);
+    }
+
+    fn section_inst_paired(
         &mut self, b: usize, i: usize, start: usize,
         pair: &mut Option<(Value, Value, Value, bool, usize, (V, V))>,
     ) {
@@ -4028,7 +4032,7 @@ impl<'a> Lower<'a> {
                 {
                     let mut pair = None;
                     for j in i + 1..end {
-                        self.section_inst(b, j, i, &mut pair);
+                        self.section_inst_paired(b, j, i, &mut pair);
                     }
                     i = end;
                     continue;
