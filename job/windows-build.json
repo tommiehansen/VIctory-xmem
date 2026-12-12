@@ -1,0 +1,12 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "source_repository": "tommiehansen/VIctory-xmem",
+  "baseline": "fb940ae57d36031be7447fbb34c1a6cfa7e3c5e4",
+  "candidate": "dac49f82a64d3fb7822c7584178c23e447582712",
+  "inputs": {
+    "job/remap.rs": "2e5372b32297c88d94a6204851d37fc8325c1342",
+    "job/readback.rs": "18022a5062422276673b531db494e431d83b4bc3",
+    "job/patch.py": "777015cde7d1ac2b41615d2d4ca2aa99cdfdda6d",
+    "job/windows.ps1": "59e65cb010810bc67750b8550e7198c9a3a94f03"
+  }
+}
