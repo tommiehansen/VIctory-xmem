@@ -1742,7 +1742,7 @@ impl Host {
                 let ticks = t[1].checked_sub(t[0]);
                 back.Unmap(0, None);
                 let ticks = ticks.filter(|x| *x > 0).ok_or("invalid timestamp interval")?;
-                Some(ticks as f64 * 1e9 / frequency as f64)
+                Some(ticks as f64 * 1e9 / *frequency as f64)
             } else { None };
             drop(keep);
             Ok((out, gpu_ns))
