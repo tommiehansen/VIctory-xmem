@@ -2587,7 +2587,7 @@ struct TwinUse {
 }
 
 // Only an exact full single-mip depth view; no stencil, MSAA or uncertain view.
-fn full_depth_view(d: &D3D12_RESOURCE_DESC, v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> bool {
+fn full_depth_view<const ARRAY: bool>(d: &D3D12_RESOURCE_DESC, v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -> bool {
     d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && d.Width != 0 && d.Height != 0
         && d.DepthOrArraySize != 0 && d.MipLevels == 1 && d.SampleDesc.Count == 1
@@ -2599,7 +2599,7 @@ fn full_depth_view(d: &D3D12_RESOURCE_DESC, v: &D3D12_DEPTH_STENCIL_VIEW_DESC) -
                     // SAFETY: the dimension selects this union member.
                     && unsafe { v.Anonymous.Texture2D.MipSlice } == 0
             }
-            D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
+            D3D12_DSV_DIMENSION_TEXTURE2DARRAY if ARRAY => {
                 // SAFETY: the dimension selects this union member.
                 let a = unsafe { v.Anonymous.Texture2DArray };
                 a.MipSlice == 0 && a.FirstArraySlice == 0
@@ -4752,6 +4752,8 @@ mod traffic;
 mod write_pages;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
+#[cfg(all(test, feature = "diagnostics"))]
+pub(crate) use stamps::{ci_gpu_begin, ci_gpu_finish};
 
 #[cfg(test)]
 mod late_tests {
@@ -6731,7 +6733,7 @@ impl HostList {
         colour: bool,
         write: bool,
     ) -> bool {
-        self.twin_use_inner::<false>(resource, colour, write, None)
+        self.twin_use_inner::<false, true>(resource, colour, write, None)
     }
 
     /// The caller records a full clear immediately after this use. Only
@@ -6745,10 +6747,23 @@ impl HostList {
         depth: f32,
         count: u32,
     ) -> bool {
-        self.twin_use_inner::<true>(resource, false, true, Some((texture, view, flags, depth, count)))
+        self.twin_use_inner::<true, true>(resource, false, true, Some((texture, view, flags, depth, count)))
     }
 
-    fn twin_use_inner<const CLEAR: bool>(
+    #[cfg(test)]
+    pub(crate) fn test_twin_clear_baseline(
+        &self,
+        resource: crate::object::This,
+        texture: &ID3D12Resource,
+        view: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+        flags: u32,
+        depth: f32,
+        count: u32,
+    ) -> bool {
+        self.twin_use_inner::<true, false>(resource, false, true, Some((texture, view, flags, depth, count)))
+    }
+
+    fn twin_use_inner<const CLEAR: bool, const ARRAY: bool>(
         &self,
         resource: crate::object::This,
         colour: bool,
@@ -6791,7 +6806,7 @@ impl HostList {
             flags == 1 && count == 0 && (0.0..=1.0).contains(&z)
                 && view.is_some_and(|view| texture.as_raw() == depth.texture.as_raw()
                     && twin.plane.is_none() && twin.through.is_none()
-                    && full_depth_view(&unsafe { texture.GetDesc() }, view))
+                    && full_depth_view::<ARRAY>(&unsafe { texture.GetDesc() }, view))
         });
         let copy = match u.behind[side] {
             Some(false) => false,
