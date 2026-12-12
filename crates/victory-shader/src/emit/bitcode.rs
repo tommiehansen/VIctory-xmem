@@ -573,7 +573,16 @@ impl Module {
             match m.insts[i as usize].op {
                 Op::Select(_, t, f) => residues(m, t, fuel) | residues(m, f, fuel),
                 Op::Bin(Bin::Shl, a, b) => {
-                    let Some(k) = m.int_value(b).filter(|k| (0..32).contains(k)) else {
+                    // Guest shifts are lowered through an explicit & 31, even
+                    // when the guest count is immediate.
+                    let count = m.int_value(b).or_else(|| {
+                        let V::Inst(i) = b else { return None; };
+                        let Op::Bin(Bin::And, lhs, rhs) = m.insts[i as usize].op else {
+                            return None;
+                        };
+                        Some(m.int_value(lhs)? & m.int_value(rhs)?)
+                    });
+                    let Some(k) = count.filter(|k| (0..32).contains(k)) else {
                         return ANY;
                     };
                     let r = residues(m, a, fuel);
