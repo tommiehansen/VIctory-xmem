@@ -3879,6 +3879,36 @@ pub(crate) fn let_go_idle() {
     // every 128 items (issue #948).
     textures_drain();
     let mut shared_snapshot: Option<(Vec<usize>, std::collections::HashSet<usize>)> = None;
+    #[cfg(feature = "diagnostics")]
+    let snapshot_census_on = {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_SWEEP_SNAPSHOT_CENSUS").as_deref() == Ok("1"))
+    };
+    #[cfg(not(feature = "diagnostics"))]
+    let snapshot_census_on = false;
+    let mut snapshot_metrics = (0u64, 0u64, 0u64, 0u64);
+    let mut bounded_quiet = false;
+    let mut full_member_use = false;
+    let mut make_snapshot = || {
+        if !snapshot_census_on {
+            return (
+                sweep_members().iter().copied().collect(),
+                crate::texture::host_written_snapshot(),
+            );
+        }
+        let started = crate::clock::Instant::now();
+        let guard = sweep_members();
+        let wait_us = started.elapsed().as_micros() as u64;
+        let copying = crate::clock::Instant::now();
+        let members: Vec<usize> = guard.iter().copied().collect();
+        let copy_us = copying.elapsed().as_micros() as u64;
+        let writing = crate::clock::Instant::now();
+        let written = crate::texture::host_written_snapshot();
+        let written_us = writing.elapsed().as_micros() as u64;
+        drop(guard);
+        snapshot_metrics = (wait_us, copy_us, written_us, copying.elapsed().as_micros() as u64);
+        (members, written)
+    };
     let mut skipped_quiet = false;
     const MAX_GONE_PROBES: usize = 256;
     const MAX_GONE_PROBE_MS: u128 = 3;
@@ -3891,13 +3921,9 @@ pub(crate) fn let_go_idle() {
         const CHUNK: usize = 128;
         static FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let part = if idle_ms < 60_000 { usize::MAX } else { PART };
+        bounded_quiet = part == PART;
         let mut cursor = if part == PART { FROM.load(Relaxed) } else { 0 };
-        let (members, written) = shared_snapshot.get_or_insert_with(|| {
-            (
-                sweep_members().iter().copied().collect(),
-                crate::texture::host_written_snapshot(),
-            )
-        });
+        let (members, written) = shared_snapshot.get_or_insert_with(&mut make_snapshot);
         let start_idx = if cursor == 0 {
             0
         } else {
@@ -3994,6 +4020,7 @@ pub(crate) fn let_go_idle() {
         };
         crate::pool::drain(&draining);
         if !draining.is_empty() {
+            full_member_use = true;
             let _ = move_out(&draining, 64 << 20, members, written);
         }
     } else if !quiet(true) {
@@ -4007,12 +4034,7 @@ pub(crate) fn let_go_idle() {
         const MAX_PRESSURE_SCAN: usize = 32_768;
         static PRESSURE_FROM: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
-        let (members, written) = shared_snapshot.get_or_insert_with(|| {
-            (
-                sweep_members().iter().copied().collect(),
-                crate::texture::host_written_snapshot(),
-            )
-        });
+        let (members, written) = shared_snapshot.get_or_insert_with(&mut make_snapshot);
         let total_members = members.len();
         let scanned_all = total_members <= MAX_PRESSURE_SCAN;
         let scan_limit = total_members.min(MAX_PRESSURE_SCAN);
@@ -4245,6 +4267,7 @@ pub(crate) fn let_go_idle() {
         if pool_move_on() {
             let waited: Vec<usize> = (0..blocks.len()).filter(|&b| fate[b] == Fate::WaitedOut).collect();
             if !waited.is_empty() {
+                full_member_use = true;
                 moved_any = move_out(&waited, pool_move_bytes(), members, written);
             }
         }
@@ -4270,13 +4293,26 @@ pub(crate) fn let_go_idle() {
                 budget == 0 || used.saturating_mul(100) >= budget.saturating_mul(pct)
             }));
     if shrink_needed {
-        let (members, written) = shared_snapshot.get_or_insert_with(|| {
-            (
-                sweep_members().iter().copied().collect(),
-                crate::texture::host_written_snapshot(),
-            )
-        });
+        full_member_use = true;
+        let (members, written) = shared_snapshot.get_or_insert_with(&mut make_snapshot);
         shrink_held(64 << 20, members, written);
+    }
+    if snapshot_census_on {
+        if let Some((members, written)) = shared_snapshot.as_ref() {
+            tracing::info!(
+                frame = crate::frame::current(),
+                members = members.len(),
+                written = written.len(),
+                bounded_quiet,
+                full_member_use,
+                pressure = keep.room != u64::MAX,
+                wait_us = snapshot_metrics.0,
+                copy_us = snapshot_metrics.1,
+                written_us = snapshot_metrics.2,
+                hold_us = snapshot_metrics.3,
+                "texture sweep snapshot census (baseline)"
+            );
+        }
     }
     reap_dead_targets();
     if let Some(start) = measured {
