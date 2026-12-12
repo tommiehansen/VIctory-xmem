@@ -1,0 +1,13 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "source_repository": "tommiehansen/VIctory-xmem",
+  "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
+  "candidate": "7336f1611d22eb48430f0b0be28a03f85ee03f5d",
+  "profile": "release",
+  "inputs": {
+    "job/windows.ps1": "b9f79a4e22078cac90a707613092f643f94c9663"
+  },
+  "agent": "Dev #2",
+  "test_family": "f16-rne-timestamp-v1",
+  "scope": "Build the exact shader crate test binary for physical RX 9060 XT paired GPU timestamp timing. Correctness test plus repeated dependent RNE conversion chains; timestamp medians and A/A stability."
+}
