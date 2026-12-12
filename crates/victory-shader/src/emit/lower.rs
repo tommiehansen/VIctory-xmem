@@ -21284,7 +21284,28 @@ mod tests {
 
     #[test]
     fn short_buffer_guest_activation_cpu() {
+        short_buffer_guest_activation(false, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_buffer_guest_gpu_correctness() {
+        let _one = super::super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        short_buffer_guest_activation(true, false);
+        short_buffer_guest_activation(true, true);
+    }
+
+    fn short_buffer_guest_activation(run_gpu: bool, signed: bool) {
         use super::{TEST_SHORT_BUFFER_PROBE, TEST_SHORT_BUFFER_EVENTS};
+        #[cfg(windows)]
+        let host = run_gpu.then(|| {
+            let warp = std::env::var("VICTORY_SHORT_BUFFER_WARP").as_deref() == Ok("1");
+            let host = super::super::host::Host::new(warp).expect("requested GPU backend");
+            println!("SHORT_BUFFER_DEVICE {:?}", host.adapter_name());
+            host
+        });
+        #[cfg(not(windows))]
+        assert!(!run_gpu);
 
         // Same raw UAV table as the ordinary compute fixtures. Test a real MUBUF
         // ushort load and short store, with the original dynamic-address fallback.
@@ -21295,9 +21316,10 @@ mod tests {
                     0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0
                     0x3404_0082, // v_lshlrev_b32 v2, 2, v0: result address
                     0x3406_0080 | shift, // v_lshlrev_b32 v3, shift, v0
-                    0xE000_1000 | (0x0a << 18) | offset, 0x8002_0103, // buffer_load_ushort v1, v3
+                    0xE000_1000 | ((if signed { 0x0b } else { 0x0a }) << 18) | offset, 0x8002_0103,
                     0xBF8C_0070, // s_waitcnt vmcnt(0) lgkmcnt(0)
-                    0xE000_1000 | (0x1a << 18) | offset, 0x8002_0103, // buffer_store_short v1, v3
+                    0x7E08_02FF, 0x0000_7777, // v_mov_b32 v4, 0x7777
+                    0xE000_1000 | (0x1a << 18) | (512 + offset), 0x8002_0403, // buffer_store_short v4, v3
                     0xE070_1400, 0x8002_0102, // buffer_store_dword v1, v2 offset:1024
                     S_ENDPGM,
                 ];
@@ -21330,15 +21352,56 @@ mod tests {
                     });
                     TEST_SHORT_BUFFER_PROBE.set(was);
                     let events = TEST_SHORT_BUFFER_EVENTS.with_borrow_mut(std::mem::take);
-                    (result.unwrap().dxil, events)
+                    (result.unwrap(), events)
                 });
                 let want = if shift == 2 { 1u8 << offset } else { 15 };
                 let expected = want & 8 == 0;
                 for (idx, (_, events)) in arms.iter().enumerate() {
                     assert_eq!(events.as_slice(), &[(false,want,idx==1 && expected),(true,want,idx==1 && expected)]);
                 }
-                assert_eq!(arms[0].0 != arms[1].0, expected);
+                assert_eq!(arms[0].0.dxil != arms[1].0.dxil, expected);
                 println!("SHORT_BUFFER_ACTIVATION wave64={wave64} shift={shift} offset={offset} mask={want:04b} active={expected}");
+
+                #[cfg(windows)]
+                if let Some(host) = &host {
+                    use super::super::{HostShader, host::{Dispatch, Root, View}};
+                    // Distinct load, store and output regions avoid inter-lane read/write races.
+                    let initial: Vec<u8> = (0..2048).map(|i| (i * 37 + 131) as u8).collect();
+                    let mut reference = initial.clone();
+                    let lanes = if wave64 { 64 } else { 32 };
+                    for lane in 0..lanes {
+                        let addr = (lane << shift) + offset as usize;
+                        let half = u16::from_le_bytes([initial[addr], initial[addr + 1]]);
+                        let value = if signed { i32::from(half as i16) as u32 } else { u32::from(half) };
+                        reference[512 + addr..514 + addr].copy_from_slice(&0x7777u16.to_le_bytes());
+                        reference[1024 + lane * 4..1028 + lane * 4].copy_from_slice(&value.to_le_bytes());
+                    }
+                    let to_words = |bytes: &[u8]| -> Vec<u32> {
+                        bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+                    };
+                    let input = to_words(&initial);
+                    let reference = to_words(&reference);
+                    for (arm, (l, _)) in arms.into_iter().enumerate() {
+                        let shader = HostShader {
+                            stage: HwStage::Cs, dxil: l.dxil, user_data: l.user_data,
+                            samplers: l.samplers, static_samplers: vec![], root_cbvs: l.root_cbvs,
+                            root_srvs: l.root_srvs, root_uavs: l.root_uavs,
+                            root_indexed_views: res.root_indexed_views.clone(), half_views: l.half_views,
+                        };
+                        assert!(shader.root_cbvs.is_empty() && shader.root_uavs.is_empty());
+                        assert!(shader.root_srvs.iter().all(|&s| s == super::super::shader::SLOT_STRIDES));
+                        let mut roots = vec![(0, Root::Constants(vec![0; shader.user_data_dwords().max(1) as usize]))];
+                        if !shader.root_srvs.is_empty() {
+                            roots.push((1, Root::View { srv: true, data: vec![0; 16] }));
+                        }
+                        let (root, pso) = host.compute_pipeline(&shader).expect("short buffer pipeline");
+                        let actual = host.dispatch(&root, &pso, &Dispatch {
+                            roots, views: &[View::RawUavInit(&input)], samplers: &[], groups: [1,1,1],
+                        }).expect("short buffer dispatch");
+                        assert_eq!(actual[0], reference, "arm={arm} signed={signed} wave64={wave64} shift={shift} offset={offset}");
+                        println!("SHORT_BUFFER_GPU_PASS arm={arm} signed={signed} wave64={wave64} shift={shift} offset={offset}");
+                    }
+                }
             }
         }
         println!("SHORT_BUFFER_ACTIVATION_COMPLETE cases=10");
