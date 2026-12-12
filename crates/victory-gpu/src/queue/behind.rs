@@ -627,7 +627,7 @@ impl<W: Work> Lane<W> {
                         else if e.queue == cur_queue { 2 }
                         else if e.what.folded() || e.what.has_ask() || !e.what.runs() { 3 }
                         else { 4 }
-                    }).unwrap_or(0));
+                    }).unwrap_or(0), join_opportunity::ready_other_heads(&state.items, cur_queue, limit));
                 }
                 queues.iter().map(|&q| state.floor(q)).max().unwrap_or(0)
             };
@@ -1770,6 +1770,28 @@ mod tests {
         assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
     }
 
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn join_census_uses_each_first_queue_head_before_present() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let fence = fence();
+        lane.push(2, [T::Wait(fence, 1), T::Run("blocked", log.clone())]);
+        lane.push(3, [T::Run("ready", log.clone())]);
+        lane.push(3, [T::Run("not a second head", log.clone())]);
+        lane.push(1, [T::Present("present", log.clone())]);
+        lane.push(4, [T::Run("after present", log)]);
+        let state = lane.lock();
+        assert_eq!(
+            super::join_opportunity::ready_other_heads(&state.items, 1, state.next),
+            1
+        );
+        assert_eq!(
+            super::join_opportunity::ready_other_heads(&state.items, 3, state.next),
+            0
+        );
+    }
+
     /// A wait that nothing meets holds its queue until a present, which
     /// comes behind everything given before it and before what comes after.
     #[test]
@@ -1975,6 +1997,7 @@ mod join_opportunity {
         run_only: u64,
         heads: [u64; 5],
         possible_cross: u64,
+        ready_other: [u64; 5],
     }
 
     thread_local! {
@@ -1983,7 +2006,28 @@ mod join_opportunity {
 
     pub(super) struct Census {
         run_only: bool,
-        observed: Option<(usize, usize)>,
+        observed: Option<(usize, usize, usize)>,
+    }
+
+    // count only the first unblocked run of each other queue, before a present
+    pub(super) fn ready_other_heads<W: super::Work>(
+        items: &std::collections::VecDeque<super::Entry<W>>,
+        current: usize,
+        limit: u64,
+    ) -> usize {
+        let boundary = items.iter().find(|e| e.number < limit && e.what.shows())
+            .map_or(limit, |e| e.number);
+        let mut seen = Vec::new();
+        let mut ready = 0;
+        for entry in items.iter().take_while(|e| e.number < boundary) {
+            if seen.contains(&entry.queue) { continue; }
+            seen.push(entry.queue);
+            if entry.queue != current && entry.what.runs() && !entry.what.folded()
+                && !entry.what.has_ask() {
+                ready += 1;
+            }
+        }
+        ready
     }
 
     pub(super) fn begin(off: bool, run_only: bool) -> Option<Census> {
@@ -2000,18 +2044,19 @@ mod join_opportunity {
         }
 
         // Head classes are observations, not proof of disjoint GPU access.
-        pub(super) fn observe(&mut self, runs: usize, class: usize) {
-            self.observed = Some((runs, class));
+        pub(super) fn observe(&mut self, runs: usize, class: usize, ready: usize) {
+            self.observed = Some((runs, class, ready));
         }
 
         pub(super) fn finish(self) {
-            let Some((runs, class)) = self.observed else { return; };
+            let Some((runs, class, ready)) = self.observed else { return; };
             let report = TOTALS.with_borrow_mut(|t| {
                 t.submissions += 1;
                 t.runs += runs as u64;
                 t.run_only += u64::from(self.run_only);
                 t.heads[class] += 1;
-                t.possible_cross += u64::from(self.run_only && class == 4);
+                t.ready_other[ready.min(4)] += 1;
+                t.possible_cross += u64::from(self.run_only && ready > 0);
                 (t.submissions == 1 || t.submissions % 1024 == 0).then_some(*t)
             });
             if let Some(t) = report {
@@ -2021,6 +2066,7 @@ mod join_opportunity {
                     no_head = t.heads[0], present = t.heads[1], same_queue = t.heads[2],
                     other_nonrun = t.heads[3], other_run = t.heads[4],
                     possible_cross = t.possible_cross,
+                    ready_other_heads = ?t.ready_other,
                     "cross queue join opportunity census (off; upper bound only)"
                 );
             }
@@ -2040,7 +2086,7 @@ mod join_opportunity {
             reset();
             let mut probe = Census { run_only: true, observed: None };
             probe.taken(true);
-            probe.observe(2, 4);
+            probe.observe(2, 4, 1);
             probe.finish();
             TOTALS.with_borrow(|totals| {
                 assert_eq!(totals.submissions, 1);
@@ -2048,6 +2094,7 @@ mod join_opportunity {
                 assert_eq!(totals.run_only, 1);
                 assert_eq!(totals.heads[4], 1);
                 assert_eq!(totals.possible_cross, 1);
+                assert_eq!(totals.ready_other[1], 1);
             });
         }
 
@@ -2056,11 +2103,11 @@ mod join_opportunity {
             reset();
             let mut folded = Census { run_only: true, observed: None };
             folded.taken(false);
-            folded.observe(2, 4);
+            folded.observe(2, 4, 1);
             folded.finish();
 
             let mut present = Census { run_only: true, observed: None };
-            present.observe(1, 1);
+            present.observe(1, 1, 0);
             present.finish();
 
             let unobserved = Census { run_only: true, observed: None };
@@ -2073,6 +2120,7 @@ mod join_opportunity {
                 assert_eq!(totals.heads[1], 1);
                 assert_eq!(totals.heads[4], 1);
                 assert_eq!(totals.possible_cross, 0);
+                assert_eq!(totals.ready_other[1], 1);
             });
         }
     }
