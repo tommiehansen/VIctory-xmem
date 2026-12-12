@@ -1239,6 +1239,26 @@ impl Host {
         pso: &ID3D12PipelineState,
         d: &Dispatch,
     ) -> Result<Vec<Vec<u32>>, String> {
+        self.dispatch_inner(root, pso, d, false).map(|(out, _)| out)
+    }
+
+    /// GPU timestamp duration of the dispatch alone, in nanoseconds.
+    pub fn dispatch_timed(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+    ) -> Result<(Vec<Vec<u32>>, f64), String> {
+        self.dispatch_inner(root, pso, d, true)
+    }
+
+    fn dispatch_inner(
+        &self,
+        root: &ID3D12RootSignature,
+        pso: &ID3D12PipelineState,
+        d: &Dispatch,
+        timed: bool,
+    ) -> Result<(Vec<Vec<u32>>, f64), String> {
         let dev = &self.device;
         // SAFETY: D3D12 calls with descriptions that outlive them; resources
         // stay alive until the fence says the GPU is done.
@@ -1639,8 +1659,37 @@ impl Host {
                     }
                 }
             }
+            let timing = if timed {
+                let mut query: Option<ID3D12QueryHeap> = None;
+                dev.CreateQueryHeap(
+                    &D3D12_QUERY_HEAP_DESC {
+                        Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                        Count: 2,
+                        NodeMask: 0,
+                    },
+                    &mut query,
+                ).map_err(err)?;
+                let query = query.ok_or_else(|| "no timestamp heap".to_string())?;
+                let readback = make(
+                    D3D12_HEAP_TYPE_READBACK,
+                    &buffer(16, D3D12_RESOURCE_FLAG_NONE),
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?;
+                let frequency = queue.GetTimestampFrequency().map_err(err)?;
+                if frequency == 0 { return Err("zero timestamp frequency".into()); }
+                Some((query, readback, frequency))
+            } else {
+                None
+            };
             let [x, y, z] = d.groups;
+            if let Some((query, _, _)) = &timing {
+                list.EndQuery(query, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            }
             list.Dispatch(x, y, z);
+            if let Some((query, readback, _)) = &timing {
+                list.EndQuery(query, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                list.ResolveQueryData(query, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback, 0);
+            }
             for (r, size, n, rb) in &uavs {
                 // (Buffers were promoted from the common state by the dispatch.)
                 list.ResourceBarrier(&[transition(
@@ -1693,8 +1742,20 @@ impl Host {
                 rb.Unmap(0, None);
                 out.push(words);
             }
+            let gpu_ns = if let Some((_, readback, frequency)) = &timing {
+                let mut ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).map_err(err)?;
+                let stamps = std::slice::from_raw_parts(ptr.cast::<u64>(), 2);
+                let ticks = stamps[1].checked_sub(stamps[0]);
+                readback.Unmap(0, None);
+                let ticks = ticks.filter(|&ticks| ticks > 0)
+                    .ok_or_else(|| "invalid GPU timestamps".to_string())?;
+                ticks as f64 * 1e9 / *frequency as f64
+            } else {
+                0.0
+            };
             drop(keep);
-            Ok(out)
+            Ok((out, gpu_ns))
         }
     }
 }

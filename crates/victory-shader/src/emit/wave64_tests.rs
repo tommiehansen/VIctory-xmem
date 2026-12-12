@@ -2309,3 +2309,95 @@ fn running_lane_nonempty_proof_keeps_unknown_masks_wide() {
         assert_eq!(wide.len(), usize::from(!same_exec));
     }
 }
+
+
+// Compare the original wave-wide branch with the proven local branch.
+// Every workgroup writes a separate result span; no inter-group UAV races.
+#[test]
+#[ignore = "physical paired Wave32 running-lane benchmark"]
+fn running_lane_nonempty_performance() {
+    const GROUPS: u32 = 8192;
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("physical backend");
+    assert!(host.translation_caps().is_some_and(|(_, amd)| amd));
+    println!("RUNNING_LANE_PERF_ADAPTER {:?}", host.adapter_name());
+
+    let mut body = vec![
+        0x8000_0000 | 0x0E << 23 | 16 << 16 | EXEC << 8 | u32::from(EXEC),
+        sop1(0x13, 14, 16),
+    ];
+    body.extend(vop3(0x360, 15, v(6), 14));
+    body.push(vop1(0x01, 7, 15));
+    let mut words = vec![
+        vop2(0x25, 6, k(1), 0),
+        vop1(0x01, 7, k(0)),
+        vopc(0xC4, 0, 0),
+        sop1(0x3C, 12, VCC),
+        sopp(0x08, body.len() as i16),
+    ];
+    words.extend(body);
+    words.extend([
+        sop1(0x03, EXEC, 12),
+        vop1(0x01, 14, 17), // group id saved before the descriptor prologue
+        vop2(0x1A, 14, k(9), 14),
+        vop2(0x1A, 15, k(4), 0),
+        vop2(0x25, 15, v(14), 15),
+    ]);
+    for (n, reg) in [7, 6, 0, 0].into_iter().enumerate() {
+        words.extend(store(reg, 15, 4 * n as u32));
+    }
+    let mut native = native_of(&words, false, 32);
+    let StageIo::Cs(ref mut io) = native.io else { unreachable!() };
+    io.rsrc2 |= 1 << 7; // group id x in s5
+    native.code.splice(0..0, sop1(0x03, 17, 5).to_le_bytes());
+    let p = ir::build(&native.code, false, native.vgprs).expect("IR");
+    let st = structure::structure(&p).expect("structure");
+    let needs: Vec<_> = p.blocks.iter().enumerate()
+        .filter(|(_, b)| b.insts.iter().any(|i| i.name() == "v_readlane_b32"))
+        .map(|(b, _)| b).collect();
+    assert_eq!(needs.len(), 1);
+    let wide: HashSet<_> = lower::branches_around(&st, &needs).expect("baseline branches")
+        .into_iter().collect();
+    let narrow: HashSet<_> = lower::lane_op_splits(&p, &st).expect("production proof")
+        .into_iter().collect();
+    assert_eq!(wide.len(), 1);
+    assert!(narrow.is_empty(), "candidate must activate");
+    let shaders = [
+        lowered_on(&native, &p, &wide, 32).expect("baseline lower"),
+        lowered_on(&native, &p, &narrow, 32).expect("candidate lower"),
+    ];
+    assert_ne!(shaders[0].dxil, shaders[1].dxil, "identical generated DXIL");
+    let pipes = shaders.each_ref().map(|shader| host.compute_pipeline(shader).expect("PSO"));
+    let run = |arm: usize, active: u32| {
+        let shader = &shaders[arm];
+        let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+        for u in &shader.user_data {
+            if let (RootType::Constants, 0, 0) = (u.root, u.slot, u.dword) {
+                ud[u.index as usize] = active;
+            }
+        }
+        let (out, ns) = host.dispatch_timed(&pipes[arm].0, &pipes[arm].1, &Dispatch {
+            roots: vec![(0, Root::Constants(ud))],
+            views: &[View::RawUav(GROUPS * 32 * 4)],
+            samplers: &[],
+            groups: [GROUPS, 1, 1],
+        }).expect("timed dispatch");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), (GROUPS * 32 * 4) as usize);
+        for (i, lane_words) in out[0].chunks_exact(4).enumerate() {
+            let lane = (i % 32) as u32;
+            assert_eq!(lane_words, &[u32::from(lane < active), lane + 1, lane, lane],
+                "arm={arm} active={active} group={} lane={lane}", i / 32);
+        }
+        ns
+    };
+    for active in [0, 1, 13, 31, 32] {
+        for arm in [0, 1, 1, 0] { run(arm, active); }
+        for block in 0..7 {
+            let order = if block % 2 == 0 { [0, 1, 0, 0] } else { [0, 0, 1, 0] };
+            let timings: Vec<_> = order.into_iter().map(|arm| run(arm, active)).collect();
+            println!("RUNNING_LANE_PERF active={active} block={block} order={order:?} ns={timings:?}");
+        }
+    }
+    println!("RUNNING_LANE_PERF_COMPLETE groups={GROUPS} cases=5 blocks=7");
+}
