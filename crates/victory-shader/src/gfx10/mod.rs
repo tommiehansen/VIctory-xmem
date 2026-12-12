@@ -48,6 +48,90 @@ pub enum Encoding {
     Scratch,
 }
 
+// MIMG can have up to three extra address dwords. Other decoded
+// instructions need at most three dwords in total.
+const INLINE_WORDS: usize = 5;
+
+#[derive(Clone)]
+enum WordStorage {
+    Inline { words: [u32; INLINE_WORDS], len: u8 },
+    Heap(Vec<u32>),
+}
+
+/// Instruction words stored inline for all current GFX10 encodings.
+/// Longer synthetic instructions retain their complete word sequence.
+#[derive(Clone)]
+pub struct InstructionWords(WordStorage);
+
+impl InstructionWords {
+    fn from_slice(words: &[u32]) -> Self {
+        if words.len() <= INLINE_WORDS {
+            let mut inline = [0; INLINE_WORDS];
+            inline[..words.len()].copy_from_slice(words);
+            Self(WordStorage::Inline { words: inline, len: words.len() as u8 })
+        } else {
+            Self(WordStorage::Heap(words.to_vec()))
+        }
+    }
+
+    fn decode(
+        len: usize,
+        word: impl Fn(usize) -> Result<u32, ShaderError>,
+    ) -> Result<Self, ShaderError> {
+        if len <= INLINE_WORDS {
+            let mut words = [0; INLINE_WORDS];
+            for (i, dst) in words[..len].iter_mut().enumerate() {
+                *dst = word(i)?;
+            }
+            Ok(Self(WordStorage::Inline { words, len: len as u8 }))
+        } else {
+            Ok(Self(WordStorage::Heap((0..len).map(word).collect::<Result<_, _>>()?)))
+        }
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        match &self.0 {
+            WordStorage::Inline { words, len } => &words[..*len as usize],
+            WordStorage::Heap(words) => words,
+        }
+    }
+}
+
+impl std::ops::Deref for InstructionWords {
+    type Target = [u32];
+    fn deref(&self) -> &Self::Target { self.as_slice() }
+}
+
+impl AsRef<[u32]> for InstructionWords {
+    fn as_ref(&self) -> &[u32] { self.as_slice() }
+}
+
+impl From<Vec<u32>> for InstructionWords {
+    fn from(words: Vec<u32>) -> Self {
+        if words.len() <= INLINE_WORDS {
+            Self::from_slice(&words)
+        } else {
+            Self(WordStorage::Heap(words))
+        }
+    }
+}
+
+impl<const N: usize> From<[u32; N]> for InstructionWords {
+    fn from(words: [u32; N]) -> Self { Self::from_slice(&words) }
+}
+
+impl std::fmt::Debug for InstructionWords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl PartialEq for InstructionWords {
+    fn eq(&self, other: &Self) -> bool { self.as_slice() == other.as_slice() }
+}
+
+impl Eq for InstructionWords {}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instruction {
     /// Byte offset in the program.
@@ -55,7 +139,7 @@ pub struct Instruction {
     pub encoding: Encoding,
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
-    pub words: Vec<u32>,
+    pub words: InstructionWords,
     /// [`name`] of `encoding` and `opcode`, resolved once at decode time.
     /// The translator asks about every instruction eight times; the table is
     /// a binary search.
@@ -64,12 +148,12 @@ pub struct Instruction {
 
 impl Instruction {
     /// An instruction of these words, its name resolved.
-    pub fn new(offset: usize, encoding: Encoding, opcode: u16, words: Vec<u32>) -> Self {
+    pub fn new(offset: usize, encoding: Encoding, opcode: u16, words: impl Into<InstructionWords>) -> Self {
         Self {
             offset,
             encoding,
             opcode,
-            words,
+            words: words.into(),
             name: name(encoding, opcode),
         }
     }
@@ -302,7 +386,7 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         offset,
         encoding,
         opcode,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words: InstructionWords::decode(len, word)?,
         name: name(encoding, opcode),
     })
 }
@@ -525,4 +609,35 @@ mod tests {
         // s_cbranch_scc0 into the literal of the s_mov_b32 at 4.
         assert!(decode(&bytes(&[sopp(0x04, 1), 0xBE80_03FF, S_ENDPGM, S_ENDPGM])).is_err());
     }
+    #[test]
+    fn inline_instruction_words_preserve_all_lengths() {
+        for len in 0..=9 {
+            let expected: Vec<u32> = (0..len as u32).map(|i| i ^ 0xfeed_1234).collect();
+            let from_vec = InstructionWords::from(expected.clone());
+            let decoded = InstructionWords::decode(len, |i| Ok(expected[i])).unwrap();
+            assert_eq!(decoded.as_slice(), expected.as_slice());
+            assert_eq!(from_vec, decoded);
+            assert_eq!(decoded.clone(), decoded);
+            assert_eq!(format!("{decoded:?}"), format!("{expected:?}"));
+            assert_eq!(matches!(decoded.0, WordStorage::Inline { .. }), len <= INLINE_WORDS);
+        }
+        let one = Instruction::new(0, Encoding::Sopp, 1, [S_ENDPGM]);
+        assert_eq!(one.words.as_slice(), &[S_ENDPGM]);
+    }
+
+    #[test]
+    fn mimg_preserves_each_extra_address_dword_and_truncation() {
+        for extra in 0..=3u32 {
+            let mut words = vec![0xF080_0F08 | extra << 1, 0x1234_5678];
+            words.extend((0..extra).map(|i| 0x8765_4321 ^ i));
+            let inst = instruction(&bytes(&words), 0).unwrap();
+            assert_eq!(inst.encoding, Encoding::Mimg);
+            assert_eq!(inst.words.as_slice(), words.as_slice());
+            assert!(matches!(inst.words.0, WordStorage::Inline { .. }));
+            for cut in 0..words.len() {
+                assert!(instruction(&bytes(&words[..cut]), 0).is_err());
+            }
+        }
+    }
+
 }
