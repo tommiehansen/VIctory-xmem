@@ -1148,6 +1148,16 @@ pub struct Structured {
 }
 
 impl Structured {
+    /// Prove that a reached block has at least one set bit of this Wave32
+    /// mask, and that every set bit reaches its local defining block.
+    pub(crate) fn proves_nonempty_arriving_mask(&self, block: usize, mask: Value) -> bool {
+        let (Some(&reach), Some(bits)) = (self.reach.get(block), self.mask_bits(mask, None)) else {
+            return false;
+        };
+        reach != Bool::FALSE && bits != Bool::FALSE && self.active.contains(&mask)
+            && self.bools.implies(reach, bits) && self.bools.implies(bits, reach)
+    }
+
     pub(crate) fn mask_bits(&self, low: Value, high: Option<Value>) -> Option<Bool> {
         match high {
             Some(high) => self.paired_masks.get(&(low, high)),

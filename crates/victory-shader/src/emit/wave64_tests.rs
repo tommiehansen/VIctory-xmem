@@ -2280,3 +2280,32 @@ fn running_lane_empty_mask_oracle() {
     }
     println!("RUNNING_LANE_MASK_COMPLETE cases=12");
 }
+
+
+#[test]
+fn running_lane_nonempty_proof_keeps_unknown_masks_wide() {
+    for same_exec in [false, true] {
+        let mut body = vec![
+            0x8000_0000 | 0x0E << 23 | 16 << 16 | EXEC << 8
+                | if same_exec { u32::from(EXEC) } else { 1 },
+            sop1(0x13, 14, 16),
+        ];
+        body.extend(vop3(0x360, 15, v(0), 14));
+        body.push(vop1(0x01, 7, 15));
+        let mut words = vec![
+            vop1(0x01, 7, k(0)),
+            vopc(0xC4, 0, 0),
+            sop1(0x3C, 12, VCC),
+            sopp(0x08, body.len() as i16),
+        ];
+        words.extend(body);
+        words.push(sop1(0x03, EXEC, 12));
+        words.extend(stores([7, 0, 0, 0]));
+        let native = native_of(&words, false, 32);
+        let p = ir::build(&native.code, false, native.vgprs).expect("IR");
+        let st = structure::structure(&p).expect("structure");
+        let wide = lower::lane_op_splits(&p, &st).expect("lane splits");
+        println!("RUNNING_LANE_PROOF same_exec={same_exec} widened={}", wide.len());
+        assert_eq!(wide.len(), usize::from(!same_exec));
+    }
+}

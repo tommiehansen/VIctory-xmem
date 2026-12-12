@@ -1164,8 +1164,26 @@ pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>>
     if lane_ops.is_empty() {
         return Some(Vec::new());
     }
+    let regions = lane_regions(st)?;
+    // Only the isolated, straight-line proof is enabled here. Other branches
+    // retain the original wide policy, including all split console waves.
+    if !p.wave64 && lane_ops.len() == 1 && regions.len() == 1 {
+        let b = lane_ops[0];
+        let (d, region) = &regions[0];
+        if region[b]
+            && region.iter().filter(|&&inside| inside).count() == 1
+            && p.blocks[b].preds.as_slice() == [*d]
+            && matches!(p.blocks[b].exit, Exit::Jump(_))
+            && st.div_loops.is_empty()
+            && matches!(p.blocks[*d].insts.last().map(Inst::name),
+                Some("s_cbranch_execz" | "s_cbranch_execnz"))
+            && proven_nonempty_running_read(p, st, b)
+        {
+            return Some(Vec::new());
+        }
+    }
     let mut out = Vec::new();
-    for (d, region) in lane_regions(st)? {
+    for (d, region) in regions {
         if st.wave_any.get(d).copied().flatten().is_none() {
             continue;
         }
@@ -1174,6 +1192,63 @@ pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>>
         }
     }
     Some(out)
+}
+
+/// A deliberately narrow Wave32 proof. All arriving lanes belong to the
+/// mask, all mask lanes arrive at its writer, and scalar results do not
+/// escape the straight-line block. The selected lane therefore runs the
+/// read, and a reached block cannot have an empty source mask.
+fn proven_nonempty_running_read(p: &Program, st: &Structured, b: usize) -> bool {
+    let block = &p.blocks[b];
+    let [and, ff1, read, mov] = block.insts.as_slice() else {
+        return false;
+    };
+    if and.name() != "s_and_b32" || ff1.name() != "s_ff1_i32_b32"
+        || read.name() != "v_readlane_b32" || mov.name() != "v_mov_b32"
+        || st.guards[b].iter().any(Option::is_some)
+    {
+        return false;
+    }
+    let Fields::Sop { src, .. } = &and.fields else { return false };
+    if !src.iter().any(|op| matches!(op, Operand::Scalar { code: EXEC, .. })) {
+        return false;
+    }
+    let Some(exec) = read.read(Reg::S(EXEC)) else { return false };
+    if and.read(Reg::S(EXEC)) != Some(exec) {
+        return false;
+    }
+    let Some(&(Reg::S(_), mask)) = and.writes.first() else { return false };
+    let Fields::Sop { src, .. } = &ff1.fields else { return false };
+    let Some(Operand::Scalar { code, .. }) = src.first() else { return false };
+    if ff1.read(Reg::S(*code)) != Some(mask)
+        || !st.proves_nonempty_arriving_mask(b, mask)
+    {
+        return false;
+    }
+    let Some(&(Reg::S(_), lane)) = ff1.writes.first() else { return false };
+    let Fields::Valu(v) = &read.fields else { return false };
+    let Some(Operand::Scalar { code, .. }) = v.src.get(1) else { return false };
+    if read.read(Reg::S(*code)) != Some(lane) {
+        return false;
+    }
+    let Some(&(Reg::S(_), value)) = read.writes.first() else { return false };
+    if !mov.reads.iter().any(|&(_, v)| v == value)
+        || !mov.writes.iter().all(|&(reg, _)| matches!(reg, Reg::V(_)))
+    {
+        return false;
+    }
+    // A scalar value changed by the lane branch must not be observed by
+    // lanes that skipped the branch. Reject escaping uses, even phi inputs.
+    let scalar_defs: HashSet<_> = block.insts.iter()
+        .flat_map(|i| i.writes.iter())
+        .filter(|&&(reg, _)| !matches!(reg, Reg::V(_)))
+        .map(|&(_, value)| value)
+        .collect();
+    p.blocks.iter().enumerate().all(|(at, other)| {
+        !other.phis.iter().any(|phi| phi.args.iter().any(|v| scalar_defs.contains(v)))
+            && (at == b || !other.insts.iter()
+                .any(|i| i.reads.iter().any(|&(_, v)| scalar_defs.contains(&v))))
+    })
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
