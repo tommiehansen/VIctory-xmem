@@ -557,6 +557,58 @@ impl Module {
         }
     }
 
+    /// Overapproximation of final i32 byte-address residues, including wrapping arithmetic.
+    /// Unfinished phis and unknown operations deliberately retain all four residues.
+    #[cfg(test)]
+    pub(crate) fn byte_residues(&self, v: V) -> u8 {
+        fn residues(m: &Module, v: V, fuel: &mut u32) -> u8 {
+            const ANY: u8 = 0b1111;
+            if *fuel == 0 { return ANY; }
+            *fuel -= 1;
+            if !matches!(m.types[m.type_of(v).0 as usize], TypeDef::Int(32)) {
+                return ANY;
+            }
+            if let Some(k) = m.int_value(v) { return 1 << (k as u32 & 3); }
+            let V::Inst(i) = v else { return ANY; };
+            match m.insts[i as usize].op {
+                Op::Select(_, t, f) => residues(m, t, fuel) | residues(m, f, fuel),
+                Op::Bin(Bin::Shl, a, b) => {
+                    let Some(k) = m.int_value(b).filter(|k| (0..32).contains(k)) else {
+                        return ANY;
+                    };
+                    let r = residues(m, a, fuel);
+                    let mut out = 0u8;
+                    for x in 0u32..4 {
+                        if r & (1 << x) != 0 { out |= 1 << ((x << k as u32) & 3); }
+                    }
+                    out
+                }
+                Op::Bin(op @ (Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor), a, b) => {
+                    let (a, b) = (residues(m, a, fuel), residues(m, b, fuel));
+                    let mut out = 0u8;
+                    for x in 0u32..4 {
+                        for y in 0u32..4 {
+                            if a & (1 << x) == 0 || b & (1 << y) == 0 { continue; }
+                            let r = match op {
+                                Bin::Add => x.wrapping_add(y),
+                                Bin::Sub => x.wrapping_sub(y),
+                                Bin::Mul => x * y,
+                                Bin::And => x & y,
+                                Bin::Or => x | y,
+                                Bin::Xor => x ^ y,
+                                _ => unreachable!(),
+                            };
+                            out |= 1 << (r & 3);
+                        }
+                    }
+                    out
+                }
+                _ => ANY,
+            }
+        }
+        residues(self, v, &mut 64)
+    }
+
     pub(crate) fn type_of(&self, v: V) -> Ty {
         match v {
             V::Global(i) => self.globals[i as usize].ptr,
@@ -1649,6 +1701,36 @@ mod tests {
             assert!(!m.uniform_user_address(value, Some(user)));
         }
         assert!(!m.uniform_user_address(known, None));
+    }
+
+    #[test]
+    fn final_short_address_residues_are_fail_closed() {
+        let mut m = Module::default();
+        let c = m.new_block();
+        let t = m.int(32);
+        let x = m.undef(t);
+        let one = m.i32(1);
+        let two = m.i32(2);
+        let four = m.i32(4);
+        let max = m.i32(u32::MAX);
+        let sentinel = m.i32(0xffff_fff0);
+        let low = m.bin(c, Bin::And, x, two);
+        let base = m.bin(c, Bin::Mul, x, four);
+        let at = m.bin(c, Bin::Add, base, low);
+        let odd = m.bin(c, Bin::Add, at, one);
+        let wrap = m.bin(c, Bin::Add, max, one);
+        let cond = m.bool(false);
+        let safe = m.select(c, cond, at, sentinel);
+        let unsafe_select = m.select(c, cond, odd, sentinel);
+        let phi = m.phi(c, t);
+        for (v, mask) in [(x, 15), (at, 5), (odd, 10), (wrap, 1),
+            (safe, 5), (unsafe_select, 11), (phi, 15)] {
+            assert_eq!(m.byte_residues(v), mask);
+        }
+        let shifted = m.bin(c, Bin::Shl, x, two);
+        assert_eq!(m.byte_residues(shifted), 1);
+        let opaque = m.bin(c, Bin::UDiv, at, two);
+        assert_eq!(m.byte_residues(opaque), 15);
     }
 
     #[test]

@@ -19622,6 +19622,19 @@ impl<'a> Lower<'a> {
             };
             let h = self.handle(site, src, false, (11 | u, 0))?;
             let byte = self.at(h, byte, bits / 8);
+            // Test-only candidate: prove the final address after base and OOB selection.
+            // Production remains unchanged until actual shader activation and timing qualify it.
+            #[cfg(test)]
+            let nonstraddling = if bits == 16 {
+                let mode = crate::envs::var_os("VICTORY_SHORT_BUFFER_PROBE");
+                if mode.is_some() {
+                    let residues = self.s.m.byte_residues(byte);
+                    eprintln!("SHORT_BUFFER_PROBE store={store} residues={residues:04b}");
+                    mode.is_some_and(|v| v == "candidate") && residues & 8 == 0
+                } else { false }
+            } else { false };
+            #[cfg(not(test))]
+            let nonstraddling = false;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -19649,7 +19662,7 @@ impl<'a> Lower<'a> {
                 };
                 let low = dword(self, aligned);
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
-                if bits == 16 {
+                if bits == 16 && !nonstraddling {
                     let high = dword(self, next);
                     let high = self.s.m.bin(c, Bin::Shl, high, k8);
                     let high = self.s.m.select(c, straddles, high, zero);
@@ -19684,7 +19697,7 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
             }
-            if bits == 16 {
+            if bits == 16 && !nonstraddling {
                 let second = self.begin_guarded(Some(straddles));
                 for (op, x) in [(and, keep_next), (or, set_next)] {
                     let args = [h, op, next, iu, iu, x];
