@@ -2273,8 +2273,14 @@ impl State {
     /// depth plane the draw uses before the pass that gives it its twin's
     /// contents is given them first, and the draw prepared again.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        self.prepare_pipeline(list, indexed, mesh).is_some()
+    }
+
+    /// The admitted base pipeline, valid for this recording operation.
+    /// Keep it distinct from the optional quad variant used by bind().
+    fn prepare_pipeline(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'static HostPipeline> {
         let done = self.prepare_for_once(list, indexed, mesh);
-        if done && self.planes_due(list) {
+        if done.is_some() && self.planes_due(list) {
             return self.prepare_for_once(list, indexed, mesh);
         }
         done
@@ -2366,34 +2372,35 @@ impl State {
         });
     }
 
-    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for_once(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<&'static HostPipeline> {
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
         if crate::pipeline::is_native_graphics(self.pipeline as This)
             && !crate::pipeline::native_bind(self.pipeline as This, || self.bound())
         {
-            return false;
+            return None;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             self.probe(if indexed { "indexed" } else { "draw" });
-            return false;
+            return None;
         };
         if p.compute || p.mesh != mesh {
             once!(
                 mesh,
                 "a draw or mesh dispatch with another kind of pipeline"
             );
-            return false;
+            return None;
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
-        let p = self.quad_pipeline(p);
+        let base = p;
+        let p = self.quad_pipeline(base);
         if !self.bind(list, p, false) {
-            return false;
+            return None;
         }
         let l = &list.list;
         // Vertex buffers the input layout reads.
@@ -2455,7 +2462,7 @@ impl State {
                 },
                 None => {
                     let Some(shadow) = crate::shadow::find(v.address, u64::from(v.size)) else {
-                        return false;
+                        return None;
                     };
                     shadow.refresh(list, v.address, u64::from(v.size));
                     D3D12_INDEX_BUFFER_VIEW {
@@ -2492,7 +2499,7 @@ impl State {
         };
         let settled_state = state | 0;
         if self.settled == (list.epoch(), self.depth, settled_state) {
-            return true;
+            return Some(base);
         }
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
@@ -2503,7 +2510,7 @@ impl State {
             crate::list::ensure_state(list, self.depth as This, state);
         }
         self.settled = (list.epoch(), self.depth, settled_state);
-        true
+        Some(base)
     }
 
     /// A descriptor a shader reads through a table: its host slot made if
@@ -6329,23 +6336,20 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
+        let ran = self.prepare_pipeline(list, false, true).is_some_and(|p| match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
             #[cfg(feature = "diagnostics")]
             self.follow(list, false, "before");
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        list.ran_indirect(
-                            p.pso.as_raw() as usize,
-                            &p.name,
-                            crate::host::indirects::DIRECT,
-                            x,
-                            &self.user,
-                        );
-                    }
+                    list.ran_indirect(
+                        p.pso.as_raw() as usize,
+                        &p.name,
+                        crate::host::indirects::DIRECT,
+                        x,
+                        &self.user,
+                    );
                     // (The host takes 65,535 groups in a dimension: more is
                     // undefined there.)
                     if x > 65_535 {
@@ -6357,18 +6361,16 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     crate::host::rtstamps::draw(list.list.key());
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                        self.tiled(list, p, false, false, None);
-                    }
+                    self.tiled(list, p, false, false, None);
                     unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                     #[cfg(feature = "diagnostics")]
                     drop(_sample);
-                    self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(list, Some(p));
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true
                 }
                 Err(_) => false,
-            };
+            });
         crate::query::drawn(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6561,15 +6563,15 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let ready = self.prepare(list, false);
+        let ready = self.prepare_pipeline(list, false, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
-        let rects = self.topology == RECTANGLES && !self.completes_rects();
+        let rects = self.topology == RECTANGLES && !ready.map_or_else(|| self.completes_rects(), |p| p.rects);
         if rects {
             self.vertex_set = None;
         }
-        let ran = ready && (!rects || self.rectangles(list, vertices, first));
-        if ran {
+        let ran = ready.is_some_and(|p| !rects || self.rectangles(list, vertices, first, p));
+        if let Some(p) = ready.filter(|_| ran) {
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
                 (vertices / 3 * 6, 0)
@@ -6586,16 +6588,14 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::host::rtstamps::draw(list.list.key());
             #[cfg(feature = "diagnostics")]
-            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                self.tiled(list, p, false, false, None);
-            }
+            self.tiled(list, p, false, false, None);
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
             #[cfg(feature = "diagnostics")]
             drop(_sample);
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, Some(p));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         crate::query::drawn(list, ran);
@@ -6614,10 +6614,7 @@ impl State {
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
-        };
+    fn rectangles(&self, list: &HostList, count: u32, first: u32, p: &HostPipeline) -> bool {
         let rects = u64::from(count / 3);
         for slot in 0..32 {
             let elements: Vec<(u32, u32)> = p
@@ -6687,8 +6684,9 @@ impl State {
         if lost {
             once!("indexed rectangles not drawn");
         }
-        let ran = !lost && self.prepare(list, true);
-        if ran {
+        let ready = if lost { None } else { self.prepare_pipeline(list, true, false) };
+        let ran = ready.is_some();
+        if let Some(p) = ready {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             #[cfg(feature = "diagnostics")]
@@ -6699,9 +6697,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::host::rtstamps::draw(list.list.key());
             #[cfg(feature = "diagnostics")]
-            if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
-                self.tiled(list, p, false, true, None);
-            }
+            self.tiled(list, p, false, true, None);
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
@@ -6709,7 +6705,7 @@ impl State {
             list.mark_indexed();
             #[cfg(feature = "diagnostics")]
             drop(_sample);
-            self.drew(list, crate::pipeline::host_pipeline(self.pipeline as This));
+            self.drew(list, Some(p));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         crate::query::drawn(list, ran);
