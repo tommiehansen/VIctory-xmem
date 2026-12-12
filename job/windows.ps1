@@ -1,8 +1,8 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$source_sha = 'b87bb1c10707ee9493292190849cd2e01ec52dbb'
-$root = Join-Path $env:RUNNER_TEMP 'dev46-mesh-interface'
+$source_sha = '92a45590cafb73abcea1dc29d4f9a14bbbbf9de8'
+$root = Join-Path $env:RUNNER_TEMP 'dev46-mesh-rec-order'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -10,7 +10,7 @@ git -C $root config core.autocrlf false
 git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git $source_sha
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $source_sha) { throw 'source mismatch' }
-if ((git -C $root hash-object 'crates/victory-gpu/src/indirect/floor.rs').Trim() -ne 'b8a5a2d7273bc7c526e16226448ced34fad8a25e') { throw 'fixture blob mismatch' }
+if ((git -C $root hash-object 'crates/victory-gpu/src/indirect/floor.rs').Trim() -ne '8417afb2674b5ac39e39c9253d5f94006f0288bd') { throw 'fixture blob mismatch' }
 Push-Location $root
 try {
   & rustc +stable -Vv | Set-Content -Encoding ascii (Join-Path $payload 'rustc.txt')
@@ -26,8 +26,8 @@ try {
   $binary = Join-Path $payload 'victory-gpu.exe'
   Copy-Item $exes[0] $binary
   $tests = & $binary --list
-  if ($LASTEXITCODE -ne 0 -or ($tests -notcontains 'indirect::floor::mesh_interface_recording_ab_aa: test')) { throw 'missing mesh fixture' }
+  if ($LASTEXITCODE -ne 0 -or ($tests -notcontains 'indirect::floor::mesh_rec_interface_recording_ab_aa: test')) { throw 'missing mesh fixture' }
   $tests | Set-Content -Encoding ascii (Join-Path $payload 'tests.txt')
-  Write-Output 'DEV46_MESH_FIXTURE_COMPILE_PASS hardware execution intentionally deferred'
+  Write-Output 'DEV46_REC_ORDER_COMPILE_PASS hardware execution intentionally deferred'
 } finally { Pop-Location }
-@('source=b87bb1c10707ee9493292190849cd2e01ec52dbb','base=fb940ae57d36031be7447fbb34c1a6cfa7e3c5e4','family=mesh-interface-recording-paired-v1','adapter=compile-only-hardware-required') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=92a45590cafb73abcea1dc29d4f9a14bbbbf9de8','base=fb940ae57d36031be7447fbb34c1a6cfa7e3c5e4','family=mesh-rec-interface-recording-paired-v2','adapter=compile-only-hardware-required') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
