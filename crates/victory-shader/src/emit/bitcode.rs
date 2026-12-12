@@ -180,6 +180,21 @@ pub(crate) enum Term {
 
 #[cfg(test)]
 impl Module {
+    pub(crate) fn f64_pair_census(&self) -> (usize, usize) {
+        let mut reductions = 0;
+        let mut barriers = 0;
+        for block in &self.blocks {
+            for &i in &block.body {
+                if let Op::Call(f, _) = &self.insts[i as usize].op {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    reductions += usize::from(name == "dx.op.waveActiveOp.f64");
+                    barriers += usize::from(name == "dx.op.barrier");
+                }
+            }
+        }
+        (reductions, barriers)
+    }
+
     pub(crate) fn test_call_arg(&self, call: V, n: usize) -> Option<V> {
         let V::Inst(i) = call else { return None };
         let Op::Call(_, args) = &self.insts[i as usize].op else {

@@ -120,7 +120,7 @@ enum Val {
 
 #[cfg(test)]
 thread_local! {
-    static F64_PAIR_CENSUS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(super) static F64_PAIR_CENSUS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) struct Lowered {
@@ -21659,6 +21659,7 @@ mod tests {
                 }
                 words.push(S_ENDPGM);
                 super::set_thread_max_wave(Some(host_wave));
+                println!("F64_PAIR_CASE console64={console64} host={host_wave} live={live}");
                 super::F64_PAIR_CENSUS.set(Some(0));
                 let result = lower_group(
                     &words, vec![constants, root(RootType::Table, 4, 1)],
@@ -21671,6 +21672,10 @@ mod tests {
                 assert_eq!(lowered.wave_size, Some(host_wave));
                 assert!(count >= live.count_ones() as usize, "f64 reduction was not recognized");
                 println!("F64_PAIR_CENSUS console64={console64} host={host_wave} live={live} reductions={count} dxil_bytes={}", lowered.dxil.len());
+                if let Some(dir) = std::env::var_os("VICTORY_F64_CENSUS_DIR") {
+                    let path = std::path::PathBuf::from(dir).join(format!("f64-{console64}-{host_wave}-{live}.dxil"));
+                    std::fs::write(path, &lowered.dxil).expect("write census DXIL");
+                }
             }
         }
         println!("F64_PAIR_CENSUS_COMPLETE cases=9");

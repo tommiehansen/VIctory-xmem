@@ -1229,6 +1229,11 @@ impl Shader {
                 }
             }
         }
+        #[cfg(test)]
+        if super::lower::F64_PAIR_CENSUS.get().is_some() {
+            let (reductions, barriers) = self.m.f64_pair_census();
+            println!("F64_PAIR_POSTOPT reductions={reductions} barriers={barriers} passes={passes:#x}");
+        }
         // Unordered views outside pixel and compute programs (memory by
         // address), as DXC counts them: ranges declared below, not views
         // picked from the heap (VIctory a1a2077a).
