@@ -65,6 +65,8 @@ struct PoolCensus {
     room_calls: [std::sync::atomic::AtomicU64; 4],
     max_blocks: std::sync::atomic::AtomicU64,
     room_ns: [std::sync::atomic::AtomicU64; 32],
+    room_ns_by_n: [[std::sync::atomic::AtomicU64; 32]; 4],
+    room_total_ns: std::sync::atomic::AtomicU64,
     wait_ns: [std::sync::atomic::AtomicU64; 32],
     hold_ns: [std::sync::atomic::AtomicU64; 32],
     peak_16ms: std::sync::atomic::AtomicU64,
@@ -203,11 +205,15 @@ pub(crate) fn line(frames: f64) {
     let room_calls = std::array::from_fn::<_, 4, _>(|i| c.room_calls[i].swap(0, Relaxed));
     let max_blocks = c.max_blocks.swap(0, Relaxed);
     let room = std::array::from_fn::<_, 32, _>(|i| c.room_ns[i].swap(0, Relaxed));
+    let room_total_ns = c.room_total_ns.swap(0, Relaxed);
+    let by_n: [[u64; 32]; 4] = std::array::from_fn(|n| std::array::from_fn(|i| c.room_ns_by_n[n][i].swap(0, Relaxed)));
     let wait = std::array::from_fn::<_, 32, _>(|i| c.wait_ns[i].swap(0, Relaxed));
     let hold = std::array::from_fn::<_, 32, _>(|i| c.hold_ns[i].swap(0, Relaxed));
     let peak_16ms = c.peak_16ms.swap(0, Relaxed);
     tracing::info!(
-        frames, calls, placed, peak_16ms, max_blocks,
+        frames, calls, placed, peak_16ms, max_blocks, room_total_ns,
+        room_p95_by_n = ?by_n.map(|h| percentile_upper_ns(&h, 95)),
+        room_p99_by_n = ?by_n.map(|h| percentile_upper_ns(&h, 99)),
         room_n1 = room_calls[0], room_n2 = room_calls[1],
         room_n3 = room_calls[2], room_n4 = room_calls[3],
         room_p95_upper_ns = percentile_upper_ns(&room, 95),
@@ -268,9 +274,11 @@ impl Pool {
             let c = pool_census();
             if (1..=4).contains(&n) {
                 c.room_calls[(n - 1) as usize].fetch_add(1, Relaxed);
+                census_sample(&c.room_ns_by_n[(n - 1) as usize], elapsed);
             }
             c.max_blocks.fetch_max(self.blocks.len() as u64, Relaxed);
             census_sample(&c.room_ns, elapsed);
+            c.room_total_ns.fetch_add(elapsed.as_nanos() as u64, Relaxed);
         }
         found
     }
@@ -693,4 +701,93 @@ mod room_profile_tests {
 			}
 		}
 	}
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod allocation_burst_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+
+    fn live_exact(held: &[ID3D12Resource]) {
+        let guard = POOL.lock().unwrap();
+        let pool = guard.as_ref().unwrap();
+        let mut occupied = vec![0u64; pool.blocks.len()];
+        for (_, block, first, n) in pool.live.values() {
+            assert!(*block < occupied.len() && *n >= 1 && *first + *n <= SLOTS);
+            let bits = mask(*first, *n);
+            assert_eq!(occupied[*block] & bits, 0, "overlapping pool slots");
+            occupied[*block] |= bits;
+        }
+        for (block, used) in pool.blocks.iter().zip(occupied) {
+            assert_eq!(block.used, used);
+        }
+        for buffer in held {
+            assert!(pool.live.contains_key(&(buffer.as_raw() as usize)));
+        }
+        let mut ranges: Vec<_> = held.iter().map(|b| unsafe {
+            let at = b.GetGPUVirtualAddress();
+            assert_ne!(at, 0);
+            (at, at + b.GetDesc().Width)
+        }).collect();
+        ranges.sort_unstable();
+        assert!(ranges.windows(2).all(|p| p[0].1 <= p[1].0), "overlapping live GPU addresses");
+    }
+
+    fn reclaim() {
+        POOL.lock().unwrap().as_mut().unwrap().reclaim();
+    }
+
+    #[test]
+    #[ignore = "physical D3D12 allocation activation census"]
+    fn dev8_actual_allocation_bursts() {
+        assert!(census_enabled() && on());
+        let host = crate::host::host().expect("D3D12 host");
+        let device = &host.device;
+        let c = pool_census();
+        let mut total = 0u64;
+        for (resident, burst) in [(128usize, 16usize), (512, 64), (2048, 256)] {
+            let mut held: Vec<_> = (0..resident).map(|_| buffer(device, SLOT).expect("resident buffer")).collect();
+            // fragment live heaps while retaining genuine D3D12 resources
+            let mut index = 0usize;
+            held.retain(|_| { index += 1; index % 4 != 0 });
+            reclaim();
+            live_exact(&held);
+            for _ in 0..4 {
+                line(1.0);
+                let before = c.calls.load(Relaxed);
+                let room_before = c.room_total_ns.load(Relaxed);
+                let begin = Instant::now();
+                let mut new = Vec::with_capacity(burst);
+                for i in 0..burst {
+                    let slots = if i % 4 == 0 { 1 + (i / 4 % 4) as u64 } else { 1 };
+                    new.push(buffer(device, slots * SLOT).expect("placed burst buffer"));
+                }
+                let elapsed = begin.elapsed();
+                let room_ns = c.room_total_ns.load(Relaxed) - room_before;
+                assert_eq!(c.calls.load(Relaxed) - before, burst as u64);
+                assert!(room_ns > 0);
+                held.extend(new);
+                live_exact(&held);
+                held.truncate(held.len() - burst);
+                reclaim();
+                live_exact(&held);
+                let counts: [u64; 4] = std::array::from_fn(|n| c.room_calls[n].load(Relaxed));
+                let p95: [u64; 4] = std::array::from_fn(|n| percentile_upper_ns(&std::array::from_fn(|i| c.room_ns_by_n[n][i].load(Relaxed)), 95));
+                let p99: [u64; 4] = std::array::from_fn(|n| percentile_upper_ns(&std::array::from_fn(|i| c.room_ns_by_n[n][i].load(Relaxed)), 99));
+                let lock_wait: [u64; 32] = std::array::from_fn(|i| c.wait_ns[i].load(Relaxed));
+                let lock_hold: [u64; 32] = std::array::from_fn(|i| c.hold_ns[i].load(Relaxed));
+                println!("DEV8_ACTUAL_BURST resident={} burst={} elapsed_ns={} room_ns={} peak_16ms={} max_blocks={} room_calls={:?} p95={:?} p99={:?} wait95={} wait99={} hold95={} hold99={} exact=1",
+                    resident, burst, elapsed.as_nanos(), room_ns, c.peak_16ms.load(Relaxed), c.max_blocks.load(Relaxed), counts, p95, p99,
+                    percentile_upper_ns(&lock_wait, 95), percentile_upper_ns(&lock_wait, 99), percentile_upper_ns(&lock_hold, 95), percentile_upper_ns(&lock_hold, 99));
+                total += burst as u64;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(held);
+            reclaim();
+            assert_eq!(census().1, 0);
+        }
+        assert_eq!(total, 1344);
+        println!("DEV8_ACTUAL_BURST_PASS allocations={total}");
+    }
 }
