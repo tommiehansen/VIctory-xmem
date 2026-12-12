@@ -3635,7 +3635,7 @@ fn packed_i16_native_timing() {
     };
     let xor = |dst: u32, a: u32, b: u32| 0x1d << 25 | dst << 17 | b << 9 | (256 + a);
     let groups = 512u32;
-    let repeats = 512u32;
+    let repeats = 4096u32;
     for (name, ops) in [
         ("mad", vec![0;64]), ("mul",vec![1;64]),
         ("mad_u",vec![9;64]),
@@ -3673,7 +3673,7 @@ fn packed_i16_native_timing() {
             lower::TEST_PACKED_I16.set(old);
             shader
         }).collect();
-        assert_eq!(shaders[0].dxil == shaders[1].dxil, !ops.iter().any(|&op| matches!(op,0|1|9)), "activation {name}");
+        assert_eq!(shaders[0].dxil == shaders[1].dxil, !ops.iter().any(|&op| matches!(op,0|1)), "activation {name}");
         let pipes: Vec<_> = shaders.iter().map(|shader| host.compute_pipeline(shader).expect("packed timing PSO")).collect();
         let run = |arm: usize, count: u32| {
             let shader = &shaders[arm];

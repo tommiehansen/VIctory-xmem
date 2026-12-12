@@ -16466,7 +16466,7 @@ impl<'a> Lower<'a> {
                 }
                 self.s
                     .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-            } else if packed_i16_probe_enabled() && matches!(op, "mul_lo_u16" | "mad_i16" | "mad_u16") {
+            } else if packed_i16_probe_enabled() && matches!(op, "mul_lo_u16" | "mad_i16") {
                 self.s.flags |= flags::NATIVE_LOW_PRECISION;
                 let i16t = self.s.m.int(16);
                 let a = self.s.m.cast(c, Cast::Trunc, xs[0], i16t);
