@@ -2496,11 +2496,13 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
             elapsed
         };
         if benchmark {
-            for draws in [draw_count, 1500] {
+            let screen = std::env::var("VICTORY_DEV66_SCREEN").as_deref() == Ok("1");
+            let loads: &[u32] = if screen { &[32] } else { &[draw_count, 1500] };
+            for &draws in loads {
                 for bits in [5u32, 10, 15] {
                     let fields = std::array::from_fn(|i| if bits & (1<<i) != 0 { all } else { all & !static_mask });
                     for baseline in [true, false] { render(fields, baseline, draws); }
-                    for block in 0..6 {
+                    for block in 0..if screen { 1 } else { 6 } {
                         let arms = if block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
                         for (leg, arm) in arms.into_iter().enumerate() {
                             let actual = if block >= 4 { 0 } else { arm };
