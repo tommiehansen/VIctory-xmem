@@ -1,18 +1,19 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
-  "baseline": "f202962206f2358774eabf53eaac09efaf7dfd40",
-  "candidate": "b7f1e6c98ea3e15078cf0acae8a11d16c231fdde",
-  "test_family": "semantic-gpu-memory-upload-reuse-full-ci-v1",
+  "baseline": "c47316b5a63097c78dfa2a7841691941f5759600",
+  "candidate": "0f60444667b9f2dc63fec6c576a71066023acb27",
+  "test_family": "semantic-gpu-memory-module6-resident-v1",
   "fixture_blobs": {
-    "crates/victory-gpu/src/host.rs": "b3de01fc793d4c6b6a320f443d45c425adab12ac",
-    "crates/victory-gpu/src/host/upload_pool.rs": "10d947c629d03bfc4b8764ac22f49a0f956de7de",
-    "crates/victory-gpu/src/waits.rs": "cc79089328cb72a5dde5665fdc4fd67be9a488d7",
-    "crates/victory-gpu/src/indirect/batch.rs": "3ff49f38db521a8502dad086f5dfb857469989fb",
-    "crates/victory-gpu/src/hwrt.rs": "3ad043afc8edcb41939c703646d52ffdc642605f"
+    "crates/victory-gpu/src/compression.rs": "45d3786e08630a05d7445999f4d8f99d1411c052",
+    "crates/victory-gpu/src/compression/resident.rs": "91f149139779686821f9a0984353e7e96fda44d9",
+    "crates/victory-gpu/src/compression/resident_policy.rs": "eac624fab65229e66b40c64c2963e068745f3326",
+    "crates/victory-gpu/src/compression/resident_proof.rs": "d37e83e446a6536e8f68f5513981f3a3baa6425c",
+    "crates/victory-gpu/src/hwrt.rs": "9404fca2d3f2d8e628d67c6e5ac813d1c7781a9f",
+    "crates/victory-gpu/src/shadow.rs": "3ed42258ecdf482fc84bdf93e1624980668bc576"
   },
   "inputs": {
-    "job/windows.ps1": "53f554793767f376bfeea07fee9b54becedc419c"
+    "job/windows.ps1": "83aa55397fd549092bf48178784ef74140418c91"
   },
   "diagnostic_only": false,
-  "scope": "Full upstream MSVC victory-gpu unit suite + 5 upload_pool unit tests on b7f1e6c."
+  "scope": "Full upstream MSVC victory-gpu unit suite + Module 6 WARP production encode/materialize & budget/policy checks + RX 9060 XT test binary export."
 }
