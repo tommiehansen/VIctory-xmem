@@ -500,6 +500,9 @@ impl<W: Work> Lane<W> {
         // can go with it. (Nobody else takes anything out, and what comes in
         // goes to the end.)
         let cross_queue = cross_queue_join();
+        #[cfg(feature = "diagnostics")]
+        let mut census = join_opportunity::begin(!cross_queue, number == first && !forced
+            && entry.what.runs() && !entry.what.has_ask());
         let mut queues: Vec<usize> = vec![entry.queue];
         let mut cur_queue = entry.queue;
         let mut blocked: Vec<usize> = Vec::new();
@@ -576,6 +579,10 @@ impl<W: Work> Lane<W> {
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(census) = census.as_mut() {
+                        census.taken(run);
+                    }
                     mark = mark.max(theirs);
                     if !queues.contains(&queue) {
                         queues.push(queue);
@@ -612,6 +619,16 @@ impl<W: Work> Lane<W> {
         if runs > 0 {
             let floor = {
                 let state = self.lock();
+                #[cfg(feature = "diagnostics")]
+                if let Some(census) = census.as_mut() {
+                    let head = state.items.front().filter(|e| e.number < limit);
+                    census.observe(runs, head.map(|e| {
+                        if e.what.shows() { 1 }
+                        else if e.queue == cur_queue { 2 }
+                        else if e.what.folded() || e.what.has_ask() || !e.what.runs() { 3 }
+                        else { 4 }
+                    }).unwrap_or(0));
+                }
                 queues.iter().map(|&q| state.floor(q)).max().unwrap_or(0)
             };
             entry.what.marked(mark.max(floor));
@@ -627,6 +644,10 @@ impl<W: Work> Lane<W> {
         self.moved.notify_all();
         if runs > 0 {
             W::submitted(units);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(census) = census {
+            census.finish();
         }
         true
     }
@@ -1938,5 +1959,71 @@ mod dr20_queued_fence_lifetime {
             assert_eq!(slot::<extern "system" fn(This)->u32>(object,0x10)(object),0);
         }
         assert!(wait_owners>=2 && signal_owners>=2,"asynchronous queued work owns no fence reference");
+    }
+}
+
+
+#[cfg(feature = "diagnostics")]
+mod join_opportunity {
+    use std::cell::RefCell;
+    use std::sync::OnceLock;
+
+    #[derive(Clone, Copy, Default)]
+    struct Totals {
+        submissions: u64,
+        runs: u64,
+        run_only: u64,
+        heads: [u64; 5],
+        possible_cross: u64,
+    }
+
+    thread_local! {
+        static TOTALS: RefCell<Totals> = RefCell::new(Totals::default());
+    }
+
+    pub(super) struct Census {
+        run_only: bool,
+        observed: Option<(usize, usize)>,
+    }
+
+    pub(super) fn begin(off: bool, run_only: bool) -> Option<Census> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !off || !*ON.get_or_init(|| std::env::var("VICTORY_JOIN_OPPORTUNITY_CENSUS").as_deref() == Ok("1")) {
+            return None;
+        }
+        Some(Census { run_only, observed: None })
+    }
+
+    impl Census {
+        pub(super) fn taken(&mut self, run: bool) {
+            self.run_only &= run;
+        }
+
+        // Head classes are observations, not proof of disjoint GPU access.
+        pub(super) fn observe(&mut self, runs: usize, class: usize) {
+            self.observed = Some((runs, class));
+        }
+
+        pub(super) fn finish(self) {
+            let Some((runs, class)) = self.observed else { return; };
+            let report = TOTALS.with_borrow_mut(|t| {
+                t.submissions += 1;
+                t.runs += runs as u64;
+                t.run_only += u64::from(self.run_only);
+                t.heads[class] += 1;
+                t.possible_cross += u64::from(self.run_only && class == 4);
+                (t.submissions == 1 || t.submissions % 1024 == 0).then_some(*t)
+            });
+            if let Some(t) = report {
+                tracing::info!(
+                    thread = ?std::thread::current().id(),
+                    submissions = t.submissions, runs = t.runs, run_only = t.run_only,
+                    no_head = t.heads[0], present = t.heads[1], same_queue = t.heads[2],
+                    other_nonrun = t.heads[3], other_run = t.heads[4],
+                    possible_cross = t.possible_cross,
+                    "cross queue join opportunity census (off; upper bound only)"
+                );
+            }
+        }
     }
 }
