@@ -1,0 +1,11 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
+  "candidate": "042698e8d79e562e0955c380ded515283e3a9a65",
+  "diagnostic_only": true,
+  "profile": "diag-fast-correctness-v1",
+  "inputs": {
+    "job/windows.ps1": "b6cd728a81de7cfecd2e48433f2cdbb5478f8aab",
+    "job/windows-fast-correctness": "626799f0f85326a8c1fc522db584e86cdfccd51f"
+  }
+}
