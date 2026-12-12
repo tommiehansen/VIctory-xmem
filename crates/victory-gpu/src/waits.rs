@@ -133,6 +133,8 @@ impl Asked {
             return Asked::ALL;
         }
         let mut asked = 0u32;
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let mut pairs = pair_census::begin();
         for g in 0..count as usize {
             let group = unsafe { groups.cast::<Group>().add(g).read_unaligned() };
             let stride = match group.kind {
@@ -150,6 +152,10 @@ impl Asked {
                 #[cfg(all(windows, feature = "diagnostics"))]
                 seen(group.kind, scope);
                 let w = waited(group.kind, scope);
+                #[cfg(all(windows, feature = "diagnostics"))]
+                if let Some(pairs) = pairs.as_mut() {
+                    pairs.add(group.kind, scope, w);
+                }
                 asked |= w;
                 if w != 0 && group.kind != BUFFER {
                     // Pure shader UAV -> UAV barriers (`0x10 -> 0x10` across shader
@@ -187,6 +193,10 @@ impl Asked {
                     asked |= FINAL;
                 }
             }
+        }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if let Some(pairs) = pairs {
+            pairs.finish(Asked(asked));
         }
         Asked(asked)
     }
@@ -1429,6 +1439,178 @@ fn copy_clear_census_distinguishes_execution_and_visibility() {
                 assert_eq!(write[7], !other && dirty & COPIES == 0);
                 assert_eq!(write[8], ran & COPIES != 0 && dirty & COPIES == 0);
                 assert_eq!(mixed[7], read[7] && (ran | dirty) & CLEARS == 0);
+            }
+        }
+    }
+}
+
+
+#[cfg(all(windows, feature = "diagnostics"))]
+mod pair_census {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::OnceLock;
+
+    #[derive(Default)]
+    pub(super) struct Pairs {
+        scopes: u64,
+        excluded: bool,
+        war: u16,
+        memory: u16,
+        write_after: u8,
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct Totals {
+        calls: u64,
+        eligible: u64,
+        multi_scope: u64,
+        wider: u64,
+        war_extra: u64,
+        memory_extra: u64,
+        write_after_extra: u64,
+        exact_war_edges: u64,
+        exact_memory_edges: u64,
+    }
+
+    thread_local! {
+        static TOTALS: RefCell<Totals> = RefCell::new(Totals::default());
+    }
+
+    pub(super) fn begin() -> Option<Pairs> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        (*ON.get_or_init(|| std::env::var("VICTORY_BARRIER_PAIR_CENSUS").as_deref() == Ok("1")))
+            .then(Pairs::default)
+    }
+
+    // One bit per producer-consumer pair, in CS / non-pixel / pixel order.
+    fn edges(before: u8, after: u8) -> u16 {
+        let mut result = 0u16;
+        for stage in 0..3 {
+            if before & (1 << stage) != 0 {
+                result |= u16::from(after & SHADERS) << (3 * stage);
+            }
+        }
+        result
+    }
+
+    impl Pairs {
+        pub(super) fn add(&mut self, kind: u32, scope: Scope, word: u32) {
+            self.scopes += 1;
+            // Deliberately only classify concrete shader buffer scopes.
+            // Global, texture, unknown, indirect and release scopes stay excluded.
+            const SYNC: u32 = 0x8 | 0x10 | 0x80;
+            const BITS: u32 = EXEC_MASK | WRITE_MASK | AFTER_MASK | AFTER_WRITE;
+            let concrete = |sync: u32, access: u32| {
+                sync != 0 && sync & !SYNC == 0 && matches!(access, 0x10 | 0x80)
+            };
+            if kind != BUFFER || word & !BITS != 0
+                || !concrete(scope.sync_before, scope.access_before)
+                || !concrete(scope.sync_after, scope.access_after) {
+                self.excluded = true;
+                return;
+            }
+            if word == 0 {
+                return;
+            }
+            let asked = Asked(word);
+            let after = asked.after_stages();
+            self.war |= edges(asked.war(), after);
+            self.memory |= edges(asked.writes(), after);
+            if asked.after_writes() {
+                self.write_after |= after;
+            }
+        }
+
+        #[cfg(test)]
+        fn filtered_extras(&self, asked: Asked, ran: u8, dirty: u8) -> Option<(u32, u32)> {
+            self.extras(asked)?;
+            let after = asked.after_stages();
+            Some((
+                (edges(asked.war() & ran, after) & !self.war).count_ones(),
+                (edges(asked.writes() & dirty, after) & !self.memory).count_ones(),
+            ))
+        }
+
+        fn extras(&self, asked: Asked) -> Option<(u32, u32, u32)> {
+            if self.excluded || self.scopes == 0 {
+                return None;
+            }
+            let after = asked.after_stages();
+            Some((
+                (edges(asked.war(), after) & !self.war).count_ones(),
+                (edges(asked.writes(), after) & !self.memory).count_ones(),
+                if asked.after_writes() { (after & !self.write_after).count_ones() } else { 0 },
+            ))
+        }
+
+        pub(super) fn finish(self, asked: Asked) {
+            let extra = self.extras(asked);
+            let report = TOTALS.with_borrow_mut(|t| {
+                t.calls += 1;
+                if let Some((war, memory, access)) = extra {
+                    t.eligible += 1;
+                    t.multi_scope += u64::from(self.scopes > 1);
+                    t.wider += u64::from(war != 0 || memory != 0 || access != 0);
+                    t.war_extra += u64::from(war);
+                    t.memory_extra += u64::from(memory);
+                    t.write_after_extra += u64::from(access);
+                    t.exact_war_edges += u64::from(self.war.count_ones());
+                    t.exact_memory_edges += u64::from(self.memory.count_ones());
+                }
+                (t.calls == 1 || t.calls % 1024 == 0).then_some(*t)
+            });
+            if let Some(t) = report {
+                tracing::info!(
+                    thread = ?std::thread::current().id(),
+                    calls = t.calls, eligible = t.eligible, multi_scope = t.multi_scope,
+                    wider = t.wider, war_extra = t.war_extra, memory_extra = t.memory_extra,
+                    write_after_extra = t.write_after_extra,
+                    exact_war_edges = t.exact_war_edges, exact_memory_edges = t.exact_memory_edges,
+                    "barrier pair census (guest scopes, before host dirty filtering; upper bound)"
+                );
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn scope(before: u32, after: u32, access_before: u32, access_after: u32) -> Scope {
+            Scope { sync_before: before, sync_after: after, access_before, access_after }
+        }
+
+        #[test]
+        fn pair_census_separates_war_memory_and_access() {
+            let mut p = Pairs::default();
+            let a = scope(0x80, 0x10, 0x10, 0x80);
+            let b = scope(0x10, 0x80, 0x80, 0x10);
+            let (wa, wb) = (waited(BUFFER, a), waited(BUFFER, b));
+            p.add(BUFFER, a, wa);
+            assert_eq!(p.extras(Asked(wa)), Some((0, 0, 0)));
+            p.add(BUFFER, b, wb);
+            assert_eq!(p.extras(Asked(wa | wb)), Some((1, 1, 1)));
+            p.add(BUFFER, b, wb);
+            assert_eq!(p.extras(Asked(wa | wb)), Some((1, 1, 1)));
+            let both = Asked(wa | wb);
+            assert_eq!(p.filtered_extras(both, 0, 0), Some((0, 0)));
+            assert_eq!(p.filtered_extras(both, SHADERS, 0), Some((1, 0)));
+            assert_eq!(p.filtered_extras(both, 0, SHADERS), Some((0, 1)));
+            assert_eq!(p.filtered_extras(both, SHADERS, SHADERS), Some((1, 1)));
+            p.add(GLOBAL, b, waited(GLOBAL, b));
+            assert_eq!(p.filtered_extras(both, SHADERS, SHADERS), None);
+            assert_eq!(p.extras(Asked(wa | wb)), None);
+        }
+
+        #[test]
+        fn pair_census_excludes_unknown_and_release_scopes() {
+            for s in [scope(0x80, 0, 0x10, 0x80), scope(1, 0x80, 0x10, 0x10),
+                      scope(0x80, 0x800, 0x10, 0x200)] {
+                let mut p = Pairs::default();
+                let w = waited(BUFFER, s);
+                p.add(BUFFER, s, w);
+                assert_eq!(p.extras(Asked(w)), None);
             }
         }
     }
