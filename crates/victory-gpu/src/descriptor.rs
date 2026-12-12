@@ -1111,9 +1111,21 @@ struct WaitingSlots {
     index: Option<std::collections::BTreeSet<u64>>,
 }
 
+#[cfg(all(windows, test))]
+thread_local! {
+    static WAITING_TEST_BASELINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 #[cfg(windows)]
 impl WaitingSlots {
     fn insert(&mut self, handle: u64) {
+        #[cfg(test)]
+        if WAITING_TEST_BASELINE.get() {
+            if !self.handles.contains(&handle) {
+                self.handles.push(handle);
+            }
+            return;
+        }
         const INDEX_AT: usize = 64;
         if let Some(index) = &mut self.index {
             if index.insert(handle) {
@@ -1332,8 +1344,14 @@ pub(crate) fn make_waiting() {
     if made.is_empty() {
         return;
     }
-    made.sort_unstable();
-    made.dedup();
+    #[cfg(test)]
+    let baseline = WAITING_TEST_BASELINE.get();
+    #[cfg(not(test))]
+    let baseline = false;
+    if !baseline {
+        made.sort_unstable();
+        made.dedup();
+    }
     #[cfg(feature = "diagnostics")]
     let mut census = waiting_census::begin(true);
     #[cfg(feature = "diagnostics")]
@@ -1342,6 +1360,10 @@ pub(crate) fn make_waiting() {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "diagnostics")]
         let acquired = census.as_ref().and_then(|sample| sample.acquired());
+        if baseline {
+            made.sort_unstable();
+            made.dedup();
+        }
         let pending = take_waiting_for(&mut waiting, made);
         #[cfg(feature = "diagnostics")]
         {
@@ -2619,6 +2641,74 @@ mod dev68_waiting_descriptor_fixture {
         }
     }
 
+    struct RestoreBaseline;
+    impl Drop for RestoreBaseline {
+        fn drop(&mut self) { WAITING_TEST_BASELINE.set(false); }
+    }
+
+    fn trial(heap: &Heap, slots: usize, repeats: usize, seed: usize, baseline: bool) -> (u64, u64, u64, u64) {
+        WAITING_TEST_BASELINE.set(baseline);
+        let _restore = RestoreBaseline;
+        let null = std::ptr::null();
+        assert!(WAITING.lock().unwrap().is_empty());
+        let textures: Vec<_> = (0..4).map(|_| Texture::new()).collect();
+        let stale = Texture::new();
+        let handles: Vec<_> = (0..slots * textures.len())
+            .map(|i| heap.handle(i as u32).unwrap()).collect();
+        // same deterministic permutation on both arms
+        let order: Vec<_> = (0..handles.len()).map(|i| {
+            (i * if seed == 0 { 1 } else { 17 } + seed * 13) % handles.len()
+        }).collect();
+        let before = waiting_census::test_counts();
+        let started = Instant::now();
+        for _ in 0..repeats {
+            for &i in &order {
+                create_srv(null, textures[i % textures.len()].0, null, handles[i]);
+            }
+        }
+        let register_ns = started.elapsed().as_nanos().max(1) as u64;
+        {
+            let waiting = WAITING.lock().unwrap();
+            for (i, texture) in textures.iter().enumerate() {
+                let expected: Vec<_> = order.iter().filter(|&&j| j % textures.len() == i)
+                    .map(|&j| handles[j]).collect();
+                let entry = waiting.get(&(texture.0 as usize)).expect("actual wait_for activation");
+                assert_eq!(entry.handles, expected);
+                assert_eq!(entry.index.is_some(), !baseline && slots > 64);
+            }
+        }
+        // preserve an overwritten slot until its new texture materializes
+        let overwritten = handles[0];
+        create_srv(null, stale.0, null, overwritten);
+        for texture in &textures {
+            crate::resource::host_copy(texture.0).expect("materialize");
+            assert!(!crate::resource::host_waits(texture.0));
+        }
+        let started = Instant::now();
+        make_waiting();
+        let drain_ns = started.elapsed().as_nanos().max(1) as u64;
+        {
+            let waiting = WAITING.lock().unwrap();
+            for texture in &textures { assert!(!waiting.contains_key(&(texture.0 as usize))); }
+            assert_eq!(waiting.get(&(stale.0 as usize)).unwrap().handles, [overwritten]);
+        }
+        assert_eq!(view(overwritten), Some(View::Shader(stale.0 as usize, None)));
+        for (i, &handle) in handles.iter().enumerate().skip(1) {
+            assert_eq!(view(handle), Some(View::Shader(textures[i % textures.len()].0 as usize, None)));
+        }
+        let after = waiting_census::test_counts();
+        let announced: [u64; 8] = std::array::from_fn(|i| after[0][i].saturating_sub(before[0][i]));
+        let drained: [u64; 8] = std::array::from_fn(|i| after[1][i].saturating_sub(before[1][i]));
+        assert!(announced[0] >= handles.len() as u64);
+        assert!(drained[4] >= textures.len() as u64);
+        assert_eq!(drained[5], handles.len() as u64);
+        crate::resource::host_copy(stale.0).expect("materialize replacement");
+        make_waiting();
+        for handle in handles { create_srv(null, null, null, handle); }
+        assert!(WAITING.lock().unwrap().is_empty());
+        (register_ns, drain_ns, announced[0], announced[1])
+    }
+
     #[test]
     #[ignore = "exclusive real descriptor mirror and texture creation fixture"]
     fn dev68_waiting_descriptor_activation() {
@@ -2626,63 +2716,24 @@ mod dev68_waiting_descriptor_fixture {
         crate::host::host().expect("D3D12 host");
         let heap = canon_heap(4096).expect("canonical heap");
         heap.host().expect("host heap");
-        let null = std::ptr::null();
         for slots in [16usize, 64, 256, 1024] {
             for repeats in [1usize, 4] {
-                assert!(WAITING.lock().unwrap().is_empty());
-                let textures: Vec<_> = (0..4).map(|_| Texture::new()).collect();
-                let stale = Texture::new();
-                let handles: Vec<_> = (0..slots * textures.len())
-                    .map(|i| heap.handle(i as u32).unwrap()).collect();
-                let before = waiting_census::test_counts();
-                let started = Instant::now();
-                for _ in 0..repeats {
-                    for (i, &handle) in handles.iter().enumerate() {
-                        create_srv(null, textures[i % textures.len()].0, null, handle);
+                for seed in 0..2 {
+                    // alternate ABBA/BAAB; AA uses baseline on every leg.
+                    let _ = trial(heap, slots, repeats, seed, true);
+                    let _ = trial(heap, slots, repeats, seed, false);
+                    for block in 0..6 {
+                        let aa = block >= 4;
+                        let arms = if block % 2 == 0 { [false, true, true, false] }
+                            else { [true, false, false, true] };
+                        for (leg, arm) in arms.into_iter().enumerate() {
+                            let (register_ns, drain_ns, calls, duplicates) =
+                                trial(heap, slots, repeats, seed, aa || !arm);
+                            println!("DEV68_PAIR slots={slots} repeats={repeats} seed={seed} block={block} family={} leg={leg} candidate={} register_ns={register_ns} drain_ns={drain_ns} calls={calls} duplicates={duplicates} exact=1",
+                                if aa { "aa" } else { "ab" }, usize::from(arm));
+                        }
                     }
                 }
-                let register_ns = started.elapsed().as_nanos();
-                {
-                    let waiting = WAITING.lock().unwrap();
-                    for (i, texture) in textures.iter().enumerate() {
-                        let expected: Vec<_> = handles.iter().skip(i).step_by(textures.len()).copied().collect();
-                        let entry = waiting.get(&(texture.0 as usize)).expect("actual wait_for activation");
-                        assert_eq!(entry.handles, expected);
-                        assert_eq!(entry.index.is_some(), slots > 64);
-                    }
-                }
-                // A slot rewritten before a texture is materialized must not be remade for its old texture.
-                let overwritten = handles[0];
-                create_srv(null, stale.0, null, overwritten);
-                for texture in &textures {
-                    crate::resource::host_copy(texture.0).expect("materialize");
-                    assert!(!crate::resource::host_waits(texture.0));
-                }
-                let started = Instant::now();
-                make_waiting();
-                let drain_ns = started.elapsed().as_nanos();
-                {
-                    let waiting = WAITING.lock().unwrap();
-                    for texture in &textures { assert!(!waiting.contains_key(&(texture.0 as usize))); }
-                    assert_eq!(waiting.get(&(stale.0 as usize)).unwrap().handles, [overwritten]);
-                }
-                assert_eq!(view(overwritten), Some(View::Shader(stale.0 as usize, None)));
-                for (i, &handle) in handles.iter().enumerate().skip(1) {
-                    assert_eq!(view(handle), Some(View::Shader(textures[i % textures.len()].0 as usize, None)));
-                }
-                let after = waiting_census::test_counts();
-                let announced: [u64; 8] = std::array::from_fn(|i| after[0][i].saturating_sub(before[0][i]));
-                let drained: [u64; 8] = std::array::from_fn(|i| after[1][i].saturating_sub(before[1][i]));
-                assert!(announced[0] >= handles.len() as u64);
-                assert!(drained[4] >= textures.len() as u64);
-                assert_eq!(drained[5], handles.len() as u64);
-                println!("DEV68_ACTIVATION slots={slots} repeats={repeats} resources=4 handles={} calls={} duplicates={} over_64={} drain_calls={} drain_handles={} register_ns={register_ns} drain_ns={drain_ns} sampled_lock_ns={} exact=1",
-                    handles.len(), announced[0], announced[1], announced[2], drained[0], drained[5], announced[7]);
-                // Finish the replacement, then clear the descriptors before the resources die.
-                crate::resource::host_copy(stale.0).expect("materialize replacement");
-                make_waiting();
-                for handle in handles { create_srv(null, null, null, handle); }
-                assert!(WAITING.lock().unwrap().is_empty());
             }
         }
     }
