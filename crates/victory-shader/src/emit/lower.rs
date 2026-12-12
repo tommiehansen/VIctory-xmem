@@ -6599,9 +6599,9 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let x = self.as_int(f);
         let mask = k(self, 0x7FFF_FFFF);
-        let a = self.s.m.bin(c, Bin::And, x, mask);
+        let magnitude = self.s.m.bin(c, Bin::And, x, mask);
         let top = k(self, 0x477F_F000);
-        let a = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[a, top]);
+        let a = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[magnitude, top]);
         let k23 = k(self, 23);
         let n = self.s.m.bin(c, Bin::LShr, a, k23);
         let low = k(self, 113);
@@ -6616,9 +6616,9 @@ impl<'a> Lower<'a> {
         let h = self.s.m.bin(c, Bin::Mul, n, step);
         let h = self.s.m.bin(c, Bin::Add, h, sum);
         let infinity = k(self, 0x7F80_0000);
-        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, magnitude, infinity);
         let k13 = k(self, 13);
-        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let payload = self.s.m.bin(c, Bin::LShr, magnitude, k13);
         let quiet = k(self, 0x200);
         let payload = self.s.m.bin(c, Bin::Or, payload, quiet);
         let nan_bias = k(self, F16_RNE_K.wrapping_sub(0x38000));
