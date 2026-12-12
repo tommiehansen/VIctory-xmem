@@ -827,6 +827,8 @@ pub(crate) fn count_opt(kind: usize) {
 
 #[cfg(windows)]
 pub(crate) fn opt_line(frames: f64, compute_joints: f64, skipped_joints: f64) {
+    #[cfg(feature = "diagnostics")]
+    copy_clear_census_line();
     let c = OPT_COUNTS
         .each_ref()
         .map(|v| v.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
@@ -845,6 +847,59 @@ pub(crate) fn opt_line(frames: f64, compute_joints: f64, skipped_joints: f64) {
             skipped_joints,
         );
     }
+}
+
+// these observations are not proof that copy or clear work is absent.
+#[cfg(feature = "diagnostics")]
+static COPY_CLEAR_CENSUS: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+#[cfg(feature = "diagnostics")]
+fn copy_clear_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_COPY_CLEAR_CENSUS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn copy_clear_flags(asked: Asked, ran: u8, dirty: u8, other: bool) -> [bool; 9] {
+    let copy_mem = asked.copy_before_write();
+    let copy_war = asked.copy_before() && !copy_mem;
+    let clear = asked.clear_uav_before();
+    let no_copy_mem = copy_mem && dirty & COPIES == 0;
+    let no_copy_war = copy_war && ran & COPIES == 0;
+    let no_clear = clear && (ran | dirty) & CLEARS == 0;
+    [
+        copy_mem, copy_war, clear, no_copy_mem, no_copy_war, no_clear,
+        (copy_mem || copy_war || clear) && !other,
+        (copy_mem || copy_war || clear) && !other
+            && (!copy_mem || no_copy_mem) && (!copy_war || no_copy_war)
+            && (!clear || no_clear),
+        copy_mem && ran & COPIES != 0 && dirty & COPIES == 0,
+    ]
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn copy_clear_census(asked: Asked, ran: u8, dirty: u8, other: bool) {
+    if !copy_clear_census_on() || !asked.named() {
+        return;
+    }
+    for (count, flag) in COPY_CLEAR_CENSUS.iter().zip(copy_clear_flags(asked, ran, dirty, other)) {
+        if flag {
+            count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn copy_clear_census_line() {
+    if !copy_clear_census_on() {
+        return;
+    }
+    let c = COPY_CLEAR_CENSUS.each_ref().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed));
+    tracing::info!(
+        "copy clear census: copy_mem={} copy_war={} clear={} copy_mem_no_tracked_dirty={} copy_war_no_tracked_ran={} clear_no_tracked_work={} sole_copy_clear={} sole_no_tracked_work={} copy_mem_ran_without_dirty={}",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8],
+    );
 }
 
 #[cfg(windows)]

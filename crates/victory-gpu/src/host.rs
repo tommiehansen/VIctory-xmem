@@ -1676,6 +1676,8 @@ pub(crate) struct HostList {
     had_indexed: std::sync::atomic::AtomicBool,
     /// Whether this list recorded any indirect execution since reset.
     had_indirect: std::sync::atomic::AtomicBool,
+    #[cfg(feature = "diagnostics")]
+    joint_observed_stages: AtomicU32,
     /// Whether this list recorded any host HWRT acceleration-structure build or copy since reset.
     had_hwrt_build: std::sync::atomic::AtomicBool,
     /// The title command list type (0 direct, 2 compute).
@@ -2254,6 +2256,56 @@ pub(crate) fn note_same_queue_joint_skipped() {
     JOINTS_SKIPPED.fetch_add(1, Ordering::Relaxed);
 }
 
+// these counts describe observations, not proof that earlier GPU work is absent.
+#[cfg(feature = "diagnostics")]
+static JOINT_CENSUS: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+#[cfg(feature = "diagnostics")]
+fn joint_census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_JOINT_STAGE_CENSUS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn observe_joint_boundary(before: &[&HostList], after: &[&HostList]) {
+    let stages = |lists: &[&HostList]| lists.iter().fold(0u32, |bits, list| {
+        bits | list.joint_observed_stages.load(Ordering::Relaxed)
+    });
+    let b = stages(before);
+    let a = stages(after);
+    let compute = u32::from(crate::waits::COMPUTE);
+    let known_before = !before.is_empty();
+    let known_after = !after.is_empty();
+    let no_before = known_before && b & (compute | (compute << 8)) == 0;
+    let no_after = known_after && a & (compute | (compute << 8)) == 0;
+    let indirect = before.iter().chain(after).any(|l| l.had_indirect());
+    let hwrt = before.iter().chain(after).any(|l| l.had_hwrt_build());
+    let prelude = before.iter().chain(after).any(|l| l.has_prelude_copies());
+    let flags = [
+        true, no_before, no_after, no_before && no_after,
+        known_before && b & (compute << 8) == 0, indirect, hwrt, prelude,
+        !known_before || !known_after,
+    ];
+    for (count, flag) in JOINT_CENSUS.iter().zip(flags) {
+        if flag {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn joint_census_line() {
+    if !joint_census_on() {
+        return;
+    }
+    let counts = JOINT_CENSUS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "joint stage census: boundaries={} no_observed_compute_before={} no_observed_compute_after={} both={} no_observed_compute_dirty_before={} indirect={} hwrt={} pending_prelude_hint={} empty_side={}",
+        counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], counts[6], counts[7], counts[8],
+    );
+}
+
 /// Summary of work before and after a joined submission boundary.
 #[derive(Clone, Copy)]
 struct JointBefore {
@@ -2281,6 +2333,10 @@ impl JointBefore {
     };
 
     fn between(before: &[&HostList], after: &[&HostList]) -> Self {
+        #[cfg(feature = "diagnostics")]
+        if joint_census_on() {
+            observe_joint_boundary(before, after);
+        }
         if before.is_empty() {
             return Self {
                 before_draws: true,
@@ -4648,6 +4704,8 @@ fn late_line(frames: f64) {
     let compute_joints = JOINTS_COMPUTE.swap(0, Ordering::Relaxed) as f64 / frames;
     let skipped_joints = JOINTS_SKIPPED.swap(0, Ordering::Relaxed) as f64 / frames;
     crate::waits::opt_line(frames, compute_joints, skipped_joints);
+    #[cfg(feature = "diagnostics")]
+    joint_census_line();
     {
         let r: Vec<f64> = RELAY_STATS
             .iter()
@@ -5073,6 +5131,8 @@ impl Host {
                 had_draws: std::sync::atomic::AtomicBool::new(false),
                 had_indexed: std::sync::atomic::AtomicBool::new(false),
                 had_indirect: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "diagnostics")]
+                joint_observed_stages: AtomicU32::new(0),
                 had_hwrt_build: std::sync::atomic::AtomicBool::new(false),
                 title_kind: std::sync::atomic::AtomicU8::new(0),
                 uav_ring_segs: std::sync::atomic::AtomicU8::new(0),
@@ -6329,6 +6389,8 @@ impl HostList {
         self.had_draws.store(false, Ordering::Relaxed);
         self.had_indexed.store(false, Ordering::Relaxed);
         self.had_indirect.store(false, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        self.joint_observed_stages.store(0, Ordering::Relaxed);
         self.had_hwrt_build.store(false, Ordering::Relaxed);
         // What a list that was not closed still holds back goes with it.
         self.list.forget();
@@ -6409,6 +6471,8 @@ impl HostList {
     /// allowing pure-RAW barriers to skip unnecessary stage flushes and WAR-only
     /// barriers to skip L2 invalidation.
     pub(crate) fn ran_stages(&self, ran: u8, dirty: u8) {
+        #[cfg(feature = "diagnostics")]
+        self.observe_joint_stages(ran, dirty);
         if ran != 0 {
             self.ran
                 .fetch_or(pack_consumers(ran, crate::waits::SHADERS), Ordering::Relaxed);
@@ -6432,6 +6496,8 @@ impl HostList {
 
     /// Records a pure buffer or non-renderable texture copy (never writes CB/DB).
     pub(crate) fn ran_buf_copy(&self) {
+        #[cfg(feature = "diagnostics")]
+        self.observe_joint_stages(crate::waits::COPIES, crate::waits::COPIES);
         let bits = pack_consumers(crate::waits::COPIES, crate::waits::SHADERS);
         self.ran.fetch_or(bits, Ordering::Relaxed);
         self.dirty.fetch_or(bits, Ordering::Relaxed);
@@ -6456,10 +6522,21 @@ impl HostList {
     /// Host-owned compute pass that writes only buffers (never storage render
     /// targets): marks `ran` and `dirty` without setting `tex_dirty`.
     pub(crate) fn ran_buf_only(&self, stages: u8) {
+        #[cfg(feature = "diagnostics")]
+        self.observe_joint_stages(stages, stages);
         if stages != 0 {
             let bits = pack_consumers(stages, crate::waits::SHADERS);
             self.ran.fetch_or(bits, Ordering::Relaxed);
             self.dirty.fetch_or(bits, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn observe_joint_stages(&self, ran: u8, dirty: u8) {
+        if joint_census_on() {
+            self.joint_observed_stages.fetch_or(
+                u32::from(ran) | (u32::from(dirty) << 8), Ordering::Relaxed,
+            );
         }
     }
 

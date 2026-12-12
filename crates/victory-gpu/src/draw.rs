@@ -578,6 +578,48 @@ struct Window {
 /// The most records clamped in one pass ([`windows`]).
 const WINDOW_MOST: u64 = 64;
 
+// metadata only: never retain or execute from the discarded scratch buffer.
+#[cfg(feature = "diagnostics")]
+struct DiscardedWindow {
+    copy: u64,
+    kind: u32,
+    stride: u32,
+    step: u32,
+    base: u64,
+    records: u32,
+    reason: usize,
+    epoch: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+impl DiscardedWindow {
+    fn matches(&self, copy: u64, kind: u32, stride: u32, offset: u64) -> bool {
+        self.copy == copy && self.kind == kind && self.stride == stride
+            && self.step != 0 && offset >= self.base
+            && (offset - self.base) % u64::from(self.step) == 0
+            && (offset - self.base) / u64::from(self.step) < u64::from(self.records)
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static WINDOW_DISCARDED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+#[cfg(feature = "diagnostics")]
+fn window_census_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_SURVIVAL_CENSUS").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+fn window_census_line() {
+    if !window_census_on() { return; }
+    let c = WINDOW_DISCARDED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        "window survival census: discarded_dispatch={} mesh={} draw={} indexed={} matching_dispatch={} mesh={} draw={} indexed={} matching_unchanged_epoch={} existing_hits={}",
+        c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9],
+    );
+}
+
 /// The records clamped when the title walks its records `step` bytes apart
 /// ([`Window`]): how far apart they are taken and how many, for a record of
 /// `stride` bytes with `left` bytes from it to its buffer's end
@@ -720,6 +762,8 @@ fn in_place_indirect(arguments: u64, kind: u32) {
 /// With the frame line: indirect executions with arguments in place per
 /// frame over `frames`, and the ranges most of them came from.
 pub(crate) fn in_place_indirect_line(frames: f64) {
+    #[cfg(feature = "diagnostics")]
+    window_census_line();
     #[cfg(feature = "diagnostics")]
     crate::indirect::batch::line(frames);
     #[cfg(feature = "diagnostics")]
@@ -960,6 +1004,8 @@ pub(crate) struct State {
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
+    #[cfg(feature = "diagnostics")]
+    discarded_window: Option<DiscardedWindow>,
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
@@ -5765,6 +5811,8 @@ impl State {
 
     fn dispatch_now(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
         // It may write the arguments a window holds clamped.
+        #[cfg(feature = "diagnostics")]
+        self.observe_discarded_window(list, 0);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -6555,6 +6603,8 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        #[cfg(feature = "diagnostics")]
+        self.observe_discarded_window(list, 1);
         self.window = None;
         if self.masked_out() {
             crate::query::drawn(list, true);
@@ -6787,6 +6837,8 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        #[cfg(feature = "diagnostics")]
+        self.observe_discarded_window(list, 2);
         self.window = None;
         if self.masked_out() {
             crate::query::drawn(list, true);
@@ -6907,6 +6959,8 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        #[cfg(feature = "diagnostics")]
+        self.observe_discarded_window(list, 3);
         self.window = None;
         if self.masked_out() {
             crate::query::drawn(list, true);
@@ -7056,6 +7110,8 @@ impl State {
     /// If the copy ran on our compute copy shader (`clobbered_compute`), force
     /// the next draw/dispatch to rebind its host pipeline and compute root state.
     pub(crate) fn copied(&mut self, clobbered_compute: bool) {
+        #[cfg(feature = "diagnostics")]
+        { self.discarded_window = None; }
         self.window = None;
         self.clear_builder_hazards(0);
         if self.batch.take().is_some() {
@@ -7068,7 +7124,21 @@ impl State {
         }
     }
 
+    #[cfg(feature = "diagnostics")]
+    fn observe_discarded_window(&mut self, list: &HostList, reason: usize) {
+        if !window_census_on() { return; }
+        self.discarded_window = self.window.as_ref().map(|w| {
+            WINDOW_DISCARDED[reason].fetch_add(1, Ordering::Relaxed);
+            DiscardedWindow {
+                copy: w.copy, kind: w.kind, stride: w.stride, step: w.step,
+                base: w.base, records: w.records, reason, epoch: list.epoch(),
+            }
+        });
+    }
+
     pub(crate) fn synced(&mut self, stages: u8) {
+        #[cfg(feature = "diagnostics")]
+        { self.discarded_window = None; }
         if stages & crate::waits::COMPUTE != 0 {
             self.clear_builder_hazards(2);
         }
@@ -7082,6 +7152,8 @@ impl State {
     /// real RAW/WAW memory barrier; `finals` if it names indirect arguments
     /// final ([`crate::waits::Asked::finals`]).
     pub(crate) fn group_synced(&mut self, stages: u8, writes: u8, finals: bool) {
+        #[cfg(feature = "diagnostics")]
+        { self.discarded_window = None; }
         use crate::indirect::batch;
         if writes & crate::waits::COMPUTE != 0 {
             self.clear_builder_hazards(2);
@@ -7413,8 +7485,20 @@ impl State {
             && !p.stages.iter().any(|stage| stage.translated().stores);
         // Another host list (a new one after a cut, or this one after its
         // reset) has another scratch buffer, or this one's with old bytes.
-        if !windowed || list.first_use(WINDOW_USE) {
+        let window_reset = !windowed || list.first_use(WINDOW_USE);
+        if window_reset {
             self.window = None;
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(discarded) = self.discarded_window.take() {
+            if !window_reset && batch.is_none()
+                && discarded.matches(args.id(), kind, stride, offset)
+            {
+                WINDOW_DISCARDED[4 + discarded.reason].fetch_add(1, Ordering::Relaxed);
+                if discarded.epoch == list.epoch() {
+                    WINDOW_DISCARDED[8].fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
         let same = |w: &Window| w.copy == args.id() && w.kind == kind && w.stride == stride;
         let hit = self
@@ -7426,6 +7510,10 @@ impl State {
                     && (offset - w.base) / u64::from(w.step) < u64::from(w.records)
             })
             .map(|w| (w.scratch.clone(), offset - w.base, w.step, false));
+        #[cfg(feature = "diagnostics")]
+        if hit.is_some() && window_census_on() {
+            WINDOW_DISCARDED[9].fetch_add(1, Ordering::Relaxed);
+        }
         // The scratch buffer of the clamped record, where it is there, the
         // bytes from one record to the next there, and whether a clamp pass
         // was recorded for this execution.
