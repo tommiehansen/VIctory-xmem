@@ -1101,8 +1101,32 @@ impl View {
 /// They are made when the texture is: translated shaders index the heap
 /// directly, so a slot is not always made again by the draw that reads it.
 #[cfg(windows)]
-static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
+static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, WaitingSlots>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(windows)]
+#[derive(Default)]
+struct WaitingSlots {
+    handles: Vec<u64>,
+    index: Option<std::collections::BTreeSet<u64>>,
+}
+
+#[cfg(windows)]
+impl WaitingSlots {
+    fn insert(&mut self, handle: u64) {
+        const INDEX_AT: usize = 64;
+        if let Some(index) = &mut self.index {
+            if index.insert(handle) {
+                self.handles.push(handle);
+            }
+        } else if !self.handles.contains(&handle) {
+            self.handles.push(handle);
+            if self.handles.len() > INDEX_AT {
+                self.index = Some(self.handles.iter().copied().collect());
+            }
+        }
+    }
+}
 
 /// Textures given their host copy since [`make_waiting`] last ran.
 #[cfg(windows)]
@@ -1231,17 +1255,15 @@ fn textures_replaced(batch: Vec<(usize, u64, bool)>) {
 
 #[cfg(windows)]
 fn take_waiting_for(
-    waiting: &mut std::collections::BTreeMap<usize, Vec<u64>>,
-    mut made: Vec<usize>,
+    waiting: &mut std::collections::BTreeMap<usize, WaitingSlots>,
+    made: Vec<usize>,
 ) -> Vec<(usize, Vec<u64>)> {
-    made.sort_unstable();
-    made.dedup();
     let mut out = Vec::new();
     for resource in made {
-        if let Some(handles) = waiting.remove(&resource)
-            && !handles.is_empty()
+        if let Some(slots) = waiting.remove(&resource)
+            && !slots.handles.is_empty()
         {
-            out.push((resource, handles));
+            out.push((resource, slots.handles));
         }
     }
     out
@@ -1259,10 +1281,8 @@ fn wait_for(resource: usize, handle: u64) -> Option<This> {
     let many = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         let slots = waiting.entry(resource).or_default();
-        if !slots.contains(&handle) {
-            slots.push(handle);
-        }
-        slots.len() > MOST
+        slots.insert(handle);
+        slots.handles.len() > MOST
     };
     // Only materialize eagerly on >64 waiting slots for textures the title
     // fills from RAM. Targets/depth/UAVs made before any pass renders or writes
@@ -1287,10 +1307,12 @@ pub(crate) fn make_waiting() {
     if !replaced.is_empty() {
         textures_replaced(replaced);
     }
-    let made = take_made_late(&MADE_LATE, &MADE_LATE_PENDING);
+    let mut made = take_made_late(&MADE_LATE, &MADE_LATE_PENDING);
     if made.is_empty() {
         return;
     }
+    made.sort_unstable();
+    made.dedup();
     let pending = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         take_waiting_for(&mut waiting, made)
@@ -2211,17 +2233,42 @@ mod tests {
     #[test]
     fn take_waiting_for_dedups_and_batches_removals() {
         let mut waiting = std::collections::BTreeMap::new();
-        waiting.insert(10usize, vec![100u64, 104]);
-        waiting.insert(20usize, vec![]);
-        waiting.insert(30usize, vec![300u64]);
-        waiting.insert(40usize, vec![400u64]);
-
-        let taken = take_waiting_for(&mut waiting, vec![30, 10, 30, 20, 99, 10]);
+        for (resource, handles) in [(10usize, vec![100u64, 104]), (20, vec![]),
+            (30, vec![300]), (40, vec![400])] {
+            let slots = waiting.entry(resource).or_insert_with(WaitingSlots::default);
+            for handle in handles { slots.insert(handle); }
+        }
+        let mut made = vec![30, 10, 30, 20, 99, 10];
+        made.sort_unstable();
+        made.dedup();
+        let taken = take_waiting_for(&mut waiting, made);
         assert_eq!(taken, vec![(10, vec![100, 104]), (30, vec![300])]);
         assert!(!waiting.contains_key(&10));
         assert!(!waiting.contains_key(&20));
         assert!(!waiting.contains_key(&30));
-        assert_eq!(waiting.get(&40), Some(&vec![400]));
+        assert_eq!(waiting.get(&40).unwrap().handles, vec![400]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn waiting_slot_index_preserves_unique_order_and_eager_boundary() {
+        let mut slots = WaitingSlots::default();
+        for n in (0..64u64).rev() {
+            slots.insert(n);
+            slots.insert(n);
+        }
+        assert_eq!(slots.handles.len(), 64);
+        assert!(slots.index.is_none());
+        slots.insert(64);
+        assert_eq!(slots.handles.len(), 65);
+        assert!(slots.index.is_some());
+        for n in 0..1024u64 {
+            slots.insert(n);
+            slots.insert(n);
+        }
+        let expected: Vec<_> = (0..64u64).rev().chain(64..1024).collect();
+        assert_eq!(slots.handles, expected);
+        assert_eq!(slots.index.as_ref().unwrap().len(), 1024);
     }
 
     #[cfg(windows)]
