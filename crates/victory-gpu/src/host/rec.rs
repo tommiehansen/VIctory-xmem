@@ -30,6 +30,8 @@ pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] =
 
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
+    list1: std::sync::OnceLock<ID3D12GraphicsCommandList1>,
+    list2: std::sync::OnceLock<ID3D12GraphicsCommandList2>,
     list5: std::sync::OnceLock<Option<ID3D12GraphicsCommandList5>>,
     list6: std::sync::OnceLock<ID3D12GraphicsCommandList6>,
     precise: std::sync::OnceLock<Option<ID3D12GraphicsCommandList7>>,
@@ -49,6 +51,8 @@ impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
         Self {
             list,
+            list1: std::sync::OnceLock::new(),
+            list2: std::sync::OnceLock::new(),
             list5: std::sync::OnceLock::new(),
             list6: std::sync::OnceLock::new(),
             precise: std::sync::OnceLock::new(),
@@ -121,6 +125,28 @@ impl Rec {
         unsafe {
             list.RSSetShadingRate(rate, combiners.map(|c| c.as_ptr()));
         }
+    }
+
+    // preserve the settling semantics of the original casts, including failure.
+    fn cached_interface<'a, T: windows::core::Interface>(
+        &'a self, cache: &'a std::sync::OnceLock<T>,
+    ) -> Option<&'a T> {
+        use windows::core::Interface;
+        self.settle();
+        if let Some(list) = cache.get() {
+            return Some(list);
+        }
+        let list = self.list.cast::<T>().ok()?;
+        let _ = cache.set(list);
+        cache.get()
+    }
+
+    pub(crate) fn depth_bounds_interface(&self) -> Option<&ID3D12GraphicsCommandList1> {
+        self.cached_interface(&self.list1)
+    }
+
+    pub(crate) fn immediate_interface(&self) -> Option<&ID3D12GraphicsCommandList2> {
+        self.cached_interface(&self.list2)
     }
 
     /// Retains the mesh interface for this list's lifetime, across resets.
