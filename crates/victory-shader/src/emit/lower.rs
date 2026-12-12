@@ -120,6 +120,7 @@ enum Val {
 
 #[cfg(test)]
 thread_local! {
+    static F64_PAIR_PROTOTYPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static F64_PAIR_CENSUS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
@@ -3388,14 +3389,43 @@ impl<'a> Lower<'a> {
 
     /// An instruction inside a whole-wave section: the values that leave
     /// the section are made from what the simulation found them to be.
-    fn section_inst(&mut self, b: usize, i: usize, start: usize) {
+    fn section_inst(
+        &mut self, b: usize, i: usize, start: usize,
+        pair: &mut Option<(Value, Value, Value, bool, usize, (V, V))>,
+    ) {
         const UNKNOWN: Why = "a whole-wave section step the simulation does not follow";
         let inst = &self.x.p.blocks[b].insts[i];
         for &(_, w) in &inst.writes {
             let val = if self.idx.section_out.contains(&w) {
                 let shape = self.idx.sections[&b][&start].shapes.get(&w).copied();
                 let own = self.own_bits.totals.contains(&w);
-                match shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own)) {
+                let previous = pair.take();
+                #[cfg(test)]
+                let reuse = F64_PAIR_PROTOTYPE.get();
+                #[cfg(not(test))]
+                let reuse = false;
+                let result = if reuse && !self.local
+                    && self.exchange.as_ref().is_some_and(|(_, small, _)| !*small)
+                    && let Some(super::wave::Shape::ActiveF64(lo, hi, mask, high)) = shape
+                {
+                    if let Some((pl, ph, pm, upper, at, (low, high_word))) = previous
+                        && (pl, ph, pm) == (lo, hi, mask)
+                        && upper != high && at == self.cur
+                    {
+                        Ok(if high { high_word } else { low })
+                    } else {
+                        let at = self.cur;
+                        self.active_f64_pair(lo, hi, mask).map(|(low, high_word)| {
+                            if at == self.cur {
+                                *pair = Some((lo, hi, mask, high, at, (low, high_word)));
+                            }
+                            if high { high_word } else { low }
+                        })
+                    }
+                } else {
+                    shape.ok_or(UNKNOWN).and_then(|sh| self.shape(sh, own))
+                };
+                match result {
                     Ok(x) => Val::I32(x),
                     Err(why) => Val::Missing(why),
                 }
@@ -3611,6 +3641,10 @@ impl<'a> Lower<'a> {
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
     /// returning the low (`!high`) or high (`high`) 32-bit word.
     fn active_f64_sum(&mut self, lo: Value, hi: Value, mask: Value, high: bool) -> Result<V, Why> {
+        self.active_f64_pair(lo, hi, mask).map(|(low, upper)| if high { upper } else { low })
+    }
+
+    fn active_f64_pair(&mut self, lo: Value, hi: Value, mask: Value) -> Result<(V, V), Why> {
         #[cfg(test)]
         F64_PAIR_CENSUS.with(|count| {
             if let Some(n) = count.get() { count.set(Some(n + 1)); }
@@ -3682,7 +3716,7 @@ impl<'a> Lower<'a> {
             r_lo = self.s.m.extract(c, split, 0);
             r_hi = self.s.m.extract(c, split, 1);
         }
-        Ok(if high { r_hi } else { r_lo })
+        Ok((r_lo, r_hi))
     }
 
     /// The sum of two 16-bit floats (the low halves of `a` and `b`) as the console's
@@ -3992,8 +4026,9 @@ impl<'a> Lower<'a> {
                     .and_then(|s| s.get(&i))
                     .map(|s| s.end)
                 {
+                    let mut pair = None;
                     for j in i + 1..end {
-                        self.section_inst(b, j, i);
+                        self.section_inst(b, j, i, &mut pair);
                     }
                     i = end;
                     continue;
@@ -21658,27 +21693,39 @@ mod tests {
                     words.extend([0x7E00_0207, 0xE070_1004, 0x8002_0005]);
                 }
                 words.push(S_ENDPGM);
-                super::set_thread_max_wave(Some(host_wave));
-                println!("F64_PAIR_CASE console64={console64} host={host_wave} live={live}");
-                super::F64_PAIR_CENSUS.set(Some(0));
-                let result = lower_group(
-                    &words, vec![constants, root(RootType::Table, 4, 1)],
-                    vec![buffer], console64, [if console64 {64} else {32}, 1, 1],
-                );
-                let count = super::F64_PAIR_CENSUS.replace(None).unwrap();
-                super::set_thread_max_wave(None);
-                let lowered = result.unwrap_or_else(|e| panic!("console64={console64} host={host_wave} live={live}: {e}"));
-                assert!(lowered.wave_ops);
-                assert_eq!(lowered.wave_size, Some(host_wave));
-                assert!(count >= live.count_ones() as usize, "f64 reduction was not recognized");
-                println!("F64_PAIR_CENSUS console64={console64} host={host_wave} live={live} reductions={count} dxil_bytes={}", lowered.dxil.len());
-                if let Some(dir) = std::env::var_os("VICTORY_F64_CENSUS_DIR") {
-                    let path = std::path::PathBuf::from(dir).join(format!("f64-{console64}-{host_wave}-{live}.dxil"));
-                    std::fs::write(path, &lowered.dxil).expect("write census DXIL");
+                let mut baseline = None;
+                for enabled in [false, true] {
+                    super::set_thread_max_wave(Some(host_wave));
+                    println!("F64_PAIR_CASE console64={console64} host={host_wave} live={live} enabled={enabled}");
+                    super::F64_PAIR_PROTOTYPE.set(enabled);
+                    super::F64_PAIR_CENSUS.set(Some(0));
+                    let result = lower_group(
+                        &words, vec![constants, root(RootType::Table, 4, 1)],
+                        vec![buffer], console64, [if console64 {64} else {32}, 1, 1],
+                    );
+                    let count = super::F64_PAIR_CENSUS.replace(None).unwrap();
+                    super::F64_PAIR_PROTOTYPE.set(false);
+                    super::set_thread_max_wave(None);
+                    let lowered = result.unwrap_or_else(|e| panic!("console64={console64} host={host_wave} live={live}: {e}"));
+                    assert!(lowered.wave_ops);
+                    assert_eq!(lowered.wave_size, Some(host_wave));
+                    let changed = console64 && host_wave == 32 && live == 3;
+                    assert_eq!(count, if enabled && changed {1} else {live.count_ones() as usize});
+                    if enabled {
+                        let before: &Vec<u8> = baseline.as_ref().unwrap();
+                        assert_eq!(before == &lowered.dxil, !changed);
+                    } else {
+                        baseline = Some(lowered.dxil.clone());
+                    }
+                    println!("F64_PAIR_CENSUS console64={console64} host={host_wave} live={live} enabled={enabled} reductions={count} dxil_bytes={}", lowered.dxil.len());
+                    if let Some(dir) = std::env::var_os("VICTORY_F64_CENSUS_DIR") {
+                        let path = std::path::PathBuf::from(dir).join(format!("f64-{console64}-{host_wave}-{live}-{enabled}.dxil"));
+                        std::fs::write(path, &lowered.dxil).expect("write census DXIL");
+                    }
                 }
             }
         }
-        println!("F64_PAIR_CENSUS_COMPLETE cases=9");
+        println!("F64_PAIR_CENSUS_COMPLETE cases=18");
     }
 
     #[test]
