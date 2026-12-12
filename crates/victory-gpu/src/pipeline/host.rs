@@ -2267,6 +2267,27 @@ float main(float4 pos : SV_Position, uint sample_id : SV_SampleIndex) : SV_Targe
     #[test]
     #[ignore = "requires WARP and SDK dxc"]
     fn b9_nonuniform_sample_mask_selector_exact() {
+        b9_nonuniform_draws(&[4, 2, 8], 1);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires D3D12, SDK dxc and VICTORY_PSO_READINESS_CENSUS=1"]
+    fn dev66_actual_draw_readiness_census() {
+        use super::super::make::readiness_census::snapshot;
+        assert_eq!(std::env::var("VICTORY_PSO_READINESS_CENSUS").as_deref(), Ok("1"));
+        let before = snapshot(0);
+        // 4 static masks * 14 partial patterns * 32 actual draws per list.
+        b9_nonuniform_draws(&[4], 32);
+        let after = snapshot(0);
+        let d: [u64; 10] = std::array::from_fn(|i| after[i] - before[i]);
+        assert_eq!(d[0], 4 * 14 * 32, "actual draw scopes");
+        assert!(d[2] >= d[0], "readiness calls reached");
+        println!("DEV66_DRAW_CENSUS operations={} multi={} calls={} ready={} pending={} refused={} repeat_ready={} repeat_pending={} resolved_between={} pending_ns={}",
+            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9]);
+    }
+
+    fn b9_nonuniform_draws(sample_counts: &[u32], draw_count: u32) {
         let host = host().expect("WARP host");
         let device = &host.device;
         let dxc = dxc().expect("SDK dxc");
@@ -2319,7 +2340,7 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
         g.rasterizer.MultisampleEnable = true.into();
         g.targets.NumRenderTargets = 1;
         g.targets.RTFormats[0] = DXGI_FORMAT_R32_FLOAT;
-        for samples in [4u32, 2, 8] {
+        for &samples in sample_counts {
         let mut quality = D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS {
             Format: DXGI_FORMAT_R32_FLOAT, SampleCount: samples,
             Flags: D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE, NumQualityLevels: 0,
@@ -2391,7 +2412,9 @@ float main(float4 pos : SV_Position, out uint coverage : SV_Coverage) : SV_Targe
                 list.list.RSSetViewports(&[vp]);
                 list.list.RSSetScissorRects(&[rect]);
                 // The actual draw path selects the variant and binds its root constants.
-                state.draw(&list, 3, 1, 0, 0);
+                for _ in 0..draw_count {
+                    state.draw(&list, 3, 1, 0, 0);
+                }
                 let moved = crate::host::transition;
                 list.list.ResourceBarrier(&[moved(&color, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE)]);
                 list.list.ResolveSubresource(&resolved, 0, &color, 0, DXGI_FORMAT_R32_FLOAT);

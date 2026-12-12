@@ -1460,6 +1460,15 @@ pub(crate) mod readiness_census {
         static TOTALS: RefCell<[Totals; 5]> = RefCell::new([Totals::default(); 5]);
     }
 
+    #[cfg(test)]
+    pub(crate) fn snapshot(kind: usize) -> [u64; 10] {
+        TOTALS.with_borrow(|totals| {
+            let t = totals[kind];
+            [t.operations, t.multi, t.calls, t.ready, t.pending, t.refused,
+             t.repeat_ready, t.repeat_pending, t.resolved_between, t.pending_ns]
+        })
+    }
+
     fn state(made: Option<&Option<HostPipeline>>) -> u8 {
         match made {
             None => 0,
