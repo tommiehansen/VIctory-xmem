@@ -2966,6 +2966,11 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
                 let need_copy_mem = asked.copy_before_write();
                 let need_copy_war = asked.copy_before() && !need_copy_mem;
                 let need_clear_uav = asked.clear_uav_before();
+                #[cfg(feature = "diagnostics")]
+                crate::waits::copy_clear_census(
+                    asked, ran, eff_dirty, need_mem != 0 || need_war != 0 || flush_rb
+                        || need_indirect_before,
+                );
                 with_state(this, |_, state| {
                     state.group_synced(ask_all, need_mem, asked.finals())
                 });
