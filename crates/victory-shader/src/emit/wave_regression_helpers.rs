@@ -36,7 +36,7 @@ pub(super) const fn vop3(op: u32, dst: u32, src0: u32, src1: u32) -> [u32; 2] {
     [0xD400_0000 | op << 16 | dst, src0 | src1 << 9]
 }
 
-const fn store(data: u32, addr: u32, offset: u32) -> [u32; 2] {
+pub(super) const fn store(data: u32, addr: u32, offset: u32) -> [u32; 2] {
     [0xE070_1000 | offset, 0x8002_0000 | data << 8 | addr]
 }
 
