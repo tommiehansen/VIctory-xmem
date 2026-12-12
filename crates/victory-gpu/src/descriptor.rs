@@ -1256,14 +1256,28 @@ fn wait_for(resource: usize, handle: u64) -> Option<This> {
     /// A texture with more slots waiting than this is in use for all we
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
+    #[cfg(feature = "diagnostics")]
+    let mut census = waiting_census::begin(false);
     let many = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "diagnostics")]
+        let acquired = census.as_ref().and_then(|sample| sample.acquired());
         let slots = waiting.entry(resource).or_default();
-        if !slots.contains(&handle) {
+        let duplicate = slots.contains(&handle);
+        if !duplicate {
             slots.push(handle);
         }
-        slots.len() > MOST
+        let many = slots.len() > MOST;
+        #[cfg(feature = "diagnostics")]
+        if let Some(sample) = census.as_mut() {
+            sample.announced(slots.len(), duplicate, waiting.len(), acquired);
+        }
+        many
     };
+    #[cfg(feature = "diagnostics")]
+    if let Some(sample) = census {
+        sample.finish();
+    }
     // Only materialize eagerly on >64 waiting slots for textures the title
     // fills from RAM. Targets/depth/UAVs made before any pass renders or writes
     // them hold nothing and stay pinned in VRAM permanently.
@@ -1291,10 +1305,26 @@ pub(crate) fn make_waiting() {
     if made.is_empty() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    let mut census = waiting_census::begin(true);
+    #[cfg(feature = "diagnostics")]
+    let made_count = made.len();
     let pending = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
-        take_waiting_for(&mut waiting, made)
+        #[cfg(feature = "diagnostics")]
+        let acquired = census.as_ref().and_then(|sample| sample.acquired());
+        let pending = take_waiting_for(&mut waiting, made);
+        #[cfg(feature = "diagnostics")]
+        if let Some(sample) = census.as_mut() {
+            sample.drained(made_count, pending.len(), waiting.len(), acquired);
+        }
+        pending
     };
+    #[cfg(feature = "diagnostics")]
+    if let Some(sample) = census {
+        let handles = pending.iter().map(|(_, handles)| handles.len()).sum::<usize>();
+        sample.finish_drain(handles);
+    }
     if pending.is_empty() {
         return;
     }
@@ -2267,5 +2297,133 @@ mod tests {
         let drained = take_replaced_textures();
         assert_eq!(drained, vec![(0x1000, 0xA000, true), (0x2000, 0xB000, true)]);
         assert!(take_replaced_textures().is_empty());
+    }
+}
+
+
+#[cfg(all(windows, feature = "diagnostics"))]
+mod waiting_census {
+    use std::cell::{Cell, RefCell};
+    use std::sync::OnceLock;
+    use std::time::Instant;
+
+    #[derive(Clone, Copy, Default)]
+    struct Totals {
+        calls: u64,
+        duplicates: u64,
+        over_64: u64,
+        slots_max: usize,
+        resources_max: usize,
+        made: u64,
+        removed: u64,
+        handles: u64,
+        samples: u64,
+        wait_ns: u64,
+        locked_ns: u64,
+        total_ns: u64,
+    }
+
+    thread_local! {
+        static SEQUENCE: Cell<u64> = const { Cell::new(0) };
+        static TOTALS: RefCell<[Totals; 2]> = RefCell::new([Totals::default(); 2]);
+    }
+
+    pub(super) struct Sample {
+        drain: bool,
+        started: Option<Instant>,
+        waited: u64,
+        locked_at: Option<Instant>,
+        slots: usize,
+        duplicate: bool,
+        resources: usize,
+        made: usize,
+        removed: usize,
+    }
+
+    pub(super) fn begin(drain: bool) -> Option<Sample> {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("VICTORY_WAITING_DESCRIPTOR_CENSUS").as_deref() == Ok("1")) {
+            return None;
+        }
+        let sequence = SEQUENCE.with(|s| {
+            let value = s.get().wrapping_add(1);
+            s.set(value);
+            value
+        });
+        Some(Sample {
+            drain,
+            started: (drain || sequence & 127 == 1).then(Instant::now),
+            waited: 0, locked_at: None, slots: 0, duplicate: false,
+            resources: 0, made: 0, removed: 0,
+        })
+    }
+
+    fn ns(duration: std::time::Duration) -> u64 {
+        duration.as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    impl Sample {
+        pub(super) fn acquired(&self) -> Option<Instant> {
+            self.started.as_ref().map(|_| Instant::now())
+        }
+
+        fn locked(&mut self, resources: usize, acquired: Option<Instant>) {
+            self.resources = resources;
+            if let (Some(started), Some(acquired)) = (self.started, acquired) {
+                self.waited = ns(acquired.duration_since(started));
+                self.locked_at = Some(acquired);
+            }
+        }
+
+        pub(super) fn announced(&mut self, slots: usize, duplicate: bool, resources: usize, acquired: Option<Instant>) {
+            self.slots = slots;
+            self.duplicate = duplicate;
+            self.locked(resources, acquired);
+        }
+
+        pub(super) fn drained(&mut self, made: usize, removed: usize, resources: usize, acquired: Option<Instant>) {
+            self.made = made;
+            self.removed = removed;
+            self.locked(resources, acquired);
+        }
+
+        pub(super) fn finish(self) {
+            self.finish_drain(0);
+        }
+
+        pub(super) fn finish_drain(self, handles: usize) {
+            // Timings include the tiny post-unlock sampling interval; the
+            // drain also includes counting detached handles outside the lock.
+            let now = self.started.map(|_| Instant::now());
+            let report = TOTALS.with_borrow_mut(|totals| {
+                let t = &mut totals[usize::from(self.drain)];
+                t.calls += 1;
+                t.duplicates += u64::from(self.duplicate);
+                t.over_64 += u64::from(self.slots > 64);
+                t.slots_max = t.slots_max.max(self.slots);
+                t.resources_max = t.resources_max.max(self.resources);
+                t.made += self.made as u64;
+                t.removed += self.removed as u64;
+                t.handles += handles as u64;
+                if let (Some(start), Some(locked), Some(now)) = (self.started, self.locked_at, now) {
+                    t.samples += 1;
+                    t.wait_ns = t.wait_ns.saturating_add(self.waited);
+                    t.locked_ns = t.locked_ns.saturating_add(ns(now.duration_since(locked)));
+                    t.total_ns = t.total_ns.saturating_add(ns(now.duration_since(start)));
+                }
+                (t.calls == 1 || t.calls % (if self.drain { 128 } else { 4096 }) == 0).then_some(*t)
+            });
+            if let Some(t) = report {
+                tracing::info!(
+                    drain = self.drain, thread = ?std::thread::current().id(),
+                    calls = t.calls, duplicates = t.duplicates, over_64 = t.over_64,
+                    slots_max = t.slots_max, resources_max = t.resources_max,
+                    made = t.made, removed = t.removed, handles = t.handles,
+                    samples = t.samples, wait_ns = t.wait_ns,
+                    locked_upper_ns = t.locked_ns, total_ns = t.total_ns,
+                    "waiting descriptor census (per-thread cumulative baseline)"
+                );
+            }
+        }
     }
 }
