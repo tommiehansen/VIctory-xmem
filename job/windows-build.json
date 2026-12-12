@@ -2,12 +2,12 @@
   "repository": "tommiehansen/VIctory-xmem",
   "source_repository": "tommiehansen/VIctory-xmem",
   "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
-  "candidate": "13dfd14c42fc4541c2707deca7fdcf23d287ac1b",
+  "candidate": "cca8348074c80ee30ab1f7c697424fd0cecb9aae",
   "profile": "release",
   "inputs": {
-    "job/windows.ps1": "ca94e9d227a84c38fe1a22f7404ae9ccf3bedde8"
+    "job/windows.ps1": "d47114859837c5c5d86ea798d139f961ef5ecc1e"
   },
   "agent": "Dev #2",
   "test_family": "f16-rne-timestamp-v1",
-  "scope": "Build the exact shader crate test binary for physical RX 9060 XT paired GPU timestamp timing. Correctness test plus repeated dependent RNE conversion chains; timestamp medians and A/A stability."
+  "scope": "Physical RX 9060 XT paired GPU timestamp timing after clock stabilization: repeated warmups, 12 ABBA/BAAB pairs, median GPU ns and baseline A/A stability. Includes the independent exact correctness test and ACO shader capture; require >=10% speedup and <=3% A/A variation."
 }

@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$source = '13dfd14c42fc4541c2707deca7fdcf23d287ac1b'
+$source = 'cca8348074c80ee30ab1f7c697424fd0cecb9aae'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-f16-rne-timestamp'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -13,7 +13,7 @@ if ((git -C $root rev-parse HEAD).Trim() -ne $source) { throw 'source mismatch' 
 $expected = @{
 	'crates/victory-shader/src/emit/lower.rs' = 'a1d9a33516e0935192166df2a426d752040a96c4'
 	'crates/victory-shader/src/emit/host.rs' = '8d01bc4731346e1f071c531beb495fde439f1900'
-	'crates/victory-shader/src/emit/valu_tests.rs' = 'f248f2506b19155071be067515cc5142f7ecde75'
+	'crates/victory-shader/src/emit/valu_tests.rs' = 'e522ac9a690920a75406dbe9e4fde3eff0532e2c'
 }
 foreach ($p in $expected.Keys) {
 	if ((git -C $root rev-parse "HEAD:$p").Trim() -ne $expected[$p]) { throw "source blob mismatch: $p" }
@@ -38,5 +38,5 @@ try {
 	if ((Get-Content $list -Raw) -notmatch 'f16_binade_rne_gpu_timestamp_benchmark: test') { throw 'missing timestamp benchmark test' }
 	'warp_status=not_run; physical RX 9060 XT is tested on Bazzite' | Set-Content -Encoding ascii (Join-Path $out 'warp-status.txt')
 } finally { Pop-Location }
-@("source=$source","lower_blob=a1d9a33516e0935192166df2a426d752040a96c4","host_blob=8d01bc4731346e1f071c531beb495fde439f1900","valu_tests_blob=f248f2506b19155071be067515cc5142f7ecde75","family=f16-rne-timestamp-v1","profile=release") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
+@("source=$source","lower_blob=a1d9a33516e0935192166df2a426d752040a96c4","host_blob=8d01bc4731346e1f071c531beb495fde439f1900","valu_tests_blob=e522ac9a690920a75406dbe9e4fde3eff0532e2c","family=f16-rne-timestamp-v1","profile=release") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
 (Get-FileHash (Join-Path $out 'victory-shader.exe') -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding ascii (Join-Path $out 'binary-sha256.txt')
