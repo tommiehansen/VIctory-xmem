@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$source = 'ca9be7bb75b3d8924fa8493150b9c01081dd65e8'
+$source = 'bd698d3d531c4c7826c26aebbd78745970472bc9'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-f16-rne'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -11,7 +11,7 @@ git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-x
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $source) { throw 'source mismatch' }
 $expected = @{
-	'crates/victory-shader/src/emit/lower.rs' = '29d7aea96c71ac3ddc100df876d1fa0899c4edaf'
+	'crates/victory-shader/src/emit/lower.rs' = 'a1d9a33516e0935192166df2a426d752040a96c4'
 	'crates/victory-shader/src/emit/valu_tests.rs' = '7d0c4b684f51f1677a18bd5aac9ef85f33d214dd'
 }
 foreach ($p in $expected.Keys) {
@@ -36,5 +36,5 @@ try {
 	if ((Get-Content $list -Raw) -notmatch 'emit::valu_tests::f16_binade_rne_matches_reference_on_physical_hardware: test') { throw 'missing exact physical RNE test' }
 	'warp_status=not_run; physical RX 9060 XT is tested on Bazzite' | Set-Content -Encoding ascii (Join-Path $out 'warp-status.txt')
 } finally { Pop-Location }
-@("source=$source","lower_blob=29d7aea96c71ac3ddc100df876d1fa0899c4edaf","valu_tests_blob=7d0c4b684f51f1677a18bd5aac9ef85f33d214dd","family=f16-rne-binade-v1","profile=release") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
+@("source=$source","lower_blob=a1d9a33516e0935192166df2a426d752040a96c4","valu_tests_blob=7d0c4b684f51f1677a18bd5aac9ef85f33d214dd","family=f16-rne-binade-v1","profile=release") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
 (Get-FileHash (Join-Path $out 'victory-shader.exe') -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding ascii (Join-Path $out 'binary-sha256.txt')
