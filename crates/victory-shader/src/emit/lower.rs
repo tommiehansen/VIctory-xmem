@@ -118,6 +118,11 @@ enum Val {
     Missing(Why),
 }
 
+#[cfg(test)]
+thread_local! {
+    static F64_PAIR_CENSUS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     /// Bit n: immediate sampler n is a comparison sampler.
@@ -3606,6 +3611,10 @@ impl<'a> Lower<'a> {
     /// `WaveActiveSum` of 64-bit floats (`f64(lo, hi)` in active lanes, `+0.0` elsewhere),
     /// returning the low (`!high`) or high (`high`) 32-bit word.
     fn active_f64_sum(&mut self, lo: Value, hi: Value, mask: Value, high: bool) -> Result<V, Why> {
+        #[cfg(test)]
+        F64_PAIR_CENSUS.with(|count| {
+            if let Some(n) = count.get() { count.set(Some(n + 1)); }
+        });
         if self.mask_data == MaskData::None {
             return Err("a wave reduction in a mesh shader");
         }
@@ -21603,6 +21612,68 @@ mod tests {
             0xD400_0000 | op << 16 | u32::from(clamp) << 15 | opsel << 11,
             neg << 29 | 258 << 9 | 257,
         ]
+    }
+
+    // decoded whole-wave reduction with two independently live result words
+    #[test]
+    fn f64_wave_pair_census() {
+        let constants = RootParam { sgprs: 4, ..root(RootType::Constants, 0, 0) };
+        let buffer = UsedResource {
+            kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0,
+            lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1,
+        };
+        let read_lane = |sdst: u32, vsrc: u32, lane: u32| {
+            [0xD760_0000 | sdst, (0x100 | vsrc) | (128 + lane) << 9]
+        };
+        let add = |rhs: u32| [0xD564_0002, 0x102 | rhs << 9];
+        for (console64, host_wave) in [(false, 32), (true, 64), (true, 32)] {
+            for live in [1u32, 2, 3] {
+                let mut words = vec![
+                    0xBE85_0380, 0xF408_0202, 0xFA00_0000,
+                    0x7E0C_0200, 0x7E0E_0201, // v6/v7 from root constants
+                    if console64 { 0xBE84_25C1 } else { 0xBE84_3DC1 },
+                    0xD501_0002, 0x0012_0C80, // mask v6 into v2
+                    0xD501_0003, 0x0012_0E80, // mask v7 into v3
+                ];
+                for bit in 0..5 {
+                    let off = (1 << (10 + bit)) | 31;
+                    words.extend([0xD8D4_0000 | off, 0x0400_0002]);
+                    words.extend([0xD8D4_0000 | off, 0x0500_0003]);
+                    words.extend(add(0x104));
+                }
+                if console64 {
+                    words.extend(read_lane(6, 2, 32));
+                    words.extend(read_lane(7, 3, 32));
+                    words.extend(add(6));
+                }
+                words.extend(read_lane(6, 2, 0));
+                words.extend(read_lane(7, 3, 0));
+                words.push(if console64 { 0xBEFE_0404 } else { 0xBEFE_0304 });
+                // one distinct dword slot per lane; live halves are separately stored
+                words.push(0x340A_0083); // v_lshlrev_b32 v5, 3, v0
+                if live & 1 != 0 {
+                    words.extend([0x7E00_0206, 0xE070_1000, 0x8002_0005]);
+                }
+                if live & 2 != 0 {
+                    words.extend([0x7E00_0207, 0xE070_1004, 0x8002_0005]);
+                }
+                words.push(S_ENDPGM);
+                super::set_thread_max_wave(Some(host_wave));
+                super::F64_PAIR_CENSUS.set(Some(0));
+                let result = lower_group(
+                    &words, vec![constants, root(RootType::Table, 4, 1)],
+                    vec![buffer], console64, [if console64 {64} else {32}, 1, 1],
+                );
+                let count = super::F64_PAIR_CENSUS.replace(None).unwrap();
+                super::set_thread_max_wave(None);
+                let lowered = result.unwrap_or_else(|e| panic!("console64={console64} host={host_wave} live={live}: {e}"));
+                assert!(lowered.wave_ops);
+                assert_eq!(lowered.wave_size, Some(host_wave));
+                assert!(count >= live.count_ones() as usize, "f64 reduction was not recognized");
+                println!("F64_PAIR_CENSUS console64={console64} host={host_wave} live={live} reductions={count} dxil_bytes={}", lowered.dxil.len());
+            }
+        }
+        println!("F64_PAIR_CENSUS_COMPLETE cases=9");
     }
 
     #[test]
