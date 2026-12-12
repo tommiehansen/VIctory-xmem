@@ -4504,6 +4504,59 @@ void main() {
         }
     }
 
+    // Diagnostic-only: compare the generated production shader, not a toy kernel.
+    fn bounded_product_source(shape: batch::Shape) -> String {
+        let baseline = batch::source(shape);
+        let marker = "static const uint BUDGET = 1u << 27;";
+        let first = "g.x > max_groups / g.y || (g.x * g.y) > max_groups / g.z";
+        let last = "cost > BUDGET / times";
+        for pattern in [marker, first, last] {
+            assert_eq!(baseline.matches(pattern).count(), 1);
+        }
+        let helper = r#"
+static const uint BUDGET = 1u << 27;
+// b is bounded to 16 bits; limit is a multiple of 65536.
+bool product_over(uint a, uint b, uint limit) {
+    uint lo = (a & 65535u) * b;
+    uint upper = (a >> 16u) * b + (lo >> 16u);
+    uint bound = limit >> 16u;
+    return upper > bound || (upper == bound && (lo & 65535u) != 0u);
+}
+"#;
+        baseline.replace(marker, helper)
+            .replace(first, "product_over(g.x, g.y, max_groups) || product_over(g.x * g.y, g.z, max_groups)")
+            .replace(last, "product_over(cost, times, BUDGET)")
+    }
+
+    #[test]
+    #[ignore = "physical production clamp ISA diagnostic"]
+    fn bounded_product_clamp_isa() {
+        let gpu = WarpHarness::on(false).expect("physical GPU required");
+        assert!(amd(&gpu.device));
+        let arm = std::env::var("VICTORY_CLAMP_PRODUCT_ARM").expect("baseline or candidate");
+        assert!(matches!(arm.as_str(), "baseline" | "candidate"));
+        let shape = batch::Shape::ALL[4]; // default wide, four sources, scan
+        let source = if arm == "baseline" { batch::source(shape) } else { bounded_product_source(shape) };
+        println!("CLAMP_PRODUCT_ISA_BEGIN arm={arm} shape={shape}");
+        let _pass = make_from(&gpu.device, &source).expect("production clamp pipeline");
+        println!("CLAMP_PRODUCT_ISA_END arm={arm}");
+    }
+
+    #[test]
+    #[ignore = "exact production clamp differential, physical or WARP"]
+    fn bounded_product_clamp_exact() {
+        let warp = std::env::var("VICTORY_CLAMP_PRODUCT_BACKEND").as_deref() == Ok("warp");
+        let gpu = if warp { WarpHarness::new() } else { WarpHarness::on(false) }
+            .expect("required GPU backend");
+        if !warp { assert!(amd(&gpu.device)); }
+        for &shape in &batch::Shape::ALL[1..] {
+            let source = bounded_product_source(shape);
+            batch::checked_as(&gpu.device, shape, &source)
+                .unwrap_or_else(|e| panic!("{shape}: {e}"));
+            println!("CLAMP_PRODUCT_EXACT warp={warp} shape={shape}");
+        }
+    }
+
     /// The check at the batched clamp's first use ([`batch::checked`]) finds
     /// the pass of every new shape the same as the old one, and tells a pass
     /// that lets records run past the budget.
