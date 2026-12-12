@@ -2302,3 +2302,139 @@ fn split_lds_read_run_gpu_exact() {
         println!("SPLIT_LDS_GPU_EXACT_PASS dispatches={dispatches} dwords={}", dispatches * 256);
     }
 }
+
+
+/// Actual translated shader, distinct per-group outputs, exact readback on every sample.
+/// Timestamp only the dispatch; exclude transfers, pipeline creation and CPU submission.
+#[test]
+#[ignore]
+fn split_lds_read_run_gpu_timing() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("execution device required");
+    let warp = std::env::var("VICTORY_WARP").as_deref() == Ok("1");
+    assert!(warp || host.runs_wave32(), "physical device must execute wave32");
+    let rounds = 16u32;
+    let mut rows = 0;
+    for (shape, offsets, interleaved) in [
+        ("pair", &[32u32, 0][..], false),
+        ("quad", &[32u32, 0, 16, 48][..], false),
+        ("interleaved", &[32u32, 0][..], true),
+    ] {
+        let mut body = vec![
+            vop2(0x1A, 1, k(2), 0),
+            vop2(0x1D, 8, k(32), 0),
+            vop2(0x1A, 8, k(2), 8),
+            vop2(0x1D, 9, k(16), 0),
+            vop2(0x1A, 9, k(2), 9),
+            vop2(0x1D, 12, k(48), 0),
+            vop2(0x1A, 12, k(2), 12),
+            vop1(1, 11, 6), // saved group ID
+            vop2(0x25, 2, 1, 0),
+            vop2(0x25, 2, v(11), 2),
+            vop1(1, 10, k(0)),
+        ];
+        for _ in 0..rounds {
+            body.extend(ds(DS_WRITE_B32, 0, 1, 2));
+            for (j, offset) in offsets.iter().copied().enumerate() {
+                let addr = match offset { 0 => 1, 32 => 8, 16 => 9, 48 => 12, _ => unreachable!() };
+                if interleaved && j != 0 {
+                    body.extend(ds(DS_WRITE_B32, 0, 1, 2));
+                }
+                body.extend(ds(DS_READ_B32, [3, 4, 6, 7][j], addr, 0));
+            }
+            for j in 0..offsets.len() {
+                body.push(vop2(0x25, 10, v([3, 4, 6, 7][j] as u32), 10));
+            }
+            body.push(vop2(0x25, 2, k(1), 2));
+        }
+        let mut write = stores([10, 0, 11, 2]);
+        write.splice(1..1, [vop2(0x1A, 13, k(10), 11), vop2(0x25, 15, v(13), 15)]);
+        body.extend(write);
+        let mut native = native(&body);
+        if let StageIo::Cs(cs) = &mut native.io {
+            cs.rsrc2 |= (1 << 15) | (1 << 7);
+            assert_eq!(cs.system_sgprs().0[0], Some(5));
+        }
+        // preserve group ID before the descriptor prologue clears s5
+        native.code.splice(0..0, sop1(3, 6, 5).to_le_bytes());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("decode timing shader");
+        let shaders = [false, true].map(|enabled| {
+            lower::SPLIT_LDS_READ_RUN_TEST.set(Some(enabled));
+            lower::SPLIT_LDS_READ_RUN_COUNT.set(0);
+            let result = lowered_sized(&native, &p, &HashSet::new(), 32, false);
+            let count = lower::SPLIT_LDS_READ_RUN_COUNT.get();
+            lower::SPLIT_LDS_READ_RUN_TEST.set(None);
+            let (wave, shader) = result.expect("lower timing shader");
+            assert_eq!(wave, Some(32));
+            (shader, count)
+        });
+        let removed = if interleaved { 0 } else { rounds as usize * (offsets.len() - 1) };
+        assert_eq!(shaders[0].1.checked_sub(shaders[1].1), Some(removed));
+        assert_eq!(shaders[0].0.dxil == shaders[1].0.dxil, interleaved);
+        println!("SPLIT_LDS_TIMING_ACTIVATION shape={shape} before={} after={} removed={removed}", shaders[0].1, shaders[1].1);
+        if warp {
+            let mut v = validator::Validator::load(validator::Validator::default_path().as_deref())
+                .expect("DXIL validator required");
+            for (shader, _) in shaders {
+                let mut dxil = shader.dxil;
+                v.validate(&mut dxil).expect("validate timing DXIL");
+            }
+            continue;
+        }
+        let pipelines = shaders.each_ref().map(|(shader, _)| host.compute_pipeline(shader).expect("compute pipeline"));
+        for groups in [256u32, 1024] {
+            for (seed_index, seed) in [0u32, 0x1234_5678].into_iter().enumerate() {
+                let mut expected = Vec::with_capacity(groups as usize * 256);
+                for group in 0..groups {
+                    for lane in 0..64u32 {
+                        let mut sum = 0u32;
+                        for round in 0..rounds {
+                            for offset in offsets {
+                                sum = sum.wrapping_add(seed.wrapping_add(group).wrapping_add(lane ^ offset).wrapping_add(round));
+                            }
+                        }
+                        expected.extend([sum, lane, group, seed.wrapping_add(group).wrapping_add(lane).wrapping_add(rounds)]);
+                    }
+                }
+                let timed = |arm: usize| {
+                    let shader = &shaders[arm].0;
+                    let (root, pso) = &pipelines[arm];
+                    let constants = [0, seed, 0, 0];
+                    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {
+                        if let (RootType::Constants, 0, d @ 0..=3) = (u.root, u.slot, u.dword) {
+                            ud[u.index as usize] = constants[d as usize];
+                        }
+                    }
+                    let (out, ns) = host.dispatch_timed(root, pso, &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(groups * 256)],
+                        samplers: &[],
+                        groups: [groups, 1, 1],
+                    }).expect("physical GPU timestamps");
+                    assert_eq!(out.len(), 1);
+                    same_as_console(&out[0], &expected);
+                    assert!(ns.is_finite() && ns > 0.0);
+                    ns
+                };
+                timed(0);
+                timed(1);
+                for block in 0..12 {
+                    let order = if block % 2 == 0 { [0, 1, 0, 0] } else { [0, 0, 1, 0] };
+                    let ns = order.map(timed);
+                    let (base, cand, aa0, aa1) = if block % 2 == 0 {
+                        (ns[0], ns[1], ns[2], ns[3])
+                    } else { (ns[3], ns[2], ns[0], ns[1]) };
+                    println!("SPLIT_LDS_TIMING shape={shape} groups={groups} seed={seed_index} block={block} base_ns={base:.3} cand_ns={cand:.3} aa0_ns={aa0:.3} aa1_ns={aa1:.3}");
+                    rows += 1;
+                }
+            }
+        }
+    }
+    if warp {
+        println!("SPLIT_LDS_TIMING_VALIDATED variants=6 dispatches=0");
+    } else {
+        assert_eq!(rows, 144);
+        println!("SPLIT_LDS_TIMING_COMPLETE cells=12 blocks={rows} exact_samples=600");
+    }
+}
