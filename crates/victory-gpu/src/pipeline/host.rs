@@ -2090,6 +2090,50 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires host device and SDK dxc"]
+    fn dev58_masked_window_clamp_control() {
+        let host = host().expect("host device");
+        let dxc = dxc().expect("SDK dxc");
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("pipeline-cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        super::super::library::use_pipeline_cache(cache);
+        let translated = |stage, dxil| Translated {
+            host: victory_shader::emit::HostShader {
+                stage, dxil, user_data: Vec::new(), samplers: Vec::new(),
+                static_samplers: Vec::new(), root_cbvs: Vec::new(), root_srvs: Vec::new(),
+                root_uavs: Vec::new(), root_indexed_views: Vec::new(), half_views: Vec::new(),
+            },
+            ray_queries: Default::default(), threads: None, used: Vec::new(),
+            tables: crate::draw::TablePlan::new(&[], &[]),
+            stores: false, writes_uav: false, stores_by_address: false, ps_vrs_unsafe: false,
+        };
+        let shaders = [
+            ("vertex", victory_shader::HwStage::Vs, VS, "vs_6_6"),
+            ("pixel", victory_shader::HwStage::Ps, PS, "ps_6_6"),
+        ].into_iter().map(|(name, stage, source, profile)| Arc::new(Shader {
+            stage: name, hash: format!("dev58-mask-{name}"), material_fields: None,
+            container: Vec::new(), ambient: None, probe: None, bake: false,
+            translated: std::sync::OnceLock::from(Some(translated(
+                stage, compile(&dxc, dir.path(), source, profile),
+            ))),
+            quad: std::sync::OnceLock::from(None), coverage: std::sync::OnceLock::new(),
+        })).collect();
+        let mut g = GraphicsState::default();
+        g.depth.DepthEnable = false.into();
+        g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
+        g.targets.NumRenderTargets = 1;
+        g.targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        g.samples = DXGI_SAMPLE_DESC { Count: 1, Quality: 0 };
+        g.sample_mask = u32::MAX;
+        g.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        super::super::b9_with_sample_pipeline(shaders, &g, |this, _| {
+            crate::draw::masked_window_clamp_control(this);
+        });
+    }
+
+    #[test]
     #[ignore = "requires WARP and SDK dxc"]
     fn b9_uniform_sample_mask_rendered_candidate() {
         let host = host().expect("WARP host");

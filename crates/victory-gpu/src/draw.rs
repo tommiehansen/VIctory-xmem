@@ -8565,6 +8565,73 @@ fn builder_burst(nanos: u64) {
 }
 
 #[cfg(test)]
+pub(crate) fn masked_window_clamp_control(this: This) {
+    let host = crate::host::host().expect("host device");
+    let list = host.new_list().expect("host list");
+    let (src, ptr) = host.shared_buffer(256).expect("source");
+    let words = [3u32, 1, 0, 0, 6, 1, 0, 0, 9, 1, 0, 0];
+    unsafe {
+        std::ptr::write_bytes(ptr, 0, 256);
+        std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast::<u32>(), words.len());
+    }
+    let scratch = crate::indirect::bound_ahead(&list, (&src, 0), (0, 16, 3))
+        .expect("recorded window clamp");
+    let mut state = State::default();
+    state.set_pipeline(this);
+    state.set_quad_mask(0);
+    assert!(state.masked_out(), "fixture must activate the real early-return path");
+    state.window = Some(Window {
+        copy: 1, kind: 0, stride: 16, step: 16, base: 0,
+        records: 3, scratch: scratch.clone(),
+    });
+    let epoch = list.epoch();
+    for _ in 0..64 {
+        state.draw(&list, 3, 1, 0, 0);
+        state.draw_indexed(&list, 3, 1, 0, 0, 0);
+        state.dispatch_mesh(&list, 1);
+        let window = state.window.as_ref().expect("masked command discarded window");
+        assert_eq!((window.copy, window.kind, window.stride, window.step, window.base, window.records),
+            (1, 0, 16, 16, 0, 3));
+        assert_eq!(window.scratch.as_raw(), scratch.as_raw());
+        assert_eq!(list.epoch(), epoch, "masked command recorded GPU work");
+    }
+    let back = host.read_back_buffer(256).expect("readback");
+    let before = list.indirect_state(&scratch);
+    unsafe {
+        if before != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &scratch, before, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+        list.list.CopyBufferRegion(&back, 0, &scratch, 0, (words.len() * 4) as u64);
+        if before != D3D12_RESOURCE_STATE_COPY_SOURCE {
+            list.list.ResourceBarrier(&[crate::host::transition(
+                &scratch, D3D12_RESOURCE_STATE_COPY_SOURCE, before,
+            )]);
+        }
+    }
+    list.close();
+    host.execute(&[&list]);
+    let mut mapped = std::ptr::null_mut();
+    unsafe {
+        host.device.GetDeviceRemovedReason().expect("device lost");
+        back.Map(0, None, Some(&mut mapped)).expect("map");
+        let actual = std::slice::from_raw_parts(mapped.cast::<u32>(), words.len());
+        assert_eq!(actual, &words);
+        back.Unmap(0, None);
+    }
+    state.copied(false);
+    assert!(state.window.is_none(), "copy invalidation must remain");
+    state.window = Some(Window {
+        copy: 1, kind: 0, stride: 16, step: 16, base: 0,
+        records: 3, scratch,
+    });
+    state.reset(std::ptr::null_mut());
+    assert!(state.window.is_none(), "state reset must invalidate window");
+    println!("DEV58_MASKED_WINDOW_EXACT controls=192 words=12");
+}
+
+#[cfg(test)]
 pub(crate) fn b9_select_static_mask_for_test<'a>(this: This, mask: u64, p: &'a HostPipeline) -> &'a HostPipeline {
     let mut state = State::default();
     state.pipeline = this as usize;
