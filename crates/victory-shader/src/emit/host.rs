@@ -1646,7 +1646,7 @@ impl Host {
             #[cfg(test)]
             let timestamp = if TEST_GPU_TIMESTAMP.with(|v| v.get()) {
                 LAST_GPU_TIMESTAMP.with(|v| v.set(None));
-                let mut heap = None;
+                let mut heap: Option<ID3D12QueryHeap> = None;
                 dev.CreateQueryHeap(
                     &D3D12_QUERY_HEAP_DESC {
                         Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
