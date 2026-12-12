@@ -493,15 +493,18 @@ fn f16_binade_rne_gpu_timestamp_benchmark() {
         .compute_pipeline(&candidate)
         .expect("candidate pipeline");
     let views = [View::RawUav(1)];
-    let dispatch = |root: &windows::Win32::Graphics::Direct3D12::ID3D12RootSignature| Dispatch {
+    let reference_dispatch = Dispatch {
         roots: vec![(0, Root::Constants(constants.to_vec()))],
         views: &views,
         samplers: &[],
         groups: [GROUPS, 1, 1],
     };
-
-    let reference_dispatch = dispatch(&reference_root);
-    let candidate_dispatch = dispatch(&candidate_root);
+    let candidate_dispatch = Dispatch {
+        roots: vec![(0, Root::Constants(constants.to_vec()))],
+        views: &views,
+        samplers: &[],
+        groups: [GROUPS, 1, 1],
+    };
     let warmup = |root, pso, d: &Dispatch| {
         let out = host.dispatch(root, pso, d).expect("GPU warmup dispatch");
         out[0][0]
