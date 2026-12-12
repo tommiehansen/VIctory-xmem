@@ -1,0 +1,13 @@
+{
+  "repository": "tommiehansen/VIctory-xmem",
+  "source_repository": "tommiehansen/VIctory-xmem",
+  "baseline": "6d35379e9622b490ffcd1ff6b77da212c4554aa5",
+  "candidate": "ca9be7bb75b3d8924fa8493150b9c01081dd65e8",
+  "profile": "release",
+  "inputs": {
+    "job/windows.ps1": "189fa82a52333efcd7af1e52c6ea6164dcfb4bd1"
+  },
+  "agent": "Dev #2",
+  "test_family": "f16-rne-binade-v1",
+  "scope": "Build the exact shader crate test binary for physical RX 9060 XT correctness A/B. Includes reference helper and binade candidate, tests half midpoints, neighbours, signs, NaNs, denormals, overflow and random inputs."
+}
