@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $env:CARGO_INCREMENTAL = '0'
-$source = 'c66d9196c9d46a91b06ca194cf05fce2abe35f14'
+$source = 'ea4c811e094af86bff0581f8ec402edb3e859b22'
 $out = $env:CI_ARTIFACT_DIR
 $root = Join-Path $env:RUNNER_TEMP 'dev2-packed-i16'
 New-Item -ItemType Directory -Force $root,$out | Out-Null
@@ -11,8 +11,9 @@ git -C $root fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-x
 git -C $root checkout --detach FETCH_HEAD
 if ((git -C $root rev-parse HEAD).Trim() -ne $source) { throw 'source mismatch' }
 $expected = @{
-	'crates/victory-shader/src/emit/valu_tests.rs' = '5f27b9afcc178c73d55d5247a968382d5780b2ab'
-	'crates/victory-shader/src/emit/lower.rs' = '7e9d2f30c561fa46da933f3feff6b05ce2299ddb'
+	'crates/victory-shader/src/emit/shader.rs' = 'b35e40652fd1c8e001eaa5ffc0630e85d030fbcd'
+	'crates/victory-shader/src/emit/valu_tests.rs' = '5d2effeaef8196b8ee10ec040ddf9a3147c41844'
+	'crates/victory-shader/src/emit/lower.rs' = '53b6c2d9b8c9c16c5e2e5b5964b46539c4a3f07c'
 }
 foreach ($p in $expected.Keys) {
 	if ((git -C $root rev-parse "HEAD:$p").Trim() -ne $expected[$p]) { throw "source blob mismatch: $p" }
@@ -31,9 +32,9 @@ try {
 	if ($exes.Count -ne 1 -or -not (Test-Path $exes[0])) { throw 'test binary mismatch' }
 	$exe = Join-Path $out 'victory-shader.exe'
 	Copy-Item $exes[0] $exe
-	& $exe 'emit::valu_tests::packed_i16_native_baseline_census' --exact --list | Set-Content -Encoding ascii (Join-Path $out 'test-list.txt')
-	if ((Get-Content (Join-Path $out 'test-list.txt') -Raw) -notmatch 'emit::valu_tests::packed_i16_native_baseline_census: test') { throw 'missing test' }
+	& $exe 'emit::valu_tests::packed_i16_native_candidate_census' --exact --list | Set-Content -Encoding ascii (Join-Path $out 'test-list.txt')
+	if ((Get-Content (Join-Path $out 'test-list.txt') -Raw) -notmatch 'emit::valu_tests::packed_i16_native_candidate_census: test') { throw 'missing test' }
 	'warp_status=not_run; physical correctness export only' | Set-Content -Encoding ascii (Join-Path $out 'warp-status.txt')
 } finally { Pop-Location }
-@("source=$source","fixture_blob=$($expected['crates/victory-shader/src/emit/valu_tests.rs'])","lower_blob=$($expected['crates/victory-shader/src/emit/lower.rs'])","family=packed-i16-baseline-census-v1","profile=diag-fast-correctness-v1") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
+@("source=$source","fixture_blob=$($expected['crates/victory-shader/src/emit/valu_tests.rs'])","lower_blob=$($expected['crates/victory-shader/src/emit/lower.rs'])","family=packed-i16-candidate-census-v1","profile=diag-fast-correctness-v1") | Set-Content -Encoding ascii (Join-Path $out 'source.txt')
 (Get-FileHash (Join-Path $out 'victory-shader.exe') -Algorithm SHA256).Hash.ToLowerInvariant() | Set-Content -Encoding ascii (Join-Path $out 'binary-sha256.txt')
