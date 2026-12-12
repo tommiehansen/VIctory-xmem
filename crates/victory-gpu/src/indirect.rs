@@ -4557,6 +4557,145 @@ bool product_over(uint a, uint b, uint limit) {
         }
     }
 
+    // One frame-shaped sample: independent budgets and scratch for every pass.
+    // Readback and resource preparation are outside the GPU timestamp interval.
+    fn bounded_product_sample(
+        gpu: &mut WarpHarness, shape: batch::Shape, pass: &Clamp, jobs: &[Job],
+    ) -> (f64, Vec<u32>) {
+        const PASSES: usize = 120;
+        let n = shape.sources;
+        let bytes = (jobs.len().div_ceil(n) * 32).max(256) as u64;
+        let sources: Vec<_> = (0..n).map(|_| gpu.shared_buffer(bytes)).collect();
+        let (_table, table_ptr, table_gpu) = gpu.shared_buffer(batch::table_bytes(shape.jobs));
+        let (_budgets, budget_ptr, budget_gpu) = gpu.shared_buffer(256 * PASSES as u64);
+        let places = (jobs.len() * batch::SLOT as usize).max(256) as u64;
+        let dsts: Vec<_> = (0..PASSES).map(|_| gpu.default_uav(places)).collect();
+        let (back, back_ptr, _) = gpu.shared_buffer(places * PASSES as u64);
+        let gpus: Vec<_> = sources.iter().map(|s| s.2).collect();
+        let mut table = table_of(table_ptr, shape);
+        unsafe {
+            std::ptr::write_bytes(budget_ptr, 0, 256 * PASSES);
+            for (i, &(kind, words, times)) in jobs.iter().enumerate() {
+                for (w, &word) in words.iter().enumerate() {
+                    sources[i % n].1.cast::<u32>().add(i / n * 8 + w).write_volatile(word);
+                }
+                for _ in 0..times {
+                    assert_eq!(table.place(1 + (i % n) as u64, (i / n * 32) as u64, kind),
+                        Ok(i as u64 * u64::from(batch::SLOT)));
+                }
+            }
+        }
+        let mut stamps: Option<ID3D12QueryHeap> = None;
+        let mut stamp_back: Option<ID3D12Resource> = None;
+        unsafe {
+            gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
+            }, &mut stamps).unwrap();
+            gpu.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 16, Height: 1,
+                    DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut stamp_back,
+            ).unwrap();
+        }
+        let stamps = stamps.unwrap();
+        let stamp_back = stamp_back.unwrap();
+        unsafe { gpu.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
+        for (i, dst) in dsts.iter().enumerate() {
+            batch::record(pass, &gpu.list, (dst, D3D12_RESOURCE_STATE_COMMON),
+                budget_gpu + i as u64 * 256, shape, &gpus, table_gpu);
+        }
+        unsafe {
+            gpu.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+            gpu.list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &stamp_back, 0);
+            for (i, dst) in dsts.iter().enumerate() {
+                gpu.list.ResourceBarrier(&[transition(dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                gpu.list.CopyBufferRegion(&back, i as u64 * places, dst, 0, places);
+            }
+        }
+        let wall_start = std::time::Instant::now();
+        gpu.submit_and_wait();
+        let wall_ns = wall_start.elapsed().as_secs_f64() * 1e9;
+        let (begin, end, hz) = unsafe {
+            let mut p = std::ptr::null_mut();
+            stamp_back.Map(0, None, Some(&mut p)).unwrap();
+            let begin = p.cast::<u64>().read();
+            let end = p.cast::<u64>().add(1).read();
+            stamp_back.Unmap(0, None);
+            (begin, end, gpu.queue.GetTimestampFrequency().unwrap())
+        };
+        assert!(hz > 0 && end > begin);
+        let ns = (end - begin) as f64 * 1e9 / hz as f64;
+        assert!(ns <= wall_ns);
+        println!("CLAMP_PRODUCT_STAMP begin={begin} end={end} hz={hz} wall_ns={wall_ns} gpu_ns={ns}");
+        let mut result = Vec::new();
+        for i in 0..PASSES {
+            for (j, &(kind, _, _)) in jobs.iter().enumerate() {
+                for w in 0..batch::words(kind).unwrap() as usize {
+                    result.push(unsafe { back_ptr.add(i * places as usize).cast::<u32>()
+                        .add(j * 8 + w).read_volatile() });
+                }
+            }
+            for w in 0..7 {
+                result.push(unsafe { budget_ptr.cast::<u32>().add(i * 64 + w).read_volatile() });
+            }
+        }
+        (ns, result)
+    }
+
+    #[test]
+    #[ignore = "physical paired production clamp timing"]
+    fn bounded_product_clamp_timing() {
+        let mut gpu = WarpHarness::on(false).expect("physical GPU required");
+        assert!(amd(&gpu.device));
+        let shape = batch::Shape::ALL[4];
+        let passes = [
+            make_from(&gpu.device, &batch::source(shape)).expect("baseline"),
+            make_from(&gpu.device, &bounded_product_source(shape)).expect("candidate"),
+        ];
+        for (name, count, mix) in [
+            ("dispatch-48", 48usize, 0u32), ("dispatch-256", 256, 0),
+            ("mixed-48", 48, 1), ("small-1", 1, 0),
+            ("mesh-48", 48, 2), ("draw-48", 48, 3),
+        ] {
+            let jobs: Vec<Job> = (0..count).map(|i| {
+                let kind = match mix { 0 => 2, 1 => [2,2,2,3,0][i%5], 2 => 3, _ => 0 };
+                let k = i as u32;
+                let words = match kind {
+                    2 => match i%7 {
+                        0 => [0,1,1,0,0], 1 => [7,0,3,0,0],
+                        2 => [8+k%32,2,3,0,0], 3 => [1,1,1,0,0],
+                        4 => [127,2,1,0,0], 5 => [2,1,3,0,0],
+                        _ => [32,4,1,0,0],
+                    },
+                    3 => [1+k%64,1,1,0,0],
+                    _ => [4+k%32,1,7,9,0],
+                };
+                (kind, words, 1+k%3)
+            }).collect();
+            let (_, reference) = bounded_product_sample(&mut gpu, shape, &passes[0], &jobs);
+            for arm in [0,1,1,0] {
+                let (_, out) = bounded_product_sample(&mut gpu, shape, &passes[arm], &jobs);
+                assert_eq!(out, reference);
+            }
+            for block in 0..7 {
+                let order = if block%2 == 0 { [0,1,0,0] } else { [0,0,1,0] };
+                let ns: Vec<_> = order.iter().map(|&arm| {
+                    let (ns, out) = bounded_product_sample(&mut gpu, shape, &passes[arm], &jobs);
+                    assert_eq!(out, reference, "{name} block={block} arm={arm}");
+                    ns
+                }).collect();
+                println!("CLAMP_PRODUCT_PERF shape={name} block={block} order={order:?} ns={ns:?}");
+            }
+        }
+        println!("CLAMP_PRODUCT_PERF_COMPLETE passes=120 shapes=6 blocks=7");
+    }
+
     /// The check at the batched clamp's first use ([`batch::checked`]) finds
     /// the pass of every new shape the same as the old one, and tells a pass
     /// that lets records run past the budget.
