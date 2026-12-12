@@ -263,13 +263,14 @@ impl Pool {
             .map(|(_, b, first)| (b, first));
         #[cfg(feature = "diagnostics")]
         if let Some(started) = started {
+            let elapsed = started.elapsed();
             use std::sync::atomic::Ordering::Relaxed;
             let c = pool_census();
             if (1..=4).contains(&n) {
                 c.room_calls[(n - 1) as usize].fetch_add(1, Relaxed);
             }
             c.max_blocks.fetch_max(self.blocks.len() as u64, Relaxed);
-            census_sample(&c.room_ns, started.elapsed());
+            census_sample(&c.room_ns, elapsed);
         }
         found
     }
