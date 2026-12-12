@@ -51,7 +51,17 @@
         close();
         check_closed();
         if timed{
-            let reps=if mapped==0{4096}else if mapped==n{32}else{64};
+            let reps=match (n,mapped){
+                (256,8)=>1024,
+                (16,16)=>2048,
+                _ if mapped==0=>4096,
+                _ if mapped==n=>32,
+                _=>64,
+            };
+            for _ in 0..32{
+                map();
+                close();
+            }
             let mut ns=0u128;
             for _ in 0..reps{
                 map();
