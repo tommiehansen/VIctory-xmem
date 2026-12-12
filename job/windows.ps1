@@ -5,7 +5,7 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/sgm-snapshot-target}")"
-pin=39d97bead21f725ee75ab5083108d80c106f7dda
+pin=ac1b872d92f05ce650c732d37925d45abbc7b064
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-lossless-compression-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
@@ -20,13 +20,16 @@ test "$(git -C "$dir" hash-object crates/victory-gpu/src/lib.rs)" = ad4e37ea63b3
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/waits.rs)" = cc79089328cb72a5dde5665fdc4fd67be9a488d7
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/indirect/batch.rs)" = 3ff49f38db521a8502dad086f5dfb857469989fb
 test "$(git -C "$dir" hash-object crates/victory-gpu/src/hwrt.rs)" = 3ad043afc8edcb41939c703646d52ffdc642605f
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression/resident_proof.rs)" = b8147ba4c86b94d92f1834ed8fad264c45bcf908
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression/resident_proof.rs)" = a2108bd9addccb8c9d5ebfecf0afa65826456e4a
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/compression/resident_proof.rs crates/victory-gpu/src/compression.rs crates/victory-gpu/src/host/send.rs crates/victory-gpu/src/host.rs crates/victory-gpu/src/shadow.rs crates/victory-gpu/src/lib.rs crates/victory-gpu/src/waits.rs crates/victory-gpu/src/indirect/batch.rs crates/victory-gpu/src/hwrt.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 
-# Single release diagnostic build; do not rebuild the debug suite for a test-only proof.
+# Single optimized diagnostic build: no LTO, 16 codegen units.
+printf 'profile=diag\nlto=false\ncodegen_units=16\n' > "$out/build-profile.txt"
+start=$SECONDS
 status=0
-(cd "$dir"; cargo test --locked --release -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
+(cd "$dir"; cargo test --locked --profile diag -p victory-gpu --features diagnostics --lib --no-run --message-format=json > "$out/build.json") || status=$?
 python -c 'import json,sys; [print(x.get("message",{}).get("rendered") or "") for l in open(sys.argv[1],encoding="utf-8") if (x:=json.loads(l)).get("reason")=="compiler-message"]' "$out/build.json"
+echo "SGM6_DIAG_BUILD_SECONDS=$((SECONDS-start))"
 test "$status" -eq 0
 exe="$(python -c 'import json,sys; xs=[x["executable"] for l in open(sys.argv[1]) if (x:=json.loads(l)).get("reason")=="compiler-artifact" and x.get("executable") and x.get("profile",{}).get("test") and x.get("target",{}).get("name")=="victory_gpu"]; assert len(xs)==1,xs; print(xs[0])' "$out/build.json")"
 cp "$exe" "$out/gpu-tests.exe"

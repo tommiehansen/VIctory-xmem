@@ -1,7 +1,7 @@
 {
   "repository": "tommiehansen/VIctory-xmem",
   "baseline": "c47316b5a63097c78dfa2a7841691941f5759600",
-  "candidate": "39d97bead21f725ee75ab5083108d80c106f7dda",
+  "candidate": "ac1b872d92f05ce650c732d37925d45abbc7b064",
   "test_family": "sgm-module6-resident-proof-v1",
   "fixture_blobs": {
     "crates/victory-gpu/src/compression.rs": "c2d74eb92b6140cc212eb8a0e0c7fc9851a03c1e",
@@ -12,11 +12,11 @@
     "crates/victory-gpu/src/waits.rs": "cc79089328cb72a5dde5665fdc4fd67be9a488d7",
     "crates/victory-gpu/src/indirect/batch.rs": "3ff49f38db521a8502dad086f5dfb857469989fb",
     "crates/victory-gpu/src/hwrt.rs": "3ad043afc8edcb41939c703646d52ffdc642605f",
-    "crates/victory-gpu/src/compression/resident_proof.rs": "b8147ba4c86b94d92f1834ed8fad264c45bcf908"
+    "crates/victory-gpu/src/compression/resident_proof.rs": "a2108bd9addccb8c9d5ebfecf0afa65826456e4a"
   },
   "inputs": {
-    "job/windows.ps1": "277f03e6a037d5db4f1c028d5e26c2dc65e072ee"
+    "job/windows.ps1": "fa3c1cd12ad7dc5fdb309911c0d69b1d9ced59e6"
   },
   "diagnostic_only": true,
-  "scope": "Diagnostic only: isolated actual device-local packed allocation and direct specialized reader exactness, generation leases, raw fallback. Release export reused for physical diagnostic. Not a production candidate."
+  "scope": "Diagnostic-only optimized diag profile (LTO off, 16 codegen units); targeted WARP layout and physical exact resident allocation/readback proof. No release performance qualification."
 }
