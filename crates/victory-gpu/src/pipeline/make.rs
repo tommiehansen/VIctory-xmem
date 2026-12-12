@@ -1567,4 +1567,46 @@ pub(crate) mod readiness_census {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn repeated_pending_counts_only_adjacent_pipeline_identity() {
+            let a = Arc::new(Pending::new(Vec::new(), None));
+            let b = Arc::new(Pending::new(Vec::new(), None));
+            ACTIVE.set(Some(Active { kind: 0, ..Default::default() }));
+
+            for pending in [&a, &a, &b, &a] {
+                before(pending).expect("active diagnostic scope").finish(None);
+            }
+
+            let totals = ACTIVE.take().expect("active counters");
+            assert_eq!(totals.calls, 4);
+            assert_eq!(totals.pending, 4);
+            assert_eq!(totals.repeat_pending, 1);
+            assert_eq!(totals.repeat_ready, 0);
+            assert_eq!(totals.resolved_between, 0);
+        }
+
+        #[test]
+        fn refused_resolution_does_not_count_as_ready() {
+            let pending = Arc::new(Pending::new(Vec::new(), None));
+            ACTIVE.set(Some(Active { kind: 1, ..Default::default() }));
+
+            let probe = before(&pending).expect("active diagnostic scope");
+            assert!(pending.made.set(None).is_ok());
+            probe.finish(pending.made.get());
+            before(&pending).expect("active diagnostic scope").finish(pending.made.get());
+
+            let totals = ACTIVE.take().expect("active counters");
+            assert_eq!(totals.calls, 2);
+            assert_eq!(totals.pending, 1);
+            assert_eq!(totals.refused, 1);
+            assert_eq!(totals.ready, 0);
+            assert_eq!(totals.repeat_pending, 0);
+            assert_eq!(totals.resolved_between, 0);
+        }
+    }
 }
