@@ -6818,8 +6818,7 @@ mod tests {
         for pair in 0..16 {
             let ab = (pair / 2) % 2 == 0;
             let order = if !ab { [false; 4] } else if (pair / 4) % 2 == 0 { [false, true, true, false] } else { [true, false, false, true] };
-            for (arm, candidate) in order.into_iter().enumerate() {
-
+            // keep each case's paired arms adjacent to reduce cross-case timing drift
             for (case,w,bytes,slices,first,count,earlier_read,producer) in [
                 (0,512u32,2u32,4u16,0u32,4u32,false,false),
                 (1,2048,4,4,0,4,false,false),
@@ -6832,6 +6831,7 @@ mod tests {
                 (8,512,2,4,0,2,false,false),
                 (9,512,2,4,0,4,false,false),
             ] {
+                for (arm, candidate) in order.into_iter().enumerate() {
                 // independent short samples within each paired arm
                 for rep in 0..if case == 1 { 1 } else { 4 } {
                 let (df,cf) = if bytes == 2 { (55,53) } else { (40,39) };
