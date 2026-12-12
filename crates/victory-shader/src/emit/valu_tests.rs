@@ -361,6 +361,96 @@ fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
+/// IEEE binary16 nearest-even reference, retaining the RDNA2 NaN payload rule.
+fn f16_rne_reference_bits(x: u32) -> u32 {
+    let sign = (x >> 16) & 0x8000;
+    let a = x & 0x7FFF_FFFF;
+    if a > 0x7F80_0000 {
+        return sign | 0x7E00 | ((a >> 13) & 0x3FF);
+    }
+    if a == 0x7F80_0000 || a >= 0x477F_F000 {
+        return sign | 0x7C00;
+    }
+    let exponent = ((a >> 23) & 0xFF) as i32 - 127;
+    let binade = exponent.max(-14);
+    let units = (f64::from(f32::from_bits(a)) / 2f64.powi(binade - 10)).round_ties_even() as u32;
+    let half = if binade == -14 && units < 1024 {
+        units
+    } else if units == 2048 {
+        ((binade + 16) as u32) << 10
+    } else {
+        ((binade + 15) as u32) << 10 | (units - 1024)
+    };
+    sign | half
+}
+
+fn f16_rne_gpu_cases() -> Vec<[u32; 4]> {
+    let mut values = vec![
+        0, 0x8000_0000, 1, 0x8000_0001, 0x007F_FFFF, 0x0080_0000,
+        0x3300_0000, 0x3300_0001, 0x3380_0000, 0x387F_E000,
+        0x387F_F000, 0x3880_0000, 0x477F_EFFF, 0x477F_F000,
+        0x477F_F001, 0x7F7F_FFFF, 0x7F80_0000, 0xFF80_0000,
+        0x7F80_0001, 0x7FC0_1234, 0xFFC0_1234, 0x7FFF_FFFF, 0xFFFF_FFFF,
+    ];
+    for h in (0u16..0x7C00).step_by(37).chain([0x03FF, 0x0400, 0x7BFF]) {
+        let lower = f16_to_f32(h).abs();
+        values.push(lower.to_bits());
+        let upper = if h == 0x7BFF { 65536.0 } else { f16_to_f32(h + 1).abs() };
+        let midpoint = if h == 0x7BFF {
+            65520.0f32
+        } else {
+            ((f64::from(lower) + f64::from(upper)) * 0.5) as f32
+        };
+        let bits = midpoint.to_bits();
+        for neighbor in [bits - 1, bits, bits + 1] {
+            values.push(neighbor);
+            values.push(neighbor | 0x8000_0000);
+        }
+    }
+    let mut seed = 0x91E1_0DA5u32;
+    for _ in 0..512 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        values.push(seed);
+    }
+    values.sort_unstable();
+    values.dedup();
+    values.into_iter().map(|x| [x, 0, 0, 0]).collect()
+}
+
+#[test]
+fn f16_binade_rne_matches_reference_on_physical_hardware() {
+    let cases = f16_rne_gpu_cases();
+    let body = [vop1(0x00A, 0, vgpr(1))];
+
+    lower::TEST_F16_NEAREST.with(|v| v.set(Some(true)));
+    let reference = build_valu_cs(&body);
+    lower::TEST_F16_NEAREST.with(|v| v.set(None));
+
+    lower::TEST_F16_BINade.with(|v| v.set(Some(true)));
+    let candidate = build_valu_cs(&body);
+    lower::TEST_F16_BINade.with(|v| v.set(None));
+
+    let mut reference_output = vec![0u32; cases.len()];
+    run_cases_on(&reference, &cases, &[("hardware", false)], |_, i, _, got| {
+        reference_output[i] = got & 0xFFFF;
+    });
+    let mut candidate_output = vec![0u32; cases.len()];
+    run_cases_on(&candidate, &cases, &[("hardware", false)], |_, i, _, got| {
+        candidate_output[i] = got & 0xFFFF;
+    });
+
+    assert_ne!(reference_output.iter().all(|&x| x == 0), true, "physical GPU test did not run");
+    for (i, input) in cases.iter().enumerate() {
+        let expected = f16_rne_reference_bits(input[0]);
+        assert_eq!(reference_output[i], expected, "reference {:#010x}", input[0]);
+        assert_eq!(candidate_output[i], expected, "candidate {:#010x}", input[0]);
+        assert_eq!(candidate_output[i], reference_output[i], "A/B {:#010x}", input[0]);
+    }
+}
+
+
 /// MTBUF `op vdata, off, s[srsrc:srsrc+3], 0 format:format` (at byte 0).
 const fn mtbuf(op: u8, vdata: u8, srsrc: u8, format: u8) -> [u32; 2] {
     [
