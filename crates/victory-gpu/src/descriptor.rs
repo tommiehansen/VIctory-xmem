@@ -2663,7 +2663,7 @@ mod dev68_waiting_descriptor_fixture {
         let started = Instant::now();
         for _ in 0..repeats {
             for &i in &order {
-                create_srv(null, textures[i % textures.len()].0, null, handles[i]);
+                create_srv(null, textures[i % textures.len()].0, std::ptr::null(), handles[i]);
             }
         }
         let register_ns = started.elapsed().as_nanos().max(1) as u64;
@@ -2679,7 +2679,7 @@ mod dev68_waiting_descriptor_fixture {
         }
         // preserve an overwritten slot until its new texture materializes
         let overwritten = handles[0];
-        create_srv(null, stale.0, null, overwritten);
+        create_srv(null, stale.0, std::ptr::null(), overwritten);
         for texture in &textures {
             crate::resource::host_copy(texture.0).expect("materialize");
             assert!(!crate::resource::host_waits(texture.0));
@@ -2704,7 +2704,7 @@ mod dev68_waiting_descriptor_fixture {
         assert_eq!(drained[5], handles.len() as u64);
         crate::resource::host_copy(stale.0).expect("materialize replacement");
         make_waiting();
-        for handle in handles { create_srv(null, null, null, handle); }
+        for handle in handles { create_srv(null, null, std::ptr::null(), handle); }
         assert!(WAITING.lock().unwrap().is_empty());
         (register_ns, drain_ns, announced[0], announced[1])
     }
