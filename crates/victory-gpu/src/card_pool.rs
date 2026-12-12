@@ -429,6 +429,23 @@ fn census() -> (usize, u64) {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn room_census_histogram_reports_upper_bound_for_long_tail() {
+        let bins = std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0));
+        for _ in 0..9 {
+            census_sample(&bins, std::time::Duration::from_nanos(10));
+        }
+        census_sample(&bins, std::time::Duration::from_nanos(1000));
+        let snapshot = std::array::from_fn::<_, 32, _>(|i| {
+            bins[i].load(std::sync::atomic::Ordering::Relaxed)
+        });
+        assert_eq!(percentile_upper_ns(&snapshot, 50), 16);
+        assert_eq!(percentile_upper_ns(&snapshot, 95), 1024);
+        assert_eq!(percentile_upper_ns(&snapshot, 99), 1024);
+        assert_eq!(percentile_upper_ns(&[0; 32], 99), 0);
+    }
+
     #[test]
     fn masks_cover_the_slots_asked() {
         assert_eq!(mask(0, 1), 1);
