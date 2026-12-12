@@ -5,15 +5,15 @@ set -euo pipefail
 out="$(cygpath -u "$CI_ARTIFACT_DIR")"
 mkdir -p "$out"
 export CARGO_TARGET_DIR="$(cygpath -u "${CARGO_TARGET_DIR:-$RUNNER_TEMP/ci-shared-target}")"
-pin=61e7de9f523d8fe854e3f7d1929e72710eeff7e2
+pin=1ca31ea417db7346da4680107193cde88912e9a4
 dir="$(cygpath -u "$RUNNER_TEMP")/sgm-lossless-compression-explore-source"
 git init -q "$dir"
 git -C "$dir" config core.autocrlf false
 git -C "$dir" fetch --no-tags --depth=1 https://github.com/tommiehansen/VIctory-xmem.git "$pin"
 git -C "$dir" checkout --detach FETCH_HEAD
 test "$(git -C "$dir" rev-parse HEAD)" = "$pin"
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression.rs)" = b7ffe344ccae22d14ab3b0e50cf10695cc2488f7
-test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = 97306769e4a396e36a5cf059555715314d7dc3f9
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/compression.rs)" = 4d82361259c778ae25e7997e602d05e50ee19f5f
+test "$(git -C "$dir" hash-object crates/victory-gpu/src/host/send.rs)" = be95343dfbd14ef638f493c67ec45fc3827deceb
 (cd "$dir"; git rev-parse HEAD | tr -d '\r' > "$out/source.txt"; sha256sum crates/victory-gpu/src/compression.rs crates/victory-gpu/src/host/send.rs > "$out/source.sha256"; rustc -Vv > "$out/toolchain.txt")
 
 # Fast release-only build for exploratory RX 9060 XT AB comparison
