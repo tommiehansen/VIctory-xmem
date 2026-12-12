@@ -1,0 +1,23 @@
+name: Windows validation export
+on:
+  push:
+    branches: ['ci-windows/**']
+    paths: ['job/**']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows_export:
+    runs-on: windows-latest
+    timeout-minutes: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Reject redundant exact Windows compilation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/windows-compiler-cache.py exact-reuse
+      - name: Fail if exact reuse was not detected
+        shell: pwsh
+        run: throw 'Expected exact reuse guard to stop this pilot; compilation disabled'
