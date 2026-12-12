@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $source_sha = 'dc9c01283d4632e1279b6fc6b7f49ff67612f2aa'
-$root = Join-Path $env:RUNNER_TEMP 'dev8-bit-run-screen'
+$root = Join-Path $env:RUNNER_TEMP 'dev8-bit-run-release'
 $payload = $env:CI_ARTIFACT_DIR
 New-Item -ItemType Directory -Force $root,$payload | Out-Null
 git init -q $root
@@ -16,8 +16,8 @@ Push-Location $root
 try {
   & rustc +stable -Vv | Set-Content -Encoding ascii (Join-Path $payload 'rustc.txt')
   $build = Join-Path $payload 'gpu-build.jsonl'
-  & cargo +stable test --locked --profile diag -p victory-gpu --lib --no-run --message-format=json-render-diagnostics 1> $build
-  if ($LASTEXITCODE -ne 0) { throw 'Dev8 diagnostic compile failed' }
+  & cargo +stable test --locked --release -p victory-gpu --lib --no-run --message-format=json-render-diagnostics 1> $build
+  if ($LASTEXITCODE -ne 0) { throw 'Dev8 release compile failed' }
   $exes = @()
   Get-Content $build | ForEach-Object {
     try { $item = $_ | ConvertFrom-Json } catch { $item = $null }
@@ -39,4 +39,4 @@ try {
   if (@(Select-String -SimpleMatch 'DEV8_BIT_RUN_PAIR resident=' $pair_log).Count -ne 4) { throw 'missing paired rows' }
   Write-Output 'DEV8_BIT_RUN_WARP_PASS'
 } finally { Pop-Location }
-@('source=dc9c01283d4632e1279b6fc6b7f49ff67612f2aa','base=6d35379e9622b490ffcd1ff6b77da212c4554aa5','family=dev8-bit-run-paired-v1','profile=diag-fast-correctness-v1','scope=optimized-nondiagnostics-screen-not-release-qualification') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
+@('source=dc9c01283d4632e1279b6fc6b7f49ff67612f2aa','base=6d35379e9622b490ffcd1ff6b77da212c4554aa5','family=dev8-bit-run-paired-v1','profile=release','scope=release-qualification') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')
