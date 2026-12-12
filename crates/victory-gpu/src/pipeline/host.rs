@@ -1606,6 +1606,10 @@ mod tests {
 
     /// The PC `dxc.exe` (`VICTORY_PC_DXC`, else the newest Windows SDK's).
     fn dxc() -> Option<PathBuf> {
+        if let Some(dir) = std::env::var_os("VICTORY_DEV66_DXIL_REUSE") {
+            let dir = PathBuf::from(dir);
+            return dir.is_dir().then_some(dir);
+        }
         let dxc = match std::env::var_os("VICTORY_PC_DXC") {
             Some(p) => PathBuf::from(p),
             None => victory_shader::emit::validator::Validator::default_path()?
@@ -1615,6 +1619,13 @@ mod tests {
     }
 
     fn compile(dxc: &Path, dir: &Path, src: &str, profile: &str) -> Vec<u8> {
+        let fixture = format!("{profile}-{}.dxil", blake3::hash(src.as_bytes()).to_hex());
+        if let Some(cache) = std::env::var_os("VICTORY_DEV66_DXIL_REUSE") {
+            let data = std::fs::read(PathBuf::from(cache).join(&fixture))
+                .expect("exact exported DXIL fixture");
+            assert!(data.starts_with(b"DXBC"));
+            return data;
+        }
         let (hlsl, out) = (
             dir.join(format!("{profile}.hlsl")),
             dir.join(format!("{profile}.dxil")),
@@ -1627,7 +1638,13 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success(), "dxc failed for {profile}");
-        std::fs::read(out).unwrap()
+        let data = std::fs::read(out).unwrap();
+        if let Some(cache) = std::env::var_os("VICTORY_DEV66_DXIL_EXPORT") {
+            let cache = PathBuf::from(cache);
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::write(cache.join(fixture), &data).unwrap();
+        }
+        data
     }
 
     fn code(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
