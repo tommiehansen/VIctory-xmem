@@ -2004,6 +2004,19 @@ mod join_opportunity {
         static TOTALS: RefCell<Totals> = RefCell::new(Totals::default());
     }
 
+    #[cfg(test)]
+    static TEST_SUBMISSIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(test)]
+    static TEST_POSSIBLE_CROSS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(test)]
+    static TEST_READY_HEADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    #[cfg(test)]
+    pub(super) fn test_counts() -> [u64; 3] {
+        use std::sync::atomic::Ordering::Relaxed;
+        [TEST_SUBMISSIONS.load(Relaxed), TEST_POSSIBLE_CROSS.load(Relaxed), TEST_READY_HEADS.load(Relaxed)]
+    }
+
     pub(super) struct Census {
         run_only: bool,
         observed: Option<(usize, usize, usize)>,
@@ -2050,6 +2063,13 @@ mod join_opportunity {
 
         pub(super) fn finish(self) {
             let Some((runs, class, ready)) = self.observed else { return; };
+            #[cfg(test)]
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                TEST_SUBMISSIONS.fetch_add(1, Relaxed);
+                TEST_POSSIBLE_CROSS.fetch_add(u64::from(self.run_only && ready > 0), Relaxed);
+                TEST_READY_HEADS.fetch_add(ready as u64, Relaxed);
+            }
             let report = TOTALS.with_borrow_mut(|t| {
                 t.submissions += 1;
                 t.runs += runs as u64;
@@ -2268,6 +2288,8 @@ mod dev40_host_queue_fixture {
                     for (handle, f) in handles.iter().zip(&done) {
                         entries.push((handle.0 as usize, Job::Signal(crate::fence::FenceRef::new(f.0), 1)));
                     }
+                    #[cfg(feature = "diagnostics")]
+                    let census_before = join_opportunity::test_counts();
                     let joins_before = STATS[JOINED].load(Relaxed);
                     let host_before = crate::host::submissions().0;
                     let mark = Job::mark_now();
@@ -2296,6 +2318,17 @@ mod dev40_host_queue_fixture {
                     let state = lane.lock();
                     assert_eq!((state.runs, state.presents, state.items.len(), state.running.len()), (0, 0, 0, 0));
                     drop(state);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let after = join_opportunity::test_counts();
+                        let counts: [u64; 3] = std::array::from_fn(|i| after[i].saturating_sub(census_before[i]));
+                        println!("DEV40_CENSUS queues={queues} runs={runs} dependent={} cross={} submissions={} possible_cross={} ready_heads={}",
+                            usize::from(dependent), usize::from(cross_queue_join()), counts[0], counts[1], counts[2]);
+                        if !cross_queue_join() && std::env::var("VICTORY_JOIN_OPPORTUNITY_CENSUS").as_deref() == Ok("1") {
+                            assert!(counts[0] > 0, "queue census not activated");
+                            if queues == 1 { assert_eq!(counts[1], 0); }
+                        }
+                    }
                     let joins = STATS[JOINED].load(Relaxed).saturating_sub(joins_before);
                     let submits = crate::host::submissions().0.saturating_sub(host_before);
                     println!("DEV40_HOST_QUEUE queues={queues} runs={runs} dependent={} cross={} switches={} ns={elapsed} joins={joins} host_submits={submits} exact_bytes={}",
