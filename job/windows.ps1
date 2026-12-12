@@ -37,6 +37,10 @@ try {
   if ($LASTEXITCODE -ne 0) { throw 'allocation parity failed' }
   if (-not (Select-String -Quiet -SimpleMatch 'DEV8_BIT_RUN_PAIRED_PASS' $pair_log)) { throw 'missing paired result' }
   if (@(Select-String -SimpleMatch 'DEV8_BIT_RUN_PAIR resident=' $pair_log).Count -ne 4) { throw 'missing paired rows' }
+  $pool_log = Join-Path $payload 'card-pool-regressions.txt'
+  & $binary 'card_pool::tests' --nocapture --test-threads=1 2>&1 | Tee-Object -FilePath $pool_log
+  if ($LASTEXITCODE -ne 0) { throw 'card pool regression tests failed' }
+  if (-not (Select-String -Quiet -Pattern 'test result: ok\. [1-9][0-9]* passed; 0 failed;' $pool_log)) { throw 'missing pool regression result' }
   Write-Output 'DEV8_BIT_RUN_WARP_PASS'
 } finally { Pop-Location }
 @('source=dc9c01283d4632e1279b6fc6b7f49ff67612f2aa','base=6d35379e9622b490ffcd1ff6b77da212c4554aa5','family=dev8-bit-run-paired-v1','profile=release','scope=release-qualification') | Set-Content -Encoding ascii (Join-Path $payload 'source.txt')

@@ -5,6 +5,6 @@
   "diagnostic_only": false,
   "profile": "release",
   "inputs": {
-    "job/windows.ps1": "1d2bc4cc704ae555c6472312d421ca5193ac2b7c"
+    "job/windows.ps1": "00dc0b86dd1bfe0cce53d2dc2ab793010706c651"
   }
 }
