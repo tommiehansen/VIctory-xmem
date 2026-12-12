@@ -513,6 +513,19 @@ fn f16_binade_rne_gpu_timestamp_benchmark() {
     let candidate_warmup = warmup(&candidate_root, &candidate_pso, &candidate_dispatch);
     assert_eq!(reference_warmup, candidate_warmup, "warmup output mismatch");
 
+    // Stabilize GPU clocks before collecting the paired timestamp samples.
+    for warmup_block in 0..24 {
+        let order = if warmup_block % 2 == 0 { [0, 1, 1, 0] } else { [1, 0, 0, 1] };
+        for variant in order {
+            let output = if variant == 0 {
+                warmup(&reference_root, &reference_pso, &reference_dispatch)
+            } else {
+                warmup(&candidate_root, &candidate_pso, &candidate_dispatch)
+            };
+            assert_eq!(output, reference_warmup, "warmup output mismatch");
+        }
+    }
+
     let timed = |root, pso, d: &Dispatch| -> (u32, u64) {
         LAST_GPU_TIMESTAMP.with(|v| v.set(None));
         TEST_GPU_TIMESTAMP.with(|v| v.set(true));
