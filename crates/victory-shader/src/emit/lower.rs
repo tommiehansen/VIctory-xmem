@@ -1757,8 +1757,8 @@ const MEETING_MODE: u32 = 1 | 8;
 
 #[cfg(test)]
 thread_local! {
-    static SPLIT_LDS_READ_RUN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    static SPLIT_LDS_READ_RUN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SPLIT_LDS_READ_RUN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static SPLIT_LDS_READ_RUN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only

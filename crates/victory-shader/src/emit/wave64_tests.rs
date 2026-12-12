@@ -2192,3 +2192,113 @@ fn a_select_on_a_mask_held_as_a_number_keeps_the_consoles_lanes() {
     let (wave, _) = lowered_with_wave(&native, &p, &HashSet::new());
     assert_eq!(wave, Some(32));
 }
+
+
+/// Exercise cross-half read-after-write and read-before-write ordering,
+/// and ensure mixed EXEC retains the original lowering.
+#[test]
+fn split_lds_read_run_gpu_exact() {
+    let _one = super::valu_tests::ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let host = Host::new(false).expect("execution device required");
+    let warp = std::env::var("VICTORY_WARP").as_deref() == Ok("1");
+    let validate_only = !host.runs_wave32();
+    assert!(!validate_only || warp, "physical device must execute wave32");
+    let mut dispatches = 0;
+    for mixed in [false, true] {
+        let mut body = vec![
+            vop2(0x1A, 1, k(2), 0),
+            vop2(0x1D, 8, k(32), 0),
+            vop2(0x1A, 8, k(2), 8),
+            vop2(0x25, 2, 1, 0),
+            vop2(0x25, 5, k(1), 2),
+        ];
+        body.extend(ds(DS_WRITE_B32, 0, 1, 2));
+        if mixed {
+            for reg in [3, 4, 6, 7] {
+                body.extend([vop1(1, reg, LIT), 0xDEAD_BEEF]);
+            }
+            let mut reads = ds(DS_READ_B32, 3, 1, 0).to_vec();
+            reads.extend(ds(DS_READ_B32, 4, 1, 0));
+            body.extend([0x7D88_0000, 0xBE8C_246A, 0xBF88_0000 | reads.len() as u32]);
+            body.extend(reads);
+            body.push(0xBEFE_040C);
+        } else {
+            body.extend(ds(DS_READ_B32, 3, 8, 0));
+            body.extend(ds(DS_READ_B32, 4, 1, 0));
+            body.extend(ds(DS_WRITE_B32, 0, 1, 5));
+            body.extend(ds(DS_READ_B32, 6, 8, 0));
+            body.extend(ds(DS_READ_B32, 7, 1, 0));
+        }
+        body.extend(stores([3, 4, 6, 7]));
+        let mut native = native(&body);
+        if let StageIo::Cs(cs) = &mut native.io { cs.rsrc2 |= 1 << 15; }
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("decode");
+        let arm = |enabled| {
+            lower::SPLIT_LDS_READ_RUN_TEST.set(Some(enabled));
+            lower::SPLIT_LDS_READ_RUN_COUNT.set(0);
+            let result = lowered_sized(&native, &p, &HashSet::new(), 32, false);
+            let count = lower::SPLIT_LDS_READ_RUN_COUNT.get();
+            lower::SPLIT_LDS_READ_RUN_TEST.set(None);
+            let (wave, shader) = result.expect("lower");
+            (wave, shader, count)
+        };
+        let (base_wave, base, before) = arm(false);
+        let (cand_wave, cand, after) = arm(true);
+        assert_eq!(base_wave, cand_wave);
+        if mixed {
+            assert_eq!(before, after);
+            assert_eq!(base.dxil, cand.dxil, "mixed EXEC fallback changed");
+        } else {
+            assert_eq!(cand_wave, Some(32), "split-wave case did not activate");
+            assert_eq!(before.checked_sub(after), Some(2), "expected two redundant meetings");
+            assert_ne!(base.dxil, cand.dxil);
+        }
+        println!("SPLIT_LDS_GPU_ACTIVATION mixed={mixed} wave={cand_wave:?} before={before} after={after}");
+        for shader in [base, cand] {
+            if validate_only {
+                let mut v = validator::Validator::load(validator::Validator::default_path().as_deref())
+                    .expect("DXIL validator required for unsupported WARP wave size");
+                let mut dxil = shader.dxil;
+                v.validate(&mut dxil).expect("validate split LDS DXIL");
+                continue;
+            }
+            let (root, pso) = host.compute_pipeline(&shader).expect("create translated compute pipeline");
+            for seed in [0u32, 0x1234_5678, u32::MAX - 31] {
+                for mask in [1u32, 31, 32, 33, 63, 64] {
+                    let constants = [mask, seed, 0, 0];
+                    let mut ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+                    for u in &shader.user_data {
+                        if let (RootType::Constants, 0, d @ 0..=3) = (u.root, u.slot, u.dword) {
+                            ud[u.index as usize] = constants[d as usize];
+                        }
+                    }
+                    let out = host.dispatch(&root, &pso, &Dispatch {
+                        roots: vec![(0, Root::Constants(ud))],
+                        views: &[View::RawUav(256)],
+                        samplers: &[],
+                        groups: [1, 1, 1],
+                    }).expect("dispatch split LDS");
+                    let mut expected = Vec::with_capacity(256);
+                    for lane in 0..64u32 {
+                        let own = lane.wrapping_add(seed);
+                        let other = (lane ^ 32).wrapping_add(seed);
+                        if mixed {
+                            let selected = if lane < mask { own } else { 0xDEAD_BEEF };
+                            expected.extend([selected, selected, 0xDEAD_BEEF, 0xDEAD_BEEF]);
+                        } else {
+                            expected.extend([other, own, other.wrapping_add(1), own.wrapping_add(1)]);
+                        }
+                    }
+                    same_as_console(&out[0][..256], &expected);
+                    dispatches += 1;
+                }
+            }
+        }
+    }
+    if validate_only {
+        println!("SPLIT_LDS_GPU_WARP_VALIDATION_ONLY variants=4 dispatches=0");
+    } else {
+        assert_eq!(dispatches, 72);
+        println!("SPLIT_LDS_GPU_EXACT_PASS dispatches={dispatches} dwords={}", dispatches * 256);
+    }
+}
