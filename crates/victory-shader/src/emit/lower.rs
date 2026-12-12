@@ -1755,6 +1755,12 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
 
+#[cfg(test)]
+thread_local! {
+    static SPLIT_LDS_READ_RUN_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static SPLIT_LDS_READ_RUN_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// LDS accesses of a console wave run as two host waves, where some sit in blocks that only
 /// some lanes run (`all` is [`all_lane_blocks`]): per IR block, whether the host waves meet (a
 /// group barrier) at its start and before its exit. `None` if barriers cannot keep the
@@ -8925,8 +8931,11 @@ impl<'a> Lower<'a> {
     /// operation intervenes. Keep the first meeting and restrict this to a
     /// complete single console wave split into two host waves.
     fn split_lds_read_continuation(&self, b: usize, i: usize) -> bool {
+        let enabled = super::shader_opt() & super::bitcode::opt::LDS_READ_RUN != 0;
+        #[cfg(test)]
+        let enabled = SPLIT_LDS_READ_RUN_TEST.get().unwrap_or(enabled);
         if i == 0
-            || super::shader_opt() & super::bitcode::opt::LDS_READ_RUN == 0
+            || !enabled
             || self.partial_active.is_some()
             || !self.all_lane_block(b)
             || !matches!(&self.x.native.io, StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
@@ -8996,6 +9005,8 @@ impl<'a> Lower<'a> {
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
             && !self.split_lds_read_continuation(b, i)
         {
+            #[cfg(test)]
+            SPLIT_LDS_READ_RUN_COUNT.set(SPLIT_LDS_READ_RUN_COUNT.get() + 1);
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
             let mode = self.s.m.i32(MEETING_MODE);
@@ -24156,6 +24167,64 @@ mod tests {
             synth.user_data[0].root,
             RootType::Other(super::super::shader::USER_QUAD_MASK)
         );
+    }
+
+
+    #[test]
+    fn split_lds_adjacent_read_pair() {
+        const READ: [u32; 2] = [0xD8D8_0000, 0x0300_0001];
+        const READ_ALIAS: [u32; 2] = [0xD8D8_0000, 0x0400_0001];
+        const READ_DISJOINT: [u32; 2] = [0xD8D8_0004, 0x0500_0001];
+        const WRITE: [u32; 2] = [0xD834_0000, 0x0000_0201];
+        const ATOMIC: [u32; 2] = [0xD880_0000, 0x0600_0201];
+        let cases = [
+            ("adjacent_alias", [READ, READ_ALIAS, READ_DISJOINT].concat(), true, 64, 32, Some((4,2))),
+            ("write_between", [READ, WRITE, READ_ALIAS].concat(), true, 64, 32, Some((4,0))),
+            ("atomic_between", [READ, ATOMIC, READ_ALIAS].concat(), true, 64, 32, Some((4,0))),
+            ("nop_between", [READ.as_slice(), &[0xBF80_0000], READ_ALIAS.as_slice()].concat(), true, 64, 32, Some((3,1))),
+            ("read_before_write", [READ, READ_ALIAS, WRITE].concat(), true, 64, 32, Some((4,1))),
+            ("native64", [READ, READ_ALIAS].concat(), true, 64, 64, Some((0,0))),
+            ("native32", [READ, READ_ALIAS].concat(), false, 64, 32, Some((0,0))),
+            ("partial", [READ, READ_ALIAS].concat(), true, 48, 32, Some((3,0))),
+            ("multiwave", [READ, READ_ALIAS].concat(), true, 128, 32, Some((0,0))),
+        ];
+        for (name, body, wave64, threads, host, expected) in cases {
+            let mut words = vec![0x7E02_0284, 0x7E04_0287];
+            words.extend(WRITE);
+            words.extend(body);
+            words.push(S_ENDPGM);
+            let native = NativeProgram {
+                stage: HwStage::Cs, wave64, vgprs: 8,
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                layout: Vec::new(), used: Vec::new(),
+                io: StageIo::Cs(ComputeIo { rsrc2: 1 << 15, threads: [threads,1,1] }),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            let old = super::THREAD_MAX_WAVE.replace(Some(host));
+            let lower_arm = |enabled| {
+                super::SPLIT_LDS_READ_RUN_TEST.set(Some(enabled));
+                super::SPLIT_LDS_READ_RUN_COUNT.set(0);
+                let r = lower(&Parts { native: &native, p: &p, st: &st, io: &io, res: &res,
+                    inputs: Vec::new(), outputs: Vec::new(), prims: Vec::new(), mesh_stride: 0 });
+                (r, super::SPLIT_LDS_READ_RUN_COUNT.get())
+            };
+            let (base, before) = lower_arm(false);
+            let (cand, after) = lower_arm(true);
+            super::SPLIT_LDS_READ_RUN_TEST.set(None);
+            super::THREAD_MAX_WAVE.set(old);
+            let base = base.unwrap_or_else(|e| panic!("{name} baseline: {e:?}"));
+            let cand = cand.unwrap_or_else(|e| panic!("{name} candidate: {e:?}"));
+            let (want, removed) = expected.unwrap();
+            assert_eq!(before, want, "{name} baseline");
+            assert_eq!(after, want - removed, "{name} candidate");
+            assert_eq!(base.wave_size, cand.wave_size, "{name} wave");
+            assert_eq!(base.dxil == cand.dxil, removed == 0, "{name} DXIL");
+            println!("SPLIT_LDS_PAIR case={name} base={before} cand={after} removed={removed} wave={:?}", cand.wave_size);
+        }
+        println!("SPLIT_LDS_PAIR_PASS cases=9");
     }
 
     #[test]
