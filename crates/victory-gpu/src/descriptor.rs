@@ -1257,13 +1257,13 @@ fn textures_replaced(batch: Vec<(usize, u64, bool)>) {
 fn take_waiting_for(
     waiting: &mut std::collections::BTreeMap<usize, WaitingSlots>,
     made: Vec<usize>,
-) -> Vec<(usize, Vec<u64>)> {
+) -> Vec<(usize, WaitingSlots)> {
     let mut out = Vec::new();
     for resource in made {
         if let Some(slots) = waiting.remove(&resource)
             && !slots.handles.is_empty()
         {
-            out.push((resource, slots.handles));
+            out.push((resource, slots));
         }
     }
     out
@@ -1313,18 +1313,22 @@ pub(crate) fn make_waiting() {
     }
     made.sort_unstable();
     made.dedup();
-    let pending = {
+    let mut pending = {
         let mut waiting = WAITING.lock().unwrap_or_else(|e| e.into_inner());
         take_waiting_for(&mut waiting, made)
     };
     if pending.is_empty() {
         return;
     }
+    // Free detached membership indexes before taking the heap registry lock.
+    for (_, slots) in &mut pending {
+        drop(slots.index.take());
+    }
     // (The heap stays while the lock is held: `mirror`.)
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut cached_heap: Option<(u64, u64, usize)> = None;
-    for (resource, handles) in pending {
-        for handle in handles {
+    for (resource, slots) in pending {
+        for handle in slots.handles {
             // Only if the slot still holds a view of that texture: the
             // title may have written it since (and a view of another
             // texture without a host copy must go on waiting).
@@ -1491,10 +1495,11 @@ pub(crate) fn view_of(i: u32, generation: u32) -> Option<View> {
 pub(crate) fn forget(resource: usize) {
     #[cfg(windows)]
     {
-        WAITING
+        let removed = WAITING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&resource);
+        drop(removed);
         if REPLACED_PENDING.load(std::sync::atomic::Ordering::Acquire) {
             let mut pending = REPLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
             pending.retain(|entry| entry.0 != resource);
@@ -2242,6 +2247,7 @@ mod tests {
         made.sort_unstable();
         made.dedup();
         let taken = take_waiting_for(&mut waiting, made);
+        let taken: Vec<_> = taken.into_iter().map(|(r, slots)| (r, slots.handles)).collect();
         assert_eq!(taken, vec![(10, vec![100, 104]), (30, vec![300])]);
         assert!(!waiting.contains_key(&10));
         assert!(!waiting.contains_key(&20));
@@ -2269,6 +2275,43 @@ mod tests {
         let expected: Vec<_> = (0..64u64).rev().chain(64..1024).collect();
         assert_eq!(slots.handles, expected);
         assert_eq!(slots.index.as_ref().unwrap().len(), 1024);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn waiting_slot_drain_detaches_index_and_preserves_new_announcements() {
+        let waiting = std::sync::Mutex::new(std::collections::BTreeMap::new());
+        {
+            let mut map = waiting.lock().unwrap();
+            let slots = map.entry(10usize).or_insert_with(WaitingSlots::default);
+            for handle in 0..128u64 {
+                slots.insert(handle);
+            }
+        }
+        let mut drained = {
+            let mut map = waiting.lock().unwrap();
+            take_waiting_for(&mut map, vec![10])
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut map = waiting.lock().unwrap();
+                let slots = map.entry(10).or_default();
+                slots.insert(4);
+                slots.insert(129);
+                slots.insert(4);
+            }).join().unwrap();
+        });
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].1.index.as_ref().unwrap().len(), 128);
+        drop(drained[0].1.index.take());
+        assert_eq!(drained[0].1.handles, (0..128u64).collect::<Vec<_>>());
+        let next = {
+            let mut map = waiting.lock().unwrap();
+            take_waiting_for(&mut map, vec![10])
+        };
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].1.handles, vec![4, 129]);
+        assert!(next[0].1.index.is_none());
     }
 
     #[cfg(windows)]
